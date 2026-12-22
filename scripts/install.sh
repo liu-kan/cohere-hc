@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Standalone cohere-hc role-based installer.
+# Standalone cohere-hc role-based installer (V2 elastic single/cluster + witness).
 # Roles:
-#   --role local       Install binary + Herdr Mod/Layout + local coordinator service
+#   --role local       Install binary + Herdr Mod/Layout + local single-node coordinator service
 #   --role desktop     Install binary + Herdr Mod/Layout only
-#   --role coordinator Install binary + coordinator user service (systemd / launchd)
+#   --role coordinator Install binary + coordinator user service (supports single or Raft cluster)
+#   --role witness     Install binary + lightweight Raft voting witness service (zero hc, no scheduling)
 # Note: Execution nodes do NOT need this installer — they only require `hc`.
 
 ROLE="local"
@@ -13,6 +14,14 @@ PREFIX="${COHERE_HC_BIN_DIR:-$HOME/.local/bin}"
 HERDR_CFG="${HERDR_APP_CONFIG_DIR:-$HOME/.config/herdr-app}"
 LISTEN="${COHERE_HC_LISTEN:-127.0.0.1:7420}"
 STATE_DIR="${COHERE_HC_STATE_DIR:-$HOME/.local/state/cohere-hc}"
+MODE="single"
+TRANSPORT="auto"
+SSH_BIN="${COHERE_HC_SSH_BIN:-}"
+NODE_ID="$(hostname -s 2>/dev/null || hostname || echo coord-1)"
+RAFT_ADDR="127.0.0.1:7421"
+ADVERTISE_HTTP=""
+BOOTSTRAP=0
+JOIN_URL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -20,8 +29,18 @@ while [[ $# -gt 0 ]]; do
     --bin-dir) PREFIX="$2"; shift 2 ;;
     --listen) LISTEN="$2"; shift 2 ;;
     --state-dir) STATE_DIR="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --transport) TRANSPORT="$2"; shift 2 ;;
+    --ssh-bin) SSH_BIN="$2"; shift 2 ;;
+    --node-id) NODE_ID="$2"; shift 2 ;;
+    --raft-addr) RAFT_ADDR="$2"; shift 2 ;;
+    --advertise-http) ADVERTISE_HTTP="$2"; shift 2 ;;
+    --bootstrap) BOOTSTRAP=1; shift ;;
+    --join) JOIN_URL="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 [--role local|desktop|coordinator] [--bin-dir DIR] [--listen ADDR] [--state-dir DIR]"
+      echo "Usage: $0 [--role local|desktop|coordinator|witness] [--mode single|cluster] [--transport auto|hc|ssh]"
+      echo "          [--ssh-bin PATH] [--listen ADDR] [--raft-addr ADDR] [--advertise-http URL] [--node-id ID] [--bootstrap | --join URL]"
+      echo "          [--bin-dir DIR] [--state-dir DIR]"
       exit 0
       ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
@@ -45,32 +64,55 @@ if [[ "$ROLE" == "desktop" || "$ROLE" == "local" ]]; then
   echo "Linked Layout -> $HERDR_CFG/layouts/cohere-hc.json"
 fi
 
-if [[ "$ROLE" == "coordinator" || "$ROLE" == "local" ]]; then
-  echo "[3/3] Generating user coordinator service configuration..."
-  LOCAL_FLAG=""
+if [[ "$ROLE" == "coordinator" || "$ROLE" == "local" || "$ROLE" == "witness" ]]; then
+  echo "[3/3] Generating user service configuration..."
+  UNIT_NAME="cohere-hc-coord"
+  PLIST_LABEL="dev.cohere.hc.coord"
+  EXTRA_ARGS="--mode $MODE --transport $TRANSPORT --node-id $NODE_ID"
+
   if [[ "$ROLE" == "local" ]]; then
-    LOCAL_FLAG="--local"
+    EXTRA_ARGS="--local --mode single --transport auto --node-id $NODE_ID"
+  elif [[ "$ROLE" == "witness" ]]; then
+    UNIT_NAME="cohere-hc-witness"
+    PLIST_LABEL="dev.cohere.hc.witness"
+    EXTRA_ARGS="--mode cluster --witness --transport ssh --node-id $NODE_ID --raft-addr $RAFT_ADDR"
+  elif [[ "$MODE" == "cluster" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --raft-addr $RAFT_ADDR"
   fi
+
+  if [[ -n "$SSH_BIN" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --ssh-bin $SSH_BIN"
+  fi
+  if [[ -n "$ADVERTISE_HTTP" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --advertise-http $ADVERTISE_HTTP"
+  fi
+  if [[ "$BOOTSTRAP" -eq 1 ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --bootstrap"
+  fi
+  if [[ -n "$JOIN_URL" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --join $JOIN_URL"
+  fi
+
   OS="$(uname -s)"
   if [[ "$OS" == "Linux" ]]; then
     UNIT_DIR="$HOME/.config/systemd/user"
     mkdir -p "$UNIT_DIR"
-    cat > "$UNIT_DIR/cohere-hc-coord.service" <<EOF
+    cat > "$UNIT_DIR/${UNIT_NAME}.service" <<EOF
 [Unit]
-Description=Cohere HC Coordinator
+Description=Cohere HC (${ROLE})
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$PREFIX/cohere-hc coord serve --listen $LISTEN --state-dir $STATE_DIR $LOCAL_FLAG
+ExecStart=$PREFIX/cohere-hc coord serve --listen $LISTEN --state-dir $STATE_DIR $EXTRA_ARGS
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
 EOF
-    echo "Wrote systemd user unit -> $UNIT_DIR/cohere-hc-coord.service"
-    echo "To enable: systemctl --user daemon-reload && systemctl --user enable --now cohere-hc-coord.service"
+    echo "Wrote systemd user unit -> $UNIT_DIR/${UNIT_NAME}.service"
+    echo "To enable: systemctl --user daemon-reload && systemctl --user enable --now ${UNIT_NAME}.service"
     if command -v loginctl >/dev/null 2>&1; then
       LINGER="$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo unknown)"
       if [[ "$LINGER" != "yes" ]]; then
@@ -81,27 +123,25 @@ EOF
   elif [[ "$OS" == "Darwin" ]]; then
     PLIST_DIR="$HOME/Library/LaunchAgents"
     mkdir -p "$PLIST_DIR"
-    cat > "$PLIST_DIR/dev.cohere.hc.coord.plist" <<EOF
+    cat > "$PLIST_DIR/${PLIST_LABEL}.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>dev.cohere.hc.coord</string>
+  <key>Label</key><string>${PLIST_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$PREFIX/cohere-hc</string>
-    <string>coord</string>
-    <string>serve</string>
-    <string>--listen</string><string>$LISTEN</string>
-    <string>--state-dir</string><string>$STATE_DIR</string>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>exec "$PREFIX/cohere-hc" coord serve --listen "$LISTEN" --state-dir "$STATE_DIR" $EXTRA_ARGS</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 </dict>
 </plist>
 EOF
-    echo "Wrote launchd plist -> $PLIST_DIR/dev.cohere.hc.coord.plist"
+    echo "Wrote launchd plist -> $PLIST_DIR/${PLIST_LABEL}.plist"
   fi
 fi
 
-echo "Done! Run 'cohere-hc doctor' to verify hc, SQLite WAL, and coordinator health."
+echo "Done! Run 'cohere-hc doctor' to verify hc, SSH, Raft cluster, SQLite WAL, and coordinator health."

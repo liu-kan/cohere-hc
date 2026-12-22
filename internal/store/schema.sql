@@ -2,6 +2,10 @@ CREATE TABLE IF NOT EXISTS hosts (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     hc_machine_name TEXT NOT NULL DEFAULT '',
+    transport_mode TEXT NOT NULL DEFAULT '',
+    ssh_target TEXT NOT NULL DEFAULT '',
+    hc_binary TEXT NOT NULL DEFAULT '',
+    hc_session TEXT NOT NULL DEFAULT '',
     generation INTEGER NOT NULL DEFAULT 0,
     online INTEGER NOT NULL DEFAULT 0,
     keeps_running_after_logout INTEGER,
@@ -124,6 +128,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     host_id TEXT NOT NULL REFERENCES hosts(id),
     epoch INTEGER NOT NULL,
+    leader_term INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     publish_revoked INTEGER NOT NULL DEFAULT 0,
     is_exception INTEGER NOT NULL DEFAULT 0,
@@ -245,4 +250,13 @@ CREATE TABLE IF NOT EXISTS events (
     approval_id TEXT NOT NULL DEFAULT '',
     payload_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cluster_peers (
+    node_id TEXT PRIMARY KEY,
+    raft_addr TEXT NOT NULL,
+    http_url TEXT NOT NULL DEFAULT '',
+    is_voter INTEGER NOT NULL DEFAULT 1,
+    is_witness INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
 );

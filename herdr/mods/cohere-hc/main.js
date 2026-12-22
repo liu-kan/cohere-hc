@@ -87,17 +87,32 @@ export function createModController(env) {
 
   function getViewModel() {
     const snap = client.snapshot;
-    const cards = buildApprovalCards(snap, client.online);
+    const hasQuorum = client.hasQuorum();
+    const writesEnabled = client.online && hasQuorum;
+    const cards = buildApprovalCards(snap, writesEnabled);
     const filteredTasks = state.spaceProjectFilter
       ? snap.tasks.filter((t) => t.project_id === state.spaceProjectFilter)
       : snap.tasks;
 
+    const cst = client.clusterStatus;
+    let banner;
+    if (!client.online) {
+      banner = `OFFLINE · Last synced #${client.lastSeq} — write actions disabled`;
+    } else if (!hasQuorum) {
+      banner = `DEGRADED · No Quorum (Read-Only · #${client.lastSeq}) — write actions disabled`;
+    } else if (cst && cst.mode === "cluster") {
+      const peerCount = (cst.peers || []).length;
+      banner = `Connected (Cluster · Leader ${cst.leader_id || "?"} · ${peerCount} peers) · #${client.lastSeq}`;
+    } else {
+      banner = `Connected (Single) · #${client.lastSeq}`;
+    }
+
     return {
       online: client.online,
+      hasQuorum,
+      clusterStatus: cst,
       lastSeq: client.lastSeq,
-      banner: client.online
-        ? `Connected · #${client.lastSeq}`
-        : `OFFLINE · Last synced #${client.lastSeq} — write actions disabled`,
+      banner,
       securityNotice: SECURITY_BOUNDARY_NOTICE,
       activeTab: state.activeTab,
       spaceProjectFilter: state.spaceProjectFilter,
@@ -109,7 +124,7 @@ export function createModController(env) {
       mounts: snap.mounts,
       artifacts: snap.artifacts,
       lastNavResult: state.lastNavResult,
-      writesEnabled: client.online,
+      writesEnabled,
     };
   }
 

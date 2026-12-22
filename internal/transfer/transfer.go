@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +36,7 @@ type Engine struct {
 	StagingRoot string
 	ChunkSize   int64
 	DefaultTTL  time.Duration
+	Replicate   func(ctx context.Context, typ string, payload any) (json.RawMessage, error)
 }
 
 func NewEngine(st *store.Store, tr transport.NodeTransport, stagingRoot string) *Engine {
@@ -154,7 +156,7 @@ func (e *Engine) PrepareInboundTransfer(
 		if sourceHostID == "" {
 			sourceHostID = srcHost.ID
 		}
-		res, err := e.Transport.VerifyMount(ctx, transport.HostTarget{HostID: srcHost.ID, HCMachineName: srcHost.HCMachineName}, srcMount, []string{u.RelPath})
+		res, err := e.Transport.VerifyMount(ctx, transport.TargetFromHost(srcHost), srcMount, []string{u.RelPath})
 		if err != nil {
 			return domain.Transfer{}, domain.Approval{}, err
 		}
@@ -203,7 +205,7 @@ func (e *Engine) PrepareInboundTransfer(
 		StagingDir:     coordStageDir,
 		ExpiresAt:      time.Now().UTC().Add(e.DefaultTTL),
 	}
-	return e.Store.CreateTransferWithApprovalTx(ctx, tr, items)
+	return e.createTransfer(ctx, tr, items)
 }
 
 // PrepareOutboundTransfer creates an independent `transfer_out` approval card to return verified
@@ -278,7 +280,7 @@ func (e *Engine) PrepareOutboundTransfer(
 		StagingDir:     coordStageDir,
 		ExpiresAt:      time.Now().UTC().Add(e.DefaultTTL),
 	}
-	return e.Store.CreateTransferWithApprovalTx(ctx, tr, items)
+	return e.createTransfer(ctx, tr, items)
 }
 
 // ExecuteTransfer performs resumable chunked pull -> coordinator SHA-256 check -> chunked push ->
@@ -300,7 +302,7 @@ func (e *Engine) ExecuteTransfer(ctx context.Context, transferID string) error {
 		return fmt.Errorf("%w: approval %s status=%s", ErrNotApproved, app.ID, app.Status)
 	}
 	if time.Now().UTC().After(tr.ExpiresAt) {
-		_ = e.Store.UpdateTransferProgress(ctx, tr.ID, domain.TransferExpired, tr.MovedBytes, "", 0, 0, "", "expired")
+		e.updateProgress(ctx, tr.ID, domain.TransferExpired, tr.MovedBytes, "", 0, 0, "", "expired")
 		_ = e.cleanDir(tr.StagingDir)
 		return ErrTransferExpired
 	}
@@ -309,13 +311,13 @@ func (e *Engine) ExecuteTransfer(ctx context.Context, transferID string) error {
 		return err
 	}
 	if proj.PolicyVersion != tr.PolicyVersion {
-		_ = e.Store.UpdateTransferProgress(ctx, tr.ID, domain.TransferInvalidated, tr.MovedBytes, "", 0, 0, "", "policy changed")
+		e.updateProgress(ctx, tr.ID, domain.TransferInvalidated, tr.MovedBytes, "", 0, 0, "", "policy changed")
 		_ = e.cleanDir(tr.StagingDir)
 		return ErrPolicyChanged
 	}
 	recomputed := ComputeManifestSHA256(tr.Direction, tr.SourceHostID, tr.TargetHostID, tr.Items)
 	if recomputed != tr.ManifestSHA256 || app.TargetSHA256 != tr.ManifestSHA256 {
-		_ = e.Store.UpdateTransferProgress(ctx, tr.ID, domain.TransferInvalidated, tr.MovedBytes, "", 0, 0, "", "manifest mismatch")
+		e.updateProgress(ctx, tr.ID, domain.TransferInvalidated, tr.MovedBytes, "", 0, 0, "", "manifest mismatch")
 		_ = e.cleanDir(tr.StagingDir)
 		return ErrManifestChanged
 	}
@@ -328,8 +330,8 @@ func (e *Engine) ExecuteTransfer(ctx context.Context, transferID string) error {
 	if err != nil {
 		return err
 	}
-	srcTarget := transport.HostTarget{HostID: srcHost.ID, HCMachineName: srcHost.HCMachineName}
-	dstTarget := transport.HostTarget{HostID: dstHost.ID, HCMachineName: dstHost.HCMachineName}
+	srcTarget := transport.TargetFromHost(srcHost)
+	dstTarget := transport.TargetFromHost(dstHost)
 
 	if err := os.MkdirAll(tr.StagingDir, 0o700); err != nil {
 		return err
@@ -448,10 +450,43 @@ func (e *Engine) ExecuteTransfer(ctx context.Context, transferID string) error {
 		_ = e.Store.UpdateTransferProgress(ctx, tr.ID, domain.TransferInProgress, movedTotal, it.ID, it.PulledOffset, offset, "verified", "")
 	}
 
-	if err := e.Store.UpdateTransferProgress(ctx, tr.ID, domain.TransferCompleted, movedTotal, "", 0, 0, "", ""); err != nil {
+	if err := e.updateProgress(ctx, tr.ID, domain.TransferCompleted, movedTotal, "", 0, 0, "", ""); err != nil {
 		return err
 	}
 	return e.cleanDir(tr.StagingDir)
+}
+
+func (e *Engine) createTransfer(ctx context.Context, tr domain.Transfer, items []domain.TransferItem) (domain.Transfer, domain.Approval, error) {
+	if e.Replicate == nil {
+		return e.Store.CreateTransferWithApprovalTx(ctx, tr, items)
+	}
+	raw, err := e.Replicate(ctx, "transfer.create_with_approval", map[string]any{"transfer": tr, "items": items})
+	if err != nil {
+		return domain.Transfer{}, domain.Approval{}, err
+	}
+	var out struct {
+		Transfer domain.Transfer `json:"transfer"`
+		Approval domain.Approval `json:"approval"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out.Transfer, out.Approval, nil
+}
+
+func (e *Engine) updateProgress(ctx context.Context, transferID string, trStatus domain.TransferStatus, movedBytes int64, itemID string, pulledOffset, pushedOffset int64, itemStatus, errMsg string) error {
+	if e.Replicate == nil {
+		return e.Store.UpdateTransferProgress(ctx, transferID, trStatus, movedBytes, itemID, pulledOffset, pushedOffset, itemStatus, errMsg)
+	}
+	_, err := e.Replicate(ctx, "transfer.update_progress", map[string]any{
+		"transfer_id":   transferID,
+		"status":        trStatus,
+		"moved_bytes":   movedBytes,
+		"item_id":       itemID,
+		"pulled_offset": pulledOffset,
+		"pushed_offset": pushedOffset,
+		"item_status":   itemStatus,
+		"err_msg":       errMsg,
+	})
+	return err
 }
 
 // CleanupStaging expires overdue transfers and removes any leftover staging files on coordinator disk.

@@ -17,12 +17,13 @@ import (
 	"time"
 
 	"github.com/liu-kan/cohere-hc/internal/api"
+	"github.com/liu-kan/cohere-hc/internal/cluster"
 	"github.com/liu-kan/cohere-hc/internal/domain"
 	"github.com/liu-kan/cohere-hc/internal/store"
 	"github.com/liu-kan/cohere-hc/internal/transport"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -79,16 +80,21 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`cohere-hc - multi-node research & agent task coordinator built on herdr-core (hc)
+	fmt.Print(`cohere-hc - elastic multi-node research & agent task coordinator built on hc + embedded Raft
 
 Usage: cohere-hc <command> [options]
 
-Coordinator & Diagnostics:
-  coord serve [--listen 127.0.0.1:7420] [--state-dir DIR] [--local] [--write-client-config]
+Coordinator & Cluster:
+  coord serve [--mode single|cluster] [--listen ADDR] [--state-dir DIR] [--local]
+              [--transport auto|hc|ssh] [--ssh-bin PATH] [--node-id ID] [--raft-addr ADDR]
+              [--advertise-http URL] [--bootstrap] [--join SEED_URL] [--witness]
+  coord cluster status | remove --node-id <id> | transfer-leader
+  coord recover-single --state-dir DIR --node-id ID --raft-addr ADDR
   coord backup --dest <path>
-  doctor                                   Check hc, linger, SQLite WAL, mounts & coordinator
+  doctor                                   Check hc, Raft cluster, SQLite WAL, SSH & coordinator
 
 Nodes & Storage Domains:
+  host add --ssh <user@ts-host> [--name NAME] [--slots N] [--gpu N] [--tools ...] [--models ...]
   host sync | ls | configure ...
   domain create --id <id> [--name NAME] [--restricted]
   mount add --host <id> --domain <d> --root <r> --path <abs> [--rw rw|ro] [--sentinel rel] [--sentinel-sha sha]
@@ -154,19 +160,40 @@ func splitCSV(s string) []string {
 
 func cmdCoord(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: cohere-hc coord serve|backup ...")
+		return errors.New("usage: cohere-hc coord serve|cluster|recover-single|backup ...")
 	}
 	switch args[0] {
 	case "serve":
 		fs := flag.NewFlagSet("coord serve", flag.ContinueOnError)
+		mode := fs.String("mode", "single", "Coordinator mode: single or cluster")
 		listen := fs.String("listen", "127.0.0.1:7420", "HTTP listen address")
-		stateDir := fs.String("state-dir", api.DefaultStateDir(), "Local SQLite state directory (must not be NFS/SMB)")
+		stateDir := fs.String("state-dir", api.DefaultStateDir(), "Local SQLite/Raft state directory (must not be NFS/SMB)")
 		localMode := fs.Bool("local", false, "Local single-host mode: auto-register local hc and write client config")
 		writeClientCfg := fs.Bool("write-client-config", false, "Write human client config (0600) to default config path")
-		hcBin := fs.String("hc", "hc", "Path to hc binary")
+		transportMode := fs.String("transport", "auto", "Node transport: auto (local hc + ssh), hc (local hc only), ssh (zero local hc)")
+		hcBin := fs.String("hc", "hc", "Path to local hc binary (ignored when --transport ssh)")
+		defaultSSH := os.Getenv("COHERE_HC_SSH_BIN")
+		if defaultSSH == "" {
+			defaultSSH = "ssh"
+		}
+		sshBin := fs.String("ssh-bin", defaultSSH, "Path to system ssh binary (or env COHERE_HC_SSH_BIN)")
+		nodeID := fs.String("node-id", "", "Unique Raft node ID (default hostname)")
+		raftAddr := fs.String("raft-addr", "127.0.0.1:7421", "Raft TCP listen/advertise address (use Tailscale IP in multi-node)")
+		advHTTP := fs.String("advertise-http", "", "Advertised HTTP URL for peer forwarding (default http://<listen>)")
+		bootstrap := fs.Bool("bootstrap", false, "Bootstrap a new Raft cluster as initial leader")
+		joinURL := fs.String("join", "", "Existing cluster seed HTTP URL to join on startup")
+		witness := fs.Bool("witness", false, "Lightweight voting witness node (participates in quorum, never schedules or stages files)")
 		interval := fs.Duration("interval", 2*time.Second, "Reconcile/schedule tick interval")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+
+		if *nodeID == "" {
+			hn, _ := os.Hostname()
+			if hn == "" {
+				hn = "coord-1"
+			}
+			*nodeID = hn
 		}
 
 		dbPath := filepath.Join(*stateDir, "cohere.db")
@@ -181,29 +208,93 @@ func cmdCoord(args []string) error {
 			return err
 		}
 
-		tr := transport.NewHCTargetTransport(*hcBin)
-		coord := api.NewCoordinator(st, tr, *stateDir)
-		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer cancel()
-
-		if _, err := coord.SyncHosts(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: initial hc host sync failed: %v\n", err)
-		}
-
 		ln, err := net.Listen("tcp", *listen)
 		if err != nil {
 			return err
 		}
 		baseURL := "http://" + ln.Addr().String()
+		if *advHTTP != "" {
+			baseURL = strings.TrimRight(*advHTTP, "/")
+		}
+
+		// Build transport layer: pure SSH mode needs ZERO local hc binary on coordinator!
+		var localTr *transport.HCTargetTransport
+		var sshTr *transport.SSHDirectTransport
+		switch *transportMode {
+		case "ssh":
+			sshTr = transport.NewSSHDirectTransport(*sshBin, nil)
+		case "hc":
+			localTr = transport.NewHCTargetTransport(*hcBin)
+		default: // "auto"
+			if _, err := exec.LookPath(*hcBin); err == nil {
+				localTr = transport.NewHCTargetTransport(*hcBin)
+			}
+			sshTr = transport.NewSSHDirectTransport(*sshBin, nil)
+		}
+		hybTr := transport.NewHybridTransport(localTr, sshTr)
+
+		var applier cluster.Applier
+		if *mode == "cluster" {
+			rn, err := cluster.StartRaftNode(st, cluster.RaftConfig{
+				NodeID:    *nodeID,
+				RaftAddr:  *raftAddr,
+				HTTPURL:   baseURL,
+				StateDir:  *stateDir,
+				Bootstrap: *bootstrap,
+				Witness:   *witness,
+			})
+			if err != nil {
+				return err
+			}
+			defer rn.Close()
+			applier = rn
+		} else {
+			applier = cluster.NewSingleApplier(st, *nodeID, baseURL)
+		}
+
+		coord := api.NewClusterCoordinator(st, hybTr, *stateDir, applier)
+		if sshTr != nil {
+			sshTr.PeersFn = coord.SSHHostTargets
+		}
+
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+
 		if *localMode || *writeClientCfg {
 			cfgPath := api.DefaultClientConfigPath()
 			if err := api.SaveClientConfig(cfgPath, api.ClientConfig{
-				CoordinatorURL: baseURL,
-				Token:          tokens.HumanToken,
-				Role:           domain.RoleHuman,
-				ActorName:      os.Getenv("USER"),
+				CoordinatorURL:  baseURL,
+				CoordinatorURLs: []string{baseURL},
+				Token:           tokens.HumanToken,
+				ClusterSecret:   tokens.ClusterSecret,
+				Role:            domain.RoleHuman,
+				ActorName:       os.Getenv("USER"),
 			}); err != nil {
 				return err
+			}
+		}
+
+		if *mode == "single" {
+			if _, err := coord.SyncHosts(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: initial host sync failed: %v\n", err)
+			}
+		} else if *joinURL != "" {
+			seedCli := api.NewClient(api.ClientConfig{
+				CoordinatorURL: *joinURL,
+				Token:          tokens.HumanToken,
+				ClusterSecret:  tokens.ClusterSecret,
+				Role:           domain.RoleHuman,
+				ActorName:      *nodeID,
+			})
+			rn := applier.(*cluster.RaftNode)
+			if err := seedCli.ClusterJoin(ctx, domain.ClusterPeer{
+				NodeID:   *nodeID,
+				RaftAddr: rn.RaftAddr(),
+				HTTPURL:  baseURL,
+				Voter:    true,
+				Witness:  *witness,
+			}); err != nil {
+				return fmt.Errorf("join cluster via %s: %w", *joinURL, err)
 			}
 		}
 
@@ -216,11 +307,71 @@ func cmdCoord(args []string) error {
 			_ = srv.Shutdown(shutCtx)
 		}()
 
-		fmt.Fprintf(os.Stderr, "cohere-hc coordinator listening on %s (state=%s, local_core_id=%s)\n", baseURL, *stateDir, coord.LocalCoreID)
+		fmt.Fprintf(os.Stderr, "cohere-hc coordinator listening on %s (mode=%s, transport=%s, node=%s, witness=%t, state=%s)\n",
+			baseURL, *mode, *transportMode, *nodeID, *witness, *stateDir)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
 		return nil
+
+	case "cluster":
+		if len(args) < 2 {
+			return errors.New("usage: cohere-hc coord cluster status|remove|transfer-leader")
+		}
+		cli, err := mustClient()
+		if err != nil {
+			return err
+		}
+		ctx := context.Background()
+		switch args[1] {
+		case "status":
+			st, err := cli.ClusterStatus(ctx)
+			if err != nil {
+				return err
+			}
+			return printJSON(st)
+		case "remove":
+			fs := flag.NewFlagSet("coord cluster remove", flag.ContinueOnError)
+			nid := fs.String("node-id", "", "Node ID to remove")
+			if err := fs.Parse(args[2:]); err != nil {
+				return err
+			}
+			if *nid == "" {
+				return errors.New("--node-id is required")
+			}
+			if err := cli.ClusterRemove(ctx, *nid); err != nil {
+				return err
+			}
+			return printJSON(map[string]any{"removed": *nid})
+		case "transfer-leader":
+			if err := cli.ClusterTransferLeader(ctx); err != nil {
+				return err
+			}
+			return printJSON(map[string]any{"transferred": true})
+		default:
+			return fmt.Errorf("unknown cluster subcommand %q", args[1])
+		}
+
+	case "recover-single":
+		fs := flag.NewFlagSet("coord recover-single", flag.ContinueOnError)
+		stateDir := fs.String("state-dir", api.DefaultStateDir(), "Local Raft state directory")
+		nodeID := fs.String("node-id", "", "This node's Raft ID")
+		raftAddr := fs.String("raft-addr", "127.0.0.1:7421", "This node's Raft TCP address")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *nodeID == "" {
+			return errors.New("--node-id is required")
+		}
+		st, err := store.Open(filepath.Join(*stateDir, "cohere.db"))
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		if err := cluster.RecoverSingleNode(st, *stateDir, *nodeID, *raftAddr); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"recovered": true, "node_id": *nodeID, "raft_addr": *raftAddr})
 
 	case "backup":
 		fs := flag.NewFlagSet("coord backup", flag.ContinueOnError)
@@ -247,7 +398,7 @@ func cmdCoord(args []string) error {
 
 func cmdHost(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: cohere-hc host sync|ls|configure")
+		return errors.New("usage: cohere-hc host add|sync|ls|configure")
 	}
 	cli, err := mustClient()
 	if err != nil {
@@ -255,6 +406,36 @@ func cmdHost(args []string) error {
 	}
 	ctx := context.Background()
 	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("host add", flag.ContinueOnError)
+		sshTarget := fs.String("ssh", "", "Tailscale/SSH target (e.g. user@node-c.tailnet.ts.net)")
+		name := fs.String("name", "", "Display name")
+		hcBin := fs.String("hc-binary", "hc", "Remote hc binary path")
+		hcSession := fs.String("hc-session", "", "Optional remote HC_SESSION")
+		slots := fs.Int("slots", 2, "Total concurrent slots")
+		cpu := fs.Int("cpu", 0, "Total CPU cores")
+		gpu := fs.Int("gpu", 0, "Total GPUs")
+		tools := fs.String("tools", "", "Comma-separated available tools")
+		models := fs.String("models", "", "Comma-separated allowed models")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *sshTarget == "" {
+			return errors.New("--ssh is required")
+		}
+		resp, err := cli.Command(ctx, "", "host.add_ssh", map[string]any{
+			"ssh_target":      *sshTarget,
+			"name":            *name,
+			"hc_binary":       *hcBin,
+			"hc_session":      *hcSession,
+			"total_resources": domain.ResourceSpec{Slots: *slots, CPU: *cpu, GPU: *gpu},
+			"available_tools": splitCSV(*tools),
+			"allowed_models":  splitCSV(*models),
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
 	case "sync":
 		resp, err := cli.Command(ctx, "", "host.sync", nil)
 		if err != nil {
@@ -272,6 +453,8 @@ func cmdHost(args []string) error {
 		id := fs.String("id", "", "Host permanent core.id")
 		name := fs.String("name", "", "Display name")
 		machine := fs.String("machine", "", "hc machine alias")
+		sshTarget := fs.String("ssh", "", "Tailscale/SSH target")
+		mode := fs.String("transport", "", "Transport mode: local_hc|hc_machine|ssh_hc")
 		slots := fs.Int("slots", 2, "Total concurrent slots")
 		cpu := fs.Int("cpu", 0, "Total CPU cores")
 		gpu := fs.Int("gpu", 0, "Total GPUs")
@@ -287,6 +470,8 @@ func cmdHost(args []string) error {
 			"host_id":         *id,
 			"name":            *name,
 			"hc_machine_name": *machine,
+			"transport_mode":  *mode,
+			"ssh_target":      *sshTarget,
 			"total_resources": domain.ResourceSpec{Slots: *slots, CPU: *cpu, GPU: *gpu},
 			"available_tools": splitCSV(*tools),
 			"allowed_models":  splitCSV(*models),
@@ -358,7 +543,7 @@ func cmdMount(args []string) error {
 	case "verify":
 		fs := flag.NewFlagSet("mount verify", flag.ContinueOnError)
 		hostID := fs.String("host", "", "Host ID")
-		domainID := fs.String("domain", "", "Domain ID")
+		domainID := fs.String("domain", "", "Storage domain ID")
 		rootID := fs.String("root", "", "Root ID")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -690,8 +875,6 @@ func cmdArtifact(args []string) error {
 	return printJSON(filtered)
 }
 
-// cmdMod is the thin client invoked by the Herdr JS Mod (`exec("cohere-hc", ["mod", ...])`).
-// Credentials are read privately from 0600 client.json and never passed as arguments.
 func cmdMod(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: cohere-hc mod snapshot|events|action")
@@ -759,10 +942,10 @@ func cmdRunWrapper(args []string) error {
 		return err
 	}
 	var spec struct {
-		Argv         []string `json:"argv"`
-		Cwd          string   `json:"cwd"`
-		ResultPath   string   `json:"result_path"`
-		OutputPaths  []string `json:"output_paths"`
+		Argv        []string `json:"argv"`
+		Cwd         string   `json:"cwd"`
+		ResultPath  string   `json:"result_path"`
+		OutputPaths []string `json:"output_paths"`
 	}
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return err
@@ -817,6 +1000,11 @@ func cmdRunWrapper(args []string) error {
 func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", api.DefaultStateDir(), "State directory to inspect")
+	defaultSSH := os.Getenv("COHERE_HC_SSH_BIN")
+	if defaultSSH == "" {
+		defaultSSH = "ssh"
+	}
+	sshBin := fs.String("ssh-bin", defaultSSH, "Path to system ssh binary to check (or env COHERE_HC_SSH_BIN)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -828,26 +1016,37 @@ func cmdDoctor(args []string) error {
 		"state_dir": *stateDir,
 	}
 
-	// 1. Check hc binary and identity.
-	tr := transport.NewHCTargetTransport("hc")
-	if id, err := tr.ProbeHost(ctx, transport.HostTarget{}); err != nil {
-		report["hc"] = map[string]any{"ok": false, "error": err.Error()}
+	// 1. Check local hc binary (optional for pure SSH coordinators).
+	if _, lookErr := exec.LookPath("hc"); lookErr != nil {
+		report["hc"] = map[string]any{"ok": false, "optional_for_ssh_coord": true, "error": "hc not found in PATH"}
 	} else {
-		report["hc"] = map[string]any{
-			"ok":                         true,
-			"core_id":                    id.CoreID,
-			"core_name":                  id.CoreName,
-			"version":                    id.HCVersion,
-			"generation":                 id.Generation,
-			"keeps_running_after_logout": id.KeepsRunningAfterLogout,
-			"logout_linger_user":         id.LogoutLingerUser,
+		tr := transport.NewHCTargetTransport("hc")
+		if id, err := tr.ProbeHost(ctx, transport.HostTarget{TransportMode: "local_hc"}); err != nil {
+			report["hc"] = map[string]any{"ok": false, "error": err.Error()}
+		} else {
+			report["hc"] = map[string]any{
+				"ok":                         true,
+				"core_id":                    id.CoreID,
+				"core_name":                  id.CoreName,
+				"version":                    id.HCVersion,
+				"generation":                 id.Generation,
+				"keeps_running_after_logout": id.KeepsRunningAfterLogout,
+				"logout_linger_user":         id.LogoutLingerUser,
+			}
+		}
+		if machines, err := tr.ListMachines(ctx); err == nil {
+			report["hc_machines"] = machines
 		}
 	}
-	if machines, err := tr.ListMachines(ctx); err == nil {
-		report["hc_machines"] = machines
+
+	// 2. Check configured system ssh binary for direct SSH transport.
+	if sshPath, err := exec.LookPath(*sshBin); err == nil {
+		report["ssh"] = map[string]any{"ok": true, "configured": *sshBin, "path": sshPath}
+	} else {
+		report["ssh"] = map[string]any{"ok": false, "configured": *sshBin, "error": err.Error()}
 	}
 
-	// 2. Check SQLite WAL state directory.
+	// 3. Check SQLite WAL state directory.
 	dbPath := filepath.Join(*stateDir, "cohere.db")
 	if _, err := os.Stat(dbPath); err == nil {
 		if st, err := store.Open(dbPath); err != nil {
@@ -861,13 +1060,16 @@ func cmdDoctor(args []string) error {
 		report["sqlite"] = map[string]any{"ok": true, "initialized": false, "path": dbPath}
 	}
 
-	// 3. Check coordinator connectivity via client config.
+	// 4. Check coordinator connectivity & cluster status.
 	if cli, err := mustClient(); err != nil {
 		report["coordinator"] = map[string]any{"ok": false, "error": err.Error()}
 	} else if health, err := cli.Health(ctx); err != nil {
-		report["coordinator"] = map[string]any{"ok": false, "url": cli.BaseURL, "error": err.Error()}
+		report["coordinator"] = map[string]any{"ok": false, "urls": cli.BaseURLs, "error": err.Error()}
 	} else {
-		report["coordinator"] = map[string]any{"ok": true, "url": cli.BaseURL, "health": health}
+		report["coordinator"] = map[string]any{"ok": true, "urls": cli.BaseURLs, "health": health}
+		if cst, err := cli.ClusterStatus(ctx); err == nil {
+			report["cluster"] = cst
+		}
 	}
 
 	return printJSON(report)

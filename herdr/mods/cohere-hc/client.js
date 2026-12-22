@@ -10,6 +10,7 @@ export class CohereClient {
     this.execFn = execFn;
     this.binary = options.binary || "cohere-hc";
     this.online = false;
+    this.clusterStatus = null;
     this.lastSeq = 0;
     this.lastSyncAt = null;
     this.lastError = null;
@@ -48,6 +49,7 @@ export class CohereClient {
         attempts: data.attempts || [],
       };
       this.lastSeq = this.snapshot.seq;
+      this.clusterStatus = data.cluster_status || null;
       this.online = true;
       this.lastSyncAt = new Date().toISOString();
       this.lastError = null;
@@ -66,6 +68,9 @@ export class CohereClient {
       const data = typeof raw === "string" ? JSON.parse(raw) : raw;
       const events = data.events || [];
       const latestSeq = data.latest_seq || this.lastSeq;
+      if (data.cluster_status) {
+        this.clusterStatus = data.cluster_status;
+      }
       this.online = true;
       this.lastSyncAt = new Date().toISOString();
       this.lastError = null;
@@ -82,13 +87,25 @@ export class CohereClient {
     }
   }
 
-  // Executes an idempotent write command. Strictly refused when offline so the UI never fakes success.
+  hasQuorum() {
+    if (!this.clusterStatus) return true;
+    return this.clusterStatus.has_quorum !== false;
+  }
+
+  // Executes an idempotent write command. Strictly refused when offline or without cluster quorum.
   async sendAction(action, payload = {}, explicitCommandId = "") {
     if (!this.online) {
       return {
         ok: false,
         blockedOffline: true,
         error: `Coordinator offline (last synced #${this.lastSeq}); write actions are disabled.`,
+      };
+    }
+    if (!this.hasQuorum()) {
+      return {
+        ok: false,
+        blockedNoQuorum: true,
+        error: `Cluster has no quorum leader (read-only safety mode #${this.lastSeq}); write actions are disabled.`,
       };
     }
 

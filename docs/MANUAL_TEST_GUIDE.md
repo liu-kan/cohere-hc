@@ -283,18 +283,80 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
 
 ---
 
-## 6. Herdr 桌面端与安装/卸载复核
+## 6. 场景五：V2 嵌入式 Raft 弹性集群 + 零 `hc` 协调端 + 切主与孤岛恢复复核
 
-### 6.1 桌面端 Mod 校验（macOS / glibc ≥ 2.35 Linux）
+**目标**：验证通过 Tailscale Mesh 组建 2+1（Witness）或 3 节点高可用协调集群、协调端完全不装 `hc` 经 SSH 直连执行节点、Follower 透明转发、Leader 宕机自动接管对账，以及失多数派只读锁定与 `recover-single` 显式恢复。
+
+### 6.1 零 `hc` 协调端与系统 SSH 节点纳管
+1. 在 3 台 Tailscale 主机（或本机 3 个端口 + 独立 `--state-dir`）拷贝相同的 `tokens.json`（`0600`），启动 `--mode cluster --transport ssh`（默认调用系统 `ssh` 客户端，而非 `tailscale ssh`；可通过 `--ssh-bin /path/to/ssh` 或环境变量 `COHERE_HC_SSH_BIN` 指定 `ssh` 程序路径）：
+   ```bash
+   # 节点 B1（初始 Leader）
+   cohere-hc coord serve --mode cluster --transport ssh --ssh-bin /usr/bin/ssh --bootstrap \
+     --node-id b1 --listen 100.64.0.1:7420 --raft-addr 100.64.0.1:7421 \
+     --advertise-http http://100.64.0.1:7420 --state-dir ~/.local/state/cohere-b1
+
+   # 节点 B2（热备全量 Voter）
+   cohere-hc coord serve --mode cluster --transport ssh \
+     --node-id b2 --listen 100.64.0.2:7420 --raft-addr 100.64.0.2:7421 \
+     --advertise-http http://100.64.0.2:7420 --join http://100.64.0.1:7420 \
+     --state-dir ~/.local/state/cohere-b2
+
+   # 节点 B3（轻量见证 Witness：不跑调度与中转，仅投票）
+   cohere-hc coord serve --mode cluster --witness --transport ssh \
+     --node-id b3 --listen 100.64.0.3:7420 --raft-addr 100.64.0.3:7421 \
+     --advertise-http http://100.64.0.3:7420 --join http://100.64.0.1:7420 \
+     --state-dir ~/.local/state/cohere-b3
+   ```
+2. 将客户端 `~/.config/cohere-hc/client.json` 配置为多地址 `coordinator_urls: ["http://100.64.0.2:7420", "http://100.64.0.1:7420", "http://100.64.0.3:7420"]`（故意把 Follower B2 放第一位验证透明转发）。
+3. 通过 SSH 直连纳管执行节点 C（协调端 B1/B2/B3 本机无需安装 `hc`）：
+   ```bash
+   cohere-hc host add --ssh liuk@gpu-c.tailnet.ts.net --slots 4 --gpu 1
+   cohere-hc coord cluster status
+   ```
+   **复核要点**：
+   - `cluster status` 显示 `mode: "cluster"`、`has_quorum: true`、3 个 peers（其中 `b3.witness == true`）。
+   - `host ls` 中节点 C 的 `transport_mode == "ssh_hc"` 且已锁定永久 `core.id`。
+
+### 6.2 运行中杀掉 Leader B1 验证无损切主与幂等重试
+1. 提交一个运行 20 秒的任务并在审批时显式指定固定 `command_id`：
+   ```bash
+   cohere-hc mod action --command-id "cmd-failover-test-1" --action "plan.approve" --payload "{\"approval_id\":\"$PLAN_APP\"}"
+   ```
+2. 确认任务在节点 C 上启动后，**直接 `kill -9` 杀掉 Leader B1**。
+3. 等待 2~3 秒执行 `cohere-hc coord cluster status`：
+   - **复核点 1（Witness 不抢调度权）**：新 Leader 必须为全量节点 `b2`（即使 `b3` 短暂当选也会自动让权给 `b2`），且 `term` 严格递增。
+4. 再次重放同一条 `command_id`：
+   ```bash
+   cohere-hc mod action --command-id "cmd-failover-test-1" --action "plan.approve" --payload "{\"approval_id\":\"$PLAN_APP\"}"
+   ```
+   - **复核点 2（跨切主幂等）**：客户端自动切至 `b2`，返回 `"replayed": true`，绝不重复派发。
+5. 等待节点 C 上的任务跑完，确认 `b2` 自动经 SSH 对账完成产物核验并将任务推进至 `done`（若原任务处于跨机中转阶段，确认 `b2` 自动复位缺失分块并完整经 SHA-256 落盘）。
+
+### 6.3 失多数派只读锁定与孤岛显式恢复
+1. 再关闭 Witness B3（此时 3 节点仅剩 B2 存活，失去多数派）。
+2. 执行任意写操作（如 `cohere-hc project create --name should-fail`）：
+   - **复核点 3（防脑裂锁写）**：必须返回 `503 no_quorum_leader`，拒绝写入与派发；Herdr Mod 顶部高亮显示 `DEGRADED · No Quorum (Read-Only)` 且写按钮全部禁用。
+3. 停止 B2 后执行显式孤岛降级恢复：
+   ```bash
+   cohere-hc coord recover-single --state-dir ~/.local/state/cohere-b2 --node-id b2 --raft-addr 100.64.0.2:7421
+   ```
+   重新启动 B2（不加 `--bootstrap` 与 `--join`），确认 B2 恢复可写并保留原有全部项目、审批与任务历史。
+
+---
+
+## 7. Herdr 桌面端与安装/卸载复核
+
+### 7.1 桌面端 Mod 校验（macOS / glibc ≥ 2.35 Linux）
 ```bash
 herdr-app check herdr/mods/cohere-hc
 ```
 
-### 6.2 分角色安装与卸载检查
+### 7.2 分角色安装与卸载检查
 ```bash
 # 沙盒化演练（不影响本机真实配置）
 TMP_HOME="$(mktemp -d /tmp/chc-inst.XXXXXX)"
 HOME="$TMP_HOME" ./scripts/install.sh --role local --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/state"
+HOME="$TMP_HOME" ./scripts/install.sh --role witness --node-id w1 --listen 127.0.0.1:7430 --raft-addr 127.0.0.1:7431 --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/wstate"
 ls -la "$TMP_HOME/bin/cohere-hc" \
        "$TMP_HOME/.config/herdr-app/mods/cohere-hc" \
        "$TMP_HOME/.config/herdr-app/layouts/cohere-hc.json"
@@ -306,16 +368,16 @@ HOME="$TMP_HOME" ./scripts/uninstall.sh --bin-dir "$TMP_HOME/bin" --state-dir "$
 rm -rf "$TMP_HOME"
 ```
 
-### 6.3 Herdr UI 交互核验清单
+### 7.3 Herdr UI 交互核验清单
 在安装桌面角色（`./scripts/install.sh --role desktop`）并在 Herdr 中执行 `layout.switch { name: "cohere-hc" }` 后逐项确认：
 - [ ] **全局池与 Space 隔离**：切换 Herdr Space 仅改变任务列表筛选器，Inbox 未处理审批数不丢失。
 - [ ] **4 类审批卡完整展示**：`plan_approval`、`busy_exception`、`transfer_approval`（入站/回传逐文件展示 SHA-256、大小与过期时间）、`question / review / unknown`。
-- [ ] **离线安全态**：停止协调端后，顶部出现 `OFFLINE · Last synced #<seq> — write actions disabled`，所有审批/取消按钮禁用，不出现伪成功。
+- [ ] **离线与无 Quorum 安全态**：停止协调端后顶部出现 `OFFLINE · Last synced #<seq> — write actions disabled`；集群失去多数派时顶部出现 `DEGRADED · No Quorum (Read-Only · #<seq>) — write actions disabled`，所有审批/取消按钮禁用，不出现伪成功。
 - [ ] **标签核验精确跳终端**：已打开终端触发 `pane.focus`；后台终端触发 `terminal.peek` / `terminal.keep` 并给出 `hc attach <addr>`；未绑定主机或 `cohere.epoch` 不匹配时提示重新绑定，**绝不盲猜跳转**。
 
 ---
 
-## 7. 最终人工复核签收表
+## 8. 最终人工复核签收表
 
 | 编号 | 复核项目 | 通过标准 | 结果 |
 | --- | --- | --- | --- |
@@ -325,4 +387,5 @@ rm -rf "$TMP_HOME"
 | R4 | 场景 2：多节点共享存储科研流 + 桌面离线容错 | A 离线 B/C 继续完成，域内传输 0 字节 | [ ] |
 | R5 | 场景 3：忙碌去重卡 + 破例互斥 + 双向独立传输审批 | 仅 1 张卡，未批零复制，回传独立审批 | [ ] |
 | R6 | 场景 4：Agent 403 红线、防逃逸、幂等、`unknown` 锁、重启对账、备份 | 全部红线精准拦截且可恢复 | [ ] |
-| R7 | Herdr 桌面 Mod + 分角色安装/卸载 | 离线禁写、精确跳终端、卸载干净 | [ ] |
+| R7 | 场景 5：V2 嵌入式 Raft 2+1/3 节点、零 `hc` SSH 协调端、切主对账与孤岛恢复 | 杀 Leader 自动接管、失 Quorum 锁写、`recover-single` 正常 | [ ] |
+| R8 | Herdr 桌面 Mod + 分角色安装/卸载（含 `--role witness`） | 离线/无 Quorum 禁写、精确跳终端、卸载干净 | [ ] |

@@ -22,10 +22,79 @@ type Runner struct {
 	Store     *store.Store
 	Transport transport.NodeTransport
 	Transfer  *transfer.Engine
+	Replicate func(ctx context.Context, typ string, payload any) (json.RawMessage, error)
 }
 
 func New(st *store.Store, tr transport.NodeTransport, xfr *transfer.Engine) *Runner {
 	return &Runner{Store: st, Transport: tr, Transfer: xfr}
+}
+
+func (r *Runner) releasePreLaunch(ctx context.Context, attemptID string, reason domain.WaitReason, errMsg string) error {
+	if r.Replicate == nil {
+		return r.Store.ReleaseAttemptPreLaunchTx(ctx, attemptID, reason, errMsg)
+	}
+	_, err := r.Replicate(ctx, "attempt.release_prelaunch", map[string]any{"attempt_id": attemptID, "reason": reason, "err_msg": errMsg})
+	return err
+}
+
+func (r *Runner) markRunning(ctx context.Context, attemptID, terminalAddr, stagingDir string) error {
+	if r.Replicate == nil {
+		return r.Store.MarkAttemptRunning(ctx, attemptID, terminalAddr, stagingDir)
+	}
+	_, err := r.Replicate(ctx, "attempt.mark_running", map[string]any{"attempt_id": attemptID, "terminal_address": terminalAddr, "staging_dir": stagingDir})
+	return err
+}
+
+func (r *Runner) updateOSC(ctx context.Context, attemptID, state, kind, msg string) error {
+	if r.Replicate == nil {
+		return r.Store.UpdateAttemptOSC(ctx, attemptID, state, kind, msg)
+	}
+	_, err := r.Replicate(ctx, "attempt.update_osc", map[string]any{"attempt_id": attemptID, "state": state, "kind": kind, "msg": msg})
+	return err
+}
+
+func (r *Runner) transitionUnknown(ctx context.Context, attemptID, reason string) error {
+	if r.Replicate == nil {
+		return r.Store.TransitionAttemptUnknown(ctx, attemptID, reason)
+	}
+	_, err := r.Replicate(ctx, "attempt.transition_unknown", map[string]any{"attempt_id": attemptID, "reason": reason})
+	return err
+}
+
+func (r *Runner) confirmCancel(ctx context.Context, attemptID string) error {
+	if r.Replicate == nil {
+		return r.Store.ConfirmCancelAttemptTx(ctx, attemptID)
+	}
+	_, err := r.Replicate(ctx, "attempt.confirm_cancel", map[string]any{"attempt_id": attemptID})
+	return err
+}
+
+func (r *Runner) markFailed(ctx context.Context, attemptID string, exitCode *int, errMsg string) error {
+	if r.Replicate == nil {
+		return r.Store.MarkAttemptFailedTx(ctx, attemptID, exitCode, errMsg)
+	}
+	_, err := r.Replicate(ctx, "attempt.mark_failed", map[string]any{"attempt_id": attemptID, "exit_code": exitCode, "err_msg": errMsg})
+	return err
+}
+
+func (r *Runner) publishArtifacts(ctx context.Context, attemptID string, exitCode int, artifacts []domain.ArtifactVersion, needsOutputTransfer bool) (domain.TaskStatus, error) {
+	if r.Replicate == nil {
+		return r.Store.PublishArtifactsTx(ctx, attemptID, exitCode, artifacts, needsOutputTransfer)
+	}
+	raw, err := r.Replicate(ctx, "attempt.publish_artifacts", map[string]any{
+		"attempt_id":            attemptID,
+		"exit_code":             exitCode,
+		"artifacts":             artifacts,
+		"needs_output_transfer": needsOutputTransfer,
+	})
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Status domain.TaskStatus `json:"status"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out.Status, nil
 }
 
 // LaunchAttempt performs secondary pre-dispatch verification of mounts/inputs/policy,
@@ -51,14 +120,14 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 	for _, m := range mounts {
 		mountIdx[m.DomainID+"/"+m.RootID] = m
 	}
-	target := transport.HostTarget{HostID: host.ID, HCMachineName: host.HCMachineName}
+	target := transport.TargetFromHost(host)
 
 	// Secondary pre-dispatch verification: check mounts, sentinels, symlink safety, and input hashes.
 	relByRoot := make(map[string][]string)
 	if task.WorkdirURI != "" {
 		u, err := domain.ParseLogicalURI(task.WorkdirURI)
 		if err != nil {
-			_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitNoMountMapping, err.Error())
+			_ = r.releasePreLaunch(ctx, att.ID, domain.WaitNoMountMapping, err.Error())
 			return err
 		}
 		if u.RelPath != "" {
@@ -75,7 +144,7 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 		}
 		u, err := domain.ParseLogicalURI(in.URI)
 		if err != nil {
-			_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitNoMountMapping, err.Error())
+			_ = r.releasePreLaunch(ctx, att.ID, domain.WaitNoMountMapping, err.Error())
 			return err
 		}
 		relByRoot[u.DomainID+"/"+u.RootID] = append(relByRoot[u.DomainID+"/"+u.RootID], u.RelPath)
@@ -83,7 +152,7 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 	for _, out := range task.Outputs {
 		u, err := domain.ParseLogicalURI(out.URI)
 		if err != nil {
-			_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitNoMountMapping, err.Error())
+			_ = r.releasePreLaunch(ctx, att.ID, domain.WaitNoMountMapping, err.Error())
 			return err
 		}
 		// Exception hosts might not mount primary output domain directly; outputs stage locally then return via transfer_out.
@@ -91,7 +160,7 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 			relByRoot[u.DomainID+"/"+u.RootID] = append(relByRoot[u.DomainID+"/"+u.RootID], u.RelPath)
 		} else if !att.IsException {
 			msg := fmt.Sprintf("missing output mount %s/%s on %s", u.DomainID, u.RootID, host.ID)
-			_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitNoMountMapping, msg)
+			_ = r.releasePreLaunch(ctx, att.ID, domain.WaitNoMountMapping, msg)
 			return errors.New(msg)
 		}
 	}
@@ -104,16 +173,16 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 				continue
 			}
 			msg := fmt.Sprintf("mount %s missing on host %s", rootKey, host.ID)
-			_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitNoMountMapping, msg)
+			_ = r.releasePreLaunch(ctx, att.ID, domain.WaitNoMountMapping, msg)
 			return errors.New(msg)
 		}
 		res, err := r.Transport.VerifyMount(ctx, target, m, rels)
 		if err != nil {
-			_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitAllHostsOffline, err.Error())
+			_ = r.releasePreLaunch(ctx, att.ID, domain.WaitAllHostsOffline, err.Error())
 			return err
 		}
 		if !res.OK {
-			_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitNoMountMapping, res.Error)
+			_ = r.releasePreLaunch(ctx, att.ID, domain.WaitNoMountMapping, res.Error)
 			return fmt.Errorf("pre-dispatch mount verify failed on %s: %s", host.ID, res.Error)
 		}
 		for rel, meta := range res.Files {
@@ -154,14 +223,14 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 		if !ok || !meta.Exists {
 			if in.Required {
 				msg := fmt.Sprintf("required input %s missing on host %s", in.URI, host.ID)
-				_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitNoMountMapping, msg)
+				_ = r.releasePreLaunch(ctx, att.ID, domain.WaitNoMountMapping, msg)
 				return errors.New(msg)
 			}
 			continue
 		}
 		if in.ExpectedSHA256 != "" && !strings.EqualFold(meta.SHA256, in.ExpectedSHA256) {
 			msg := fmt.Sprintf("input %s checksum mismatch: got %s want %s", in.URI, meta.SHA256, in.ExpectedSHA256)
-			_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitNoMountMapping, msg)
+			_ = r.releasePreLaunch(ctx, att.ID, domain.WaitNoMountMapping, msg)
 			return errors.New(msg)
 		}
 		bundleInputs = append(bundleInputs, domain.BundleInput{
@@ -200,11 +269,11 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 	briefMD := domain.RenderBriefMarkdown(bundle)
 
 	if err := r.writeHostFile(ctx, target, filepath.Join(attemptDir, "context.json"), bundleJSON); err != nil {
-		_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitAllHostsOffline, err.Error())
+		_ = r.releasePreLaunch(ctx, att.ID, domain.WaitAllHostsOffline, err.Error())
 		return err
 	}
 	if err := r.writeHostFile(ctx, target, filepath.Join(attemptDir, "BRIEF.md"), []byte(briefMD)); err != nil {
-		_ = r.Store.ReleaseAttemptPreLaunchTx(ctx, att.ID, domain.WaitAllHostsOffline, err.Error())
+		_ = r.releasePreLaunch(ctx, att.ID, domain.WaitAllHostsOffline, err.Error())
 		return err
 	}
 
@@ -213,6 +282,9 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 		"cohere.task":    task.ID,
 		"cohere.attempt": att.ID,
 		"cohere.epoch":   strconv.FormatInt(att.Epoch, 10),
+	}
+	if att.LeaderTerm > 0 {
+		labels["cohere.term"] = strconv.FormatUint(att.LeaderTerm, 10)
 	}
 	env := map[string]string{
 		"COHERE_PROJECT_ID":    task.ProjectID,
@@ -235,15 +307,15 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 	})
 	if err != nil {
 		// Ambiguous launch outcome (e.g. network drop after spawn): lock task in `unknown`!
-		_ = r.Store.TransitionAttemptUnknown(ctx, att.ID, fmt.Sprintf("launch receipt uncertain: %v", err))
+		_ = r.transitionUnknown(ctx, att.ID, fmt.Sprintf("launch receipt uncertain: %v", err))
 		return err
 	}
 
-	return r.Store.MarkAttemptRunning(ctx, att.ID, handle.Address, stagingOutDir)
+	return r.markRunning(ctx, att.ID, handle.Address, stagingOutDir)
 }
 
 func (r *Runner) writeHostFile(ctx context.Context, target transport.HostTarget, absPath string, content []byte) error {
-	if target.HCMachineName == "" {
+	if target.HCMachineName == "" && target.TransportMode != "ssh_hc" && target.SSHTarget == "" {
 		if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 			return err
 		}
@@ -293,7 +365,7 @@ func (r *Runner) HandleTerminalEvent(ctx context.Context, ev transport.TerminalE
 	switch ev.Type {
 	case "status":
 		if ev.Status != nil {
-			return r.Store.UpdateAttemptOSC(ctx, attID, ev.Status.State, ev.Status.Kind, ev.Status.Msg)
+			return r.updateOSC(ctx, attID, ev.Status.State, ev.Status.Kind, ev.Status.Msg)
 		}
 	case "finished":
 		att, err := r.Store.GetAttempt(ctx, attID)
@@ -301,7 +373,7 @@ func (r *Runner) HandleTerminalEvent(ctx context.Context, ev transport.TerminalE
 			return err
 		}
 		if att.Status == domain.AttemptCanceling {
-			return r.Store.ConfirmCancelAttemptTx(ctx, att.ID)
+			return r.confirmCancel(ctx, att.ID)
 		}
 		exitCode := 1
 		if ev.ExitCode != nil {
@@ -310,7 +382,7 @@ func (r *Runner) HandleTerminalEvent(ctx context.Context, ev transport.TerminalE
 		_, err = r.VerifyAndFinalizeAttempt(ctx, attID, exitCode)
 		return err
 	case "lost":
-		return r.Store.TransitionAttemptUnknown(ctx, attID, "hc terminal holder lost unexpectedly")
+		return r.transitionUnknown(ctx, attID, "hc terminal holder lost unexpectedly")
 	}
 	return nil
 }
@@ -333,7 +405,7 @@ func (r *Runner) VerifyAndFinalizeAttempt(ctx context.Context, attemptID string,
 		return "", store.ErrPublishRevoked
 	}
 	if exitCode != 0 {
-		err := r.Store.MarkAttemptFailedTx(ctx, att.ID, &exitCode, fmt.Sprintf("command exited with code %d", exitCode))
+		err := r.markFailed(ctx, att.ID, &exitCode, fmt.Sprintf("command exited with code %d", exitCode))
 		return domain.TaskFailed, err
 	}
 
@@ -341,7 +413,7 @@ func (r *Runner) VerifyAndFinalizeAttempt(ctx context.Context, attemptID string,
 	if err != nil {
 		return "", err
 	}
-	target := transport.HostTarget{HostID: host.ID, HCMachineName: host.HCMachineName}
+	target := transport.TargetFromHost(host)
 
 	// Run optional verify_command before accepting outputs.
 	if len(task.VerifyCommand) > 0 {
@@ -356,7 +428,7 @@ func (r *Runner) VerifyAndFinalizeAttempt(ctx context.Context, attemptID string,
 			} else {
 				msg = fmt.Sprintf("verify_command exit=%d stderr=%s", *resp.Code, strings.TrimSpace(string(resp.Stderr)))
 			}
-			_ = r.Store.MarkAttemptFailedTx(ctx, att.ID, &exitCode, msg)
+			_ = r.markFailed(ctx, att.ID, &exitCode, msg)
 			return domain.TaskFailed, errors.New(msg)
 		}
 	}
@@ -376,7 +448,7 @@ func (r *Runner) VerifyAndFinalizeAttempt(ctx context.Context, attemptID string,
 	for _, out := range task.Outputs {
 		u, err := domain.ParseLogicalURI(out.URI)
 		if err != nil {
-			_ = r.Store.MarkAttemptFailedTx(ctx, att.ID, &exitCode, err.Error())
+			_ = r.markFailed(ctx, att.ID, &exitCode, err.Error())
 			return domain.TaskFailed, err
 		}
 		rootKey := u.DomainID + "/" + u.RootID
@@ -389,14 +461,14 @@ func (r *Runner) VerifyAndFinalizeAttempt(ctx context.Context, attemptID string,
 				} else if res.Error != "" {
 					msg = res.Error
 				}
-				_ = r.Store.MarkAttemptFailedTx(ctx, att.ID, &exitCode, msg)
+				_ = r.markFailed(ctx, att.ID, &exitCode, msg)
 				return domain.TaskFailed, errors.New(msg)
 			}
 			meta := res.Files[u.RelPath]
 			if !meta.Exists {
 				if out.Required {
 					msg := fmt.Sprintf("required output %s missing", out.URI)
-					_ = r.Store.MarkAttemptFailedTx(ctx, att.ID, &exitCode, msg)
+					_ = r.markFailed(ctx, att.ID, &exitCode, msg)
 					return domain.TaskFailed, errors.New(msg)
 				}
 				continue
@@ -426,7 +498,7 @@ func (r *Runner) VerifyAndFinalizeAttempt(ctx context.Context, attemptID string,
 			if err != nil || !res.OK || !res.Files[rel].Exists {
 				if out.Required {
 					msg := fmt.Sprintf("required staged output %s missing on exception host %s", out.URI, host.ID)
-					_ = r.Store.MarkAttemptFailedTx(ctx, att.ID, &exitCode, msg)
+					_ = r.markFailed(ctx, att.ID, &exitCode, msg)
 					return domain.TaskFailed, errors.New(msg)
 				}
 				continue
@@ -445,7 +517,7 @@ func (r *Runner) VerifyAndFinalizeAttempt(ctx context.Context, attemptID string,
 		}
 	}
 
-	nextStatus, err := r.Store.PublishArtifactsTx(ctx, att.ID, exitCode, artifacts, needsOutputTransfer)
+	nextStatus, err := r.publishArtifacts(ctx, att.ID, exitCode, artifacts, needsOutputTransfer)
 	if err != nil {
 		return "", err
 	}
@@ -517,11 +589,11 @@ func (r *Runner) CancelTask(ctx context.Context, commandID, taskID, decidedBy st
 	if err != nil {
 		return res, nil
 	}
-	target := transport.HostTarget{HostID: host.ID, HCMachineName: host.HCMachineName}
+	target := transport.TargetFromHost(host)
 	if body.TerminalAddress != "" {
 		_ = r.Transport.InterruptTerminal(ctx, target, body.TerminalAddress)
 		if err := r.Transport.KillTerminal(ctx, target, body.TerminalAddress); err == nil {
-			_ = r.Store.ConfirmCancelAttemptTx(ctx, body.AttemptID)
+			_ = r.confirmCancel(ctx, body.AttemptID)
 		}
 	}
 	return res, nil
@@ -545,7 +617,7 @@ func (r *Runner) Reconcile(ctx context.Context) error {
 		if err != nil {
 			continue
 		}
-		target := transport.HostTarget{HostID: host.ID, HCMachineName: host.HCMachineName}
+		target := transport.TargetFromHost(host)
 		terms, err := r.Transport.ListTerminals(ctx, target, map[string]string{
 			"cohere.attempt": att.ID,
 			"cohere.epoch":   strconv.FormatInt(att.Epoch, 10),
@@ -553,15 +625,15 @@ func (r *Runner) Reconcile(ctx context.Context) error {
 		if err != nil {
 			// Host unreachable: if running/waiting, place into `unknown` safety lock.
 			if att.Status != domain.AttemptCanceling {
-				_ = r.Store.TransitionAttemptUnknown(ctx, att.ID, fmt.Sprintf("host %s unreachable during reconcile: %v", host.ID, err))
+				_ = r.transitionUnknown(ctx, att.ID, fmt.Sprintf("host %s unreachable during reconcile: %v", host.ID, err))
 			}
 			continue
 		}
 		if len(terms) == 0 {
 			if att.Status == domain.AttemptCanceling {
-				_ = r.Store.ConfirmCancelAttemptTx(ctx, att.ID)
+				_ = r.confirmCancel(ctx, att.ID)
 			} else {
-				_ = r.Store.TransitionAttemptUnknown(ctx, att.ID, fmt.Sprintf("terminal for attempt %s missing on host %s", att.ID, host.ID))
+				_ = r.transitionUnknown(ctx, att.ID, fmt.Sprintf("terminal for attempt %s missing on host %s", att.ID, host.ID))
 			}
 			continue
 		}
@@ -569,10 +641,10 @@ func (r *Runner) Reconcile(ctx context.Context) error {
 		ti := terms[0]
 		if att.Status == domain.AttemptCanceling {
 			if ti.State == "finished" {
-				_ = r.Store.ConfirmCancelAttemptTx(ctx, att.ID)
+				_ = r.confirmCancel(ctx, att.ID)
 			} else {
 				if err := r.Transport.KillTerminal(ctx, target, ti.Address); err == nil {
-					_ = r.Store.ConfirmCancelAttemptTx(ctx, att.ID)
+					_ = r.confirmCancel(ctx, att.ID)
 				}
 			}
 			continue
@@ -585,7 +657,7 @@ func (r *Runner) Reconcile(ctx context.Context) error {
 			}
 			_, _ = r.VerifyAndFinalizeAttempt(ctx, att.ID, ec)
 		} else if ti.Status != nil {
-			_ = r.Store.UpdateAttemptOSC(ctx, att.ID, ti.Status.State, ti.Status.Kind, ti.Status.Msg)
+			_ = r.updateOSC(ctx, att.ID, ti.Status.State, ti.Status.Kind, ti.Status.Msg)
 		}
 	}
 	return nil

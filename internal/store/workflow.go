@@ -16,12 +16,12 @@ func (s *Store) CreateGoal(ctx context.Context, g domain.Goal) (domain.Goal, err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if g.ID == "" {
-		g.ID = NewID("goal")
+		g.ID = newIDCtx(ctx, "goal")
 	}
 	if g.Status == "" {
 		g.Status = "draft"
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO goals(id, project_id, title, description, status, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -77,7 +77,7 @@ func (s *Store) CreatePlanRevision(
 	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision), 0) FROM plan_revisions WHERE goal_id = ?`, goalID).Scan(&maxRev)
 
 	plan := domain.PlanRevision{
-		ID:            NewID("plan"),
+		ID:            newIDCtx(ctx, "plan"),
 		GoalID:        goalID,
 		ProjectID:     projectID,
 		Revision:      maxRev + 1,
@@ -85,7 +85,7 @@ func (s *Store) CreatePlanRevision(
 		PolicyVersion: proj.PolicyVersion,
 		Summary:       summary,
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO plan_revisions(id, goal_id, project_id, revision, status, policy_version, summary, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -130,7 +130,7 @@ func (s *Store) CreatePlanRevision(
 	}
 
 	app := domain.Approval{
-		ID:             NewID("appr"),
+		ID:             newIDCtx(ctx, "appr"),
 		Type:           domain.ApprovalPlan,
 		Status:         domain.ApprovalPending,
 		ProjectID:      projectID,
@@ -170,7 +170,7 @@ func (s *Store) CreatePlanRevision(
 }
 
 func insertApprovalTx(ctx context.Context, tx *sql.Tx, a domain.Approval) error {
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if a.CreatedAt.IsZero() {
 		a.CreatedAt = parseTime(ts)
 	}
@@ -208,7 +208,7 @@ func (s *Store) ApprovePlanRevisionTx(ctx context.Context, commandID, approvalID
 			return 409, nil, fmt.Errorf("%w: project policy version changed", ErrApprovalInvalid)
 		}
 
-		ts := nowStr()
+		ts := nowStrCtx(ctx)
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE approvals SET status = 'approved', decided_by = ?, decision_json = '{"approved":true}', updated_at = ?
 			WHERE id = ? AND status = 'pending'
@@ -386,7 +386,7 @@ func (s *Store) ListUpstreamTaskIDs(ctx context.Context, taskID string) ([]strin
 func (s *Store) MarkTaskBlocked(ctx context.Context, taskID string, reason domain.WaitReason, details string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE tasks SET wait_reason = ?, wait_details = ?, updated_at = ?
 		WHERE id = ? AND status IN ('queued', 'waiting_busy')
@@ -414,7 +414,7 @@ func (s *Store) MarkTaskWaitingBusyTx(ctx context.Context, taskID string, policy
 		return domain.Approval{}, false, ErrConflict
 	}
 
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks SET status = 'waiting_busy', wait_reason = 'busy_all_eligible', wait_details = ?, updated_at = ?
 		WHERE id = ? AND status IN ('queued', 'waiting_busy')
@@ -444,7 +444,7 @@ func (s *Store) MarkTaskWaitingBusyTx(ctx context.Context, taskID string, policy
 	}
 
 	app := domain.Approval{
-		ID:             NewID("appr"),
+		ID:             newIDCtx(ctx, "appr"),
 		Type:           domain.ApprovalBusyException,
 		Status:         domain.ApprovalPending,
 		ProjectID:      t.ProjectID,
@@ -522,12 +522,7 @@ func claimTaskInTx(
 		return domain.Attempt{}, fmt.Errorf("%w: task %s status=%s dispatch_version=%d want=%d", ErrConflict, taskID, t.Status, t.DispatchVersion, expectedDispatchVersion)
 	}
 
-	h, err := scanHost(tx.QueryRowContext(ctx, `
-		SELECT id, name, hc_machine_name, generation, online, keeps_running_after_logout,
-		       logout_linger_user, hc_version, total_resources_json, used_resources_json,
-		       available_tools_json, allowed_models_json, last_seen_at, created_at, updated_at
-		FROM hosts WHERE id = ?
-	`, hostID))
+	h, err := scanHost(tx.QueryRowContext(ctx, hostSelectBase+` WHERE id = ?`, hostID))
 	if err != nil {
 		return domain.Attempt{}, err
 	}
@@ -548,19 +543,20 @@ func claimTaskInTx(
 	h.UsedResources.CPU += need.CPU
 	h.UsedResources.GPU += need.GPU
 	h.UsedResources.MemoryMB += need.MemoryMB
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if _, err := tx.ExecContext(ctx, `UPDATE hosts SET used_resources_json = ?, updated_at = ? WHERE id = ?`, mustJSON(h.UsedResources), ts, hostID); err != nil {
 		return domain.Attempt{}, err
 	}
 
 	newEpoch := t.ActiveEpoch + 1
 	attempt := domain.Attempt{
-		ID:             NewID("att"),
+		ID:             newIDCtx(ctx, "att"),
 		TaskID:         t.ID,
 		PlanRevisionID: t.PlanRevisionID,
 		ProjectID:      t.ProjectID,
 		HostID:         hostID,
 		Epoch:          newEpoch,
+		LeaderTerm:     termFromCtx(ctx),
 		Status:         domain.AttemptStarting,
 		IsException:    isException,
 		StartedAt:      parseTime(ts),
@@ -591,12 +587,12 @@ func claimTaskInTx(
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO attempts(
-			id, task_id, plan_revision_id, project_id, host_id, epoch, status,
+			id, task_id, plan_revision_id, project_id, host_id, epoch, leader_term, status,
 			publish_revoked, is_exception, terminal_address, staging_dir,
 			cancel_confirmed, error_message, osc_state, osc_kind, osc_message,
 			started_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, '', '', 0, '', '', '', '', ?, ?)
-	`, attempt.ID, attempt.TaskID, attempt.PlanRevisionID, attempt.ProjectID, attempt.HostID, attempt.Epoch, string(attempt.Status), boolToInt(attempt.IsException), ts, ts); err != nil {
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', '', 0, '', '', '', '', ?, ?)
+	`, attempt.ID, attempt.TaskID, attempt.PlanRevisionID, attempt.ProjectID, attempt.HostID, attempt.Epoch, attempt.LeaderTerm, string(attempt.Status), boolToInt(attempt.IsException), ts, ts); err != nil {
 		return domain.Attempt{}, err
 	}
 
@@ -661,7 +657,7 @@ func (s *Store) ApproveBusyExceptionTx(
 			return 409, nil, fmt.Errorf("%w: project policy version changed", ErrApprovalInvalid)
 		}
 
-		ts := nowStr()
+		ts := nowStrCtx(ctx)
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE approvals SET status = 'approved', decided_by = ?, decision_json = ?, updated_at = ?
 			WHERE id = ? AND status = 'pending'
@@ -738,7 +734,7 @@ func (s *Store) ReleaseAttemptPreLaunchTx(ctx context.Context, attemptID string,
 	if err := releaseHostResourcesTx(ctx, tx, att.HostID, t.Resources); err != nil {
 		return err
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if _, err := tx.ExecContext(ctx, `UPDATE attempts SET status = 'failed', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`, errMsg, ts, ts, attemptID); err != nil {
 		return err
 	}
@@ -761,12 +757,7 @@ func (s *Store) ReleaseAttemptPreLaunchTx(ctx context.Context, attemptID string,
 }
 
 func releaseHostResourcesTx(ctx context.Context, tx *sql.Tx, hostID string, need domain.ResourceSpec) error {
-	h, err := scanHost(tx.QueryRowContext(ctx, `
-		SELECT id, name, hc_machine_name, generation, online, keeps_running_after_logout,
-		       logout_linger_user, hc_version, total_resources_json, used_resources_json,
-		       available_tools_json, allowed_models_json, last_seen_at, created_at, updated_at
-		FROM hosts WHERE id = ?
-	`, hostID))
+	h, err := scanHost(tx.QueryRowContext(ctx, hostSelectBase+` WHERE id = ?`, hostID))
 	if err != nil {
 		return err
 	}
@@ -777,7 +768,7 @@ func releaseHostResourcesTx(ctx context.Context, tx *sql.Tx, hostID string, need
 	h.UsedResources.CPU = max(0, h.UsedResources.CPU-need.CPU)
 	h.UsedResources.GPU = max(0, h.UsedResources.GPU-need.GPU)
 	h.UsedResources.MemoryMB = max(0, h.UsedResources.MemoryMB-need.MemoryMB)
-	_, err = tx.ExecContext(ctx, `UPDATE hosts SET used_resources_json = ?, updated_at = ? WHERE id = ?`, mustJSON(h.UsedResources), nowStr(), hostID)
+	_, err = tx.ExecContext(ctx, `UPDATE hosts SET used_resources_json = ?, updated_at = ? WHERE id = ?`, mustJSON(h.UsedResources), nowStrCtx(ctx), hostID)
 	return err
 }
 
@@ -793,24 +784,24 @@ func (s *Store) CreateTransferWithApprovalTx(ctx context.Context, tr domain.Tran
 	defer func() { _ = tx.Rollback() }()
 
 	if tr.ID == "" {
-		tr.ID = NewID("xfr")
+		tr.ID = newIDCtx(ctx, "xfr")
 	}
 	if tr.Status == "" {
 		tr.Status = domain.TransferPendingApproval
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 
 	appType := domain.ApprovalTransferIn
 	if tr.Direction == domain.TransferOut {
 		appType = domain.ApprovalTransferOut
 	}
-	appID := NewID("appr")
+	appID := newIDCtx(ctx, "appr")
 	tr.ApprovalID = appID
 
 	var totalBytes int64
 	for i := range items {
 		if items[i].ID == "" {
-			items[i].ID = NewID("xfri")
+			items[i].ID = newIDCtx(ctx, "xfri")
 		}
 		items[i].TransferID = tr.ID
 		if items[i].Status == "" {
@@ -903,9 +894,9 @@ func (s *Store) ApproveTransferTx(ctx context.Context, commandID, approvalID, de
 		if (app.Type != domain.ApprovalTransferIn && app.Type != domain.ApprovalTransferOut) || app.Status != domain.ApprovalPending {
 			return 409, nil, fmt.Errorf("%w: approval %s status=%s", ErrApprovalInvalid, approvalID, app.Status)
 		}
-		if app.ExpiresAt != nil && time.Now().UTC().After(*app.ExpiresAt) {
-			_, _ = tx.ExecContext(ctx, `UPDATE approvals SET status = 'expired', updated_at = ? WHERE id = ?`, nowStr(), approvalID)
-			_, _ = tx.ExecContext(ctx, `UPDATE transfers SET status = 'expired', updated_at = ? WHERE id = ?`, nowStr(), app.TransferID)
+		if app.ExpiresAt != nil && nowTimeCtx(ctx).After(*app.ExpiresAt) {
+			_, _ = tx.ExecContext(ctx, `UPDATE approvals SET status = 'expired', updated_at = ? WHERE id = ?`, nowStrCtx(ctx), approvalID)
+			_, _ = tx.ExecContext(ctx, `UPDATE transfers SET status = 'expired', updated_at = ? WHERE id = ?`, nowStrCtx(ctx), app.TransferID)
 			return 409, nil, fmt.Errorf("%w: transfer approval expired", ErrApprovalInvalid)
 		}
 
@@ -926,7 +917,7 @@ func (s *Store) ApproveTransferTx(ctx context.Context, commandID, approvalID, de
 			return 409, nil, fmt.Errorf("%w: transfer manifest changed or status=%s", ErrApprovalInvalid, trStatus)
 		}
 
-		ts := nowStr()
+		ts := nowStrCtx(ctx)
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE approvals SET status = 'approved', decided_by = ?, decision_json = '{"approved":true}', updated_at = ?
 			WHERE id = ? AND status = 'pending'
@@ -1010,7 +1001,7 @@ func (s *Store) UpdateTransferProgress(ctx context.Context, transferID string, t
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if itemID != "" {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE transfer_items SET pulled_offset = ?, pushed_offset = ?, status = ?, error_message = ? WHERE id = ?
@@ -1109,7 +1100,7 @@ func (s *Store) ListAttempts(ctx context.Context, statuses ...domain.AttemptStat
 }
 
 const attemptSelectBase = `
-	SELECT id, task_id, plan_revision_id, project_id, host_id, epoch, status,
+	SELECT id, task_id, plan_revision_id, project_id, host_id, epoch, leader_term, status,
 	       publish_revoked, is_exception, terminal_address, staging_dir, exit_code,
 	       cancel_confirmed, error_message, osc_state, osc_kind, osc_message,
 	       started_at, finished_at, updated_at
@@ -1123,7 +1114,7 @@ func scanAttempt(row scannable) (domain.Attempt, error) {
 	var started, updated string
 	var finished sql.NullString
 	err := row.Scan(
-		&a.ID, &a.TaskID, &a.PlanRevisionID, &a.ProjectID, &a.HostID, &a.Epoch, &status,
+		&a.ID, &a.TaskID, &a.PlanRevisionID, &a.ProjectID, &a.HostID, &a.Epoch, &a.LeaderTerm, &status,
 		&pubRevoked, &isExc, &a.TerminalAddress, &a.StagingDir, &exitCode,
 		&cancelConf, &a.ErrorMessage, &a.OSCState, &a.OSCKind, &a.OSCMessage,
 		&started, &finished, &updated,
@@ -1157,7 +1148,7 @@ func (s *Store) MarkAttemptRunning(ctx context.Context, attemptID, terminalAddr,
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts SET status = 'running', terminal_address = ?, staging_dir = ?, updated_at = ?
 		WHERE id = ?
@@ -1197,7 +1188,7 @@ func (s *Store) UpdateAttemptOSC(ctx context.Context, attemptID, state, kind, ms
 	if att.Status != domain.AttemptRunning && att.Status != domain.AttemptWaitingHuman && att.Status != domain.AttemptStarting {
 		return nil
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	newAttStatus := att.Status
 	newTaskStatus := domain.TaskRunning
 	if state == "blocked" {
@@ -1247,7 +1238,7 @@ func (s *Store) TransitionAttemptUnknown(ctx context.Context, attemptID, reason 
 	if err != nil {
 		return err
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts SET status = 'unknown', error_message = ?, updated_at = ? WHERE id = ?
 	`, reason, ts, attemptID); err != nil {
@@ -1266,7 +1257,7 @@ func (s *Store) TransitionAttemptUnknown(ctx context.Context, attemptID, reason 
 	err = tx.QueryRowContext(ctx, `SELECT id FROM approvals WHERE dedup_key = ? AND status = 'pending'`, dedupKey).Scan(&existing)
 	if errors.Is(err, sql.ErrNoRows) {
 		app := domain.Approval{
-			ID:             NewID("appr"),
+			ID:             newIDCtx(ctx, "appr"),
 			Type:           domain.ApprovalUnknownResolve,
 			Status:         domain.ApprovalPending,
 			ProjectID:      att.ProjectID,
@@ -1314,7 +1305,7 @@ func (s *Store) BeginCancelTaskTx(ctx context.Context, commandID, taskID, decide
 			return 409, nil, fmt.Errorf("%w: task already %s", ErrConflict, t.Status)
 		}
 
-		ts := nowStr()
+		ts := nowStrCtx(ctx)
 		nextTaskStatus := domain.TaskCanceled
 		var targetAttempt *domain.Attempt
 
@@ -1394,7 +1385,7 @@ func (s *Store) ConfirmCancelAttemptTx(ctx context.Context, attemptID string) er
 			return err
 		}
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts SET status = 'canceled', cancel_confirmed = 1, publish_revoked = 1, finished_at = COALESCE(finished_at, ?), updated_at = ?
 		WHERE id = ?
@@ -1472,7 +1463,7 @@ func (s *Store) PublishArtifactsTx(
 		return "", ErrPublishRevoked
 	}
 
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if err := releaseHostResourcesTx(ctx, tx, att.HostID, t.Resources); err != nil {
 		return "", err
 	}
@@ -1496,7 +1487,7 @@ func (s *Store) PublishArtifactsTx(
 	for i := range artifacts {
 		av := artifacts[i]
 		if av.ID == "" {
-			av.ID = NewID("art")
+			av.ID = newIDCtx(ctx, "art")
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO artifact_versions(
@@ -1517,7 +1508,7 @@ func (s *Store) PublishArtifactsTx(
 
 	if nextStatus == domain.TaskAwaitingReview {
 		app := domain.Approval{
-			ID:             NewID("appr"),
+			ID:             newIDCtx(ctx, "appr"),
 			Type:           domain.ApprovalArtifactReview,
 			Status:         domain.ApprovalPending,
 			ProjectID:      t.ProjectID,
@@ -1580,7 +1571,7 @@ func (s *Store) MarkAttemptFailedTx(ctx context.Context, attemptID string, exitC
 	if err := releaseHostResourcesTx(ctx, tx, att.HostID, t.Resources); err != nil {
 		return err
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	var ec any
 	if exitCode != nil {
 		ec = *exitCode
@@ -1620,7 +1611,7 @@ func (s *Store) CompleteOutputTransferTx(ctx context.Context, taskID, attemptID 
 	if t.Status != domain.TaskWaitingOutputTransfer {
 		return "", fmt.Errorf("%w: task status=%s", ErrConflict, t.Status)
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	nextStatus := domain.TaskDone
 	effective := true
 	if t.RequiresHumanReview {
@@ -1640,7 +1631,7 @@ func (s *Store) CompleteOutputTransferTx(ctx context.Context, taskID, attemptID 
 	}
 	if nextStatus == domain.TaskAwaitingReview {
 		app := domain.Approval{
-			ID:             NewID("appr"),
+			ID:             newIDCtx(ctx, "appr"),
 			Type:           domain.ApprovalArtifactReview,
 			Status:         domain.ApprovalPending,
 			ProjectID:      t.ProjectID,
@@ -1677,7 +1668,7 @@ func (s *Store) ReviewArtifactTx(ctx context.Context, commandID, approvalID stri
 		if app.Type != domain.ApprovalArtifactReview || app.Status != domain.ApprovalPending {
 			return 409, nil, fmt.Errorf("%w: approval status=%s", ErrApprovalInvalid, app.Status)
 		}
-		ts := nowStr()
+		ts := nowStrCtx(ctx)
 		if approve {
 			if _, err := tx.ExecContext(ctx, `UPDATE approvals SET status = 'approved', decided_by = ?, decision_json = ?, updated_at = ? WHERE id = ?`,
 				decidedBy, mustJSON(map[string]any{"approved": true, "note": note}), ts, approvalID); err != nil {
@@ -1730,7 +1721,7 @@ func (s *Store) ResolveUnknownTaskTx(ctx context.Context, commandID, taskID, res
 		if err != nil {
 			return 404, nil, err
 		}
-		ts := nowStr()
+		ts := nowStrCtx(ctx)
 		switch resolution {
 		case "fail":
 			if err := releaseHostResourcesTx(ctx, tx, att.HostID, t.Resources); err != nil {
@@ -1779,7 +1770,7 @@ func unlockDownstreamTasksTx(ctx context.Context, tx *sql.Tx, completedTaskID st
 	}
 	rows.Close()
 
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	for _, tid := range downstream {
 		var unfinished int
 		if err := tx.QueryRowContext(ctx, `
@@ -1817,7 +1808,7 @@ func (s *Store) RejectApprovalTx(ctx context.Context, commandID, approvalID, dec
 		if app.Status != domain.ApprovalPending {
 			return 409, nil, fmt.Errorf("%w: approval %s is %s", ErrApprovalInvalid, approvalID, app.Status)
 		}
-		ts := nowStr()
+		ts := nowStrCtx(ctx)
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE approvals SET status = 'rejected', decided_by = ?, decision_json = ?, updated_at = ? WHERE id = ?
 		`, decidedBy, mustJSON(map[string]any{"approved": false, "reason": reason}), ts, approvalID); err != nil {

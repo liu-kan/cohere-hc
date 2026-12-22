@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
@@ -195,5 +196,77 @@ func TestStaleEpochAndCancelPublishRevocation(t *testing.T) {
 	backupPath := filepath.Join(t.TempDir(), "backup.db")
 	if err := st.Backup(ctx, backupPath); err != nil {
 		t.Fatalf("backup failed: %v", err)
+	}
+}
+
+func TestDeterministicReplayAndSnapshotRestore(t *testing.T) {
+	st1 := openTestStore(t)
+	st2 := openTestStore(t)
+
+	fixedNow := parseTime("2026-12-22T05:00:00.000000000Z")
+
+	runSequence := func(st *Store) (string, string, string) {
+		c1 := WithDeterministic(context.Background(), "log-1", fixedNow, 3)
+		if err := st.UpsertHost(c1, domain.Host{
+			ID: "h1", Name: "node-1", TransportMode: "ssh_hc", SSHTarget: "liuk@node-1.ts",
+			Online: true, TotalResources: domain.ResourceSpec{Slots: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c2 := WithDeterministic(context.Background(), "log-2", fixedNow, 3)
+		proj, err := st.CreateProject(c2, domain.Project{Name: "p1", AllowedHosts: []string{"h1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c3 := WithDeterministic(context.Background(), "log-3", fixedNow, 3)
+		goal, err := st.CreateGoal(c3, domain.Goal{ProjectID: proj.ID, Title: "g1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c4 := WithDeterministic(context.Background(), "log-4", fixedNow, 3)
+		_, app, err := st.CreatePlanRevision(c4, goal.ID, "s1", []domain.Task{
+			{ID: "t1", Title: "T1", Command: []string{"echo", "ok"}},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c5 := WithDeterministic(context.Background(), "log-5", fixedNow, 3)
+		if _, err := st.ApprovePlanRevisionTx(c5, "cmd-plan-1", app.ID, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		c6 := WithDeterministic(context.Background(), "log-6", fixedNow, 3)
+		att, err := st.ClaimTaskForDispatchTx(c6, "t1", 0, "h1", false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if att.LeaderTerm != 3 {
+			t.Fatalf("expected LeaderTerm=3, got %d", att.LeaderTerm)
+		}
+		return proj.ID, app.ID, att.ID
+	}
+
+	p1, a1, att1 := runSequence(st1)
+	p2, a2, att2 := runSequence(st2)
+	if p1 != p2 || a1 != a2 || att1 != att2 {
+		t.Fatalf("deterministic replay diverged: (%s,%s,%s) vs (%s,%s,%s)", p1, a1, att1, p2, a2, att2)
+	}
+
+	// Verify ExportSnapshotTo + RestoreSnapshotFrom into a fresh Store.
+	var snapBuf bytes.Buffer
+	if err := st1.ExportSnapshotTo(context.Background(), &snapBuf); err != nil {
+		t.Fatalf("ExportSnapshotTo failed: %v", err)
+	}
+
+	st3 := openTestStore(t)
+	if err := st3.RestoreSnapshotFrom(context.Background(), bytes.NewReader(snapBuf.Bytes())); err != nil {
+		t.Fatalf("RestoreSnapshotFrom failed: %v", err)
+	}
+	h3, err := st3.GetHost(context.Background(), "h1")
+	if err != nil || h3.TransportMode != "ssh_hc" || h3.SSHTarget != "liuk@node-1.ts" {
+		t.Fatalf("restored host mismatch: %+v err=%v", h3, err)
+	}
+	att3, err := st3.GetAttempt(context.Background(), att1)
+	if err != nil || att3.LeaderTerm != 3 {
+		t.Fatalf("restored attempt mismatch: %+v err=%v", att3, err)
 	}
 }

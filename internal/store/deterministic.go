@@ -1,0 +1,286 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"time"
+
+	"github.com/liu-kan/cohere-hc/internal/domain"
+)
+
+type detCtxKey struct{}
+
+// DeterministicMeta pins time, Raft leader term, and a deterministic ID seed so
+// every Raft replica applying the same LogCommand produces identical SQLite rows.
+type DeterministicMeta struct {
+	Seed    string
+	Now     time.Time
+	Term    uint64
+	counter atomic.Int64
+}
+
+// WithDeterministic attaches deterministic time/ID/term metadata to ctx.
+func WithDeterministic(ctx context.Context, seed string, now time.Time, term uint64) context.Context {
+	return context.WithValue(ctx, detCtxKey{}, &DeterministicMeta{
+		Seed: seed,
+		Now:  now.UTC(),
+		Term: term,
+	})
+}
+
+func detFromCtx(ctx context.Context) *DeterministicMeta {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(detCtxKey{}).(*DeterministicMeta)
+	return m
+}
+
+func nowTimeCtx(ctx context.Context) time.Time {
+	if m := detFromCtx(ctx); m != nil && !m.Now.IsZero() {
+		return m.Now
+	}
+	return time.Now().UTC()
+}
+
+func nowStrCtx(ctx context.Context) string {
+	return nowTimeCtx(ctx).Format(time.RFC3339Nano)
+}
+
+func termFromCtx(ctx context.Context) uint64 {
+	if m := detFromCtx(ctx); m != nil {
+		return m.Term
+	}
+	return 0
+}
+
+func newIDCtx(ctx context.Context, prefix string) string {
+	if m := detFromCtx(ctx); m != nil && m.Seed != "" {
+		seq := m.counter.Add(1)
+		h := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%d", m.Seed, prefix, seq)))
+		return fmt.Sprintf("%s_%s", prefix, hex.EncodeToString(h[:8]))
+	}
+	return NewID(prefix)
+}
+
+// runMigrations applies additive schema migrations safely to existing V1 SQLite databases.
+func runMigrations(db *sql.DB) error {
+	migrations := []struct {
+		table  string
+		column string
+		ddl    string
+	}{
+		{"hosts", "transport_mode", "ALTER TABLE hosts ADD COLUMN transport_mode TEXT NOT NULL DEFAULT ''"},
+		{"hosts", "ssh_target", "ALTER TABLE hosts ADD COLUMN ssh_target TEXT NOT NULL DEFAULT ''"},
+		{"hosts", "hc_binary", "ALTER TABLE hosts ADD COLUMN hc_binary TEXT NOT NULL DEFAULT ''"},
+		{"hosts", "hc_session", "ALTER TABLE hosts ADD COLUMN hc_session TEXT NOT NULL DEFAULT ''"},
+		{"attempts", "leader_term", "ALTER TABLE attempts ADD COLUMN leader_term INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, m := range migrations {
+		has, err := tableHasColumn(db, m.table, m.column)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := db.Exec(m.ddl); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", m.table, m.column, err)
+			}
+		}
+	}
+	return nil
+}
+
+func tableHasColumn(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// ExportSnapshotTo writes a consistent online SQLite snapshot (via VACUUM INTO) to w.
+func (s *Store) ExportSnapshotTo(ctx context.Context, w io.Writer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tmpFile := filepath.Join(filepath.Dir(s.dbPath), fmt.Sprintf(".snap-%d.db", time.Now().UnixNano()))
+	if s.dbPath == ":memory:" {
+		tmpFile = filepath.Join(os.TempDir(), fmt.Sprintf("cohere-snap-%d.db", time.Now().UnixNano()))
+	}
+	defer os.Remove(tmpFile)
+
+	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", tmpFile); err != nil {
+		return fmt.Errorf("vacuum snapshot: %w", err)
+	}
+	f, err := os.Open(tmpFile)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(w, f)
+	return err
+}
+
+// RestoreSnapshotFrom atomically replaces the underlying SQLite database with a Raft snapshot
+// and re-opens the WAL connection.
+func (s *Store) RestoreSnapshotFrom(ctx context.Context, r io.Reader) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.dbPath == ":memory:" {
+		return fmt.Errorf("cannot restore snapshot into :memory: database")
+	}
+
+	tmpFile := s.dbPath + fmt.Sprintf(".restore-%d.tmp", time.Now().UnixNano())
+	f, err := os.OpenFile(tmpFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		f.Close()
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpFile)
+		return err
+	}
+
+	if err := s.db.Close(); err != nil {
+		_ = os.Remove(tmpFile)
+		return fmt.Errorf("close db before restore: %w", err)
+	}
+	_ = os.Remove(s.dbPath + "-wal")
+	_ = os.Remove(s.dbPath + "-shm")
+
+	if err := os.Rename(tmpFile, s.dbPath); err != nil {
+		return fmt.Errorf("replace db with snapshot: %w", err)
+	}
+
+	db, err := openSQLiteConn(s.dbPath)
+	if err != nil {
+		return fmt.Errorf("reopen db after restore: %w", err)
+	}
+	s.db = db
+	return nil
+}
+
+// ResetInterruptedTransfers resets chunk offsets on any `transferring` transfer whose local staging
+// directory does not exist on the newly elected Leader, allowing clean SHA-256 verified resumption.
+func (s *Store) ResetInterruptedTransfers(ctx context.Context) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.QueryContext(ctx, `SELECT id, staging_dir FROM transfers WHERE status = 'transferring'`)
+	if err != nil {
+		return nil, err
+	}
+	type pair struct {
+		id  string
+		dir string
+	}
+	var candidates []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.id, &p.dir); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, p)
+	}
+	rows.Close()
+
+	var resetIDs []string
+	ts := nowStrCtx(ctx)
+	for _, p := range candidates {
+		if p.dir == "" {
+			continue
+		}
+		if _, err := os.Stat(p.dir); os.IsNotExist(err) {
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				return resetIDs, err
+			}
+			_, _ = tx.ExecContext(ctx, `UPDATE transfer_items SET pulled_offset = 0, pushed_offset = 0, status = 'pending', error_message = '' WHERE transfer_id = ? AND status NOT IN ('verified', 'cleaned')`, p.id)
+			_, _ = tx.ExecContext(ctx, `UPDATE transfers SET status = 'approved', updated_at = ? WHERE id = ?`, ts, p.id)
+			if err := tx.Commit(); err != nil {
+				_ = tx.Rollback()
+				return resetIDs, err
+			}
+			resetIDs = append(resetIDs, p.id)
+		}
+	}
+	return resetIDs, nil
+}
+
+// UpsertClusterPeer persists a Raft cluster peer's HTTP URL and witness metadata in SQLite.
+func (s *Store) UpsertClusterPeer(ctx context.Context, p domain.ClusterPeer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO cluster_peers(node_id, raft_addr, http_url, is_voter, is_witness, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(node_id) DO UPDATE SET
+			raft_addr = excluded.raft_addr,
+			http_url = excluded.http_url,
+			is_voter = excluded.is_voter,
+			is_witness = excluded.is_witness,
+			updated_at = excluded.updated_at
+	`, p.NodeID, p.RaftAddr, p.HTTPURL, boolToInt(p.Voter), boolToInt(p.Witness), nowStrCtx(ctx))
+	return err
+}
+
+// DeleteClusterPeer removes a peer from the replicated metadata table.
+func (s *Store) DeleteClusterPeer(ctx context.Context, nodeID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM cluster_peers WHERE node_id = ?`, nodeID)
+	return err
+}
+
+// ListClusterPeers returns all replicated cluster peer metadata records.
+func (s *Store) ListClusterPeers(ctx context.Context) ([]domain.ClusterPeer, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id, raft_addr, http_url, is_voter, is_witness FROM cluster_peers ORDER BY node_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.ClusterPeer
+	for rows.Next() {
+		var p domain.ClusterPeer
+		var v, w int
+		if err := rows.Scan(&p.NodeID, &p.RaftAddr, &p.HTTPURL, &v, &w); err != nil {
+			return nil, err
+		}
+		p.Voter = v != 0
+		p.Witness = w != 0
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}

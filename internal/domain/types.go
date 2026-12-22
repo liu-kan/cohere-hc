@@ -123,6 +123,10 @@ type Host struct {
 	ID                      string       `json:"id"` // hc core.id
 	Name                    string       `json:"name"`
 	HCMachineName           string       `json:"hc_machine_name"` // empty for coordinator local host
+	TransportMode           string       `json:"transport_mode,omitempty"` // local_hc | hc_machine | ssh_hc
+	SSHTarget               string       `json:"ssh_target,omitempty"`     // e.g. user@node-c.tailnet.ts.net
+	HCBinary                string       `json:"hc_binary,omitempty"`      // default "hc"
+	HCSession               string       `json:"hc_session,omitempty"`     // optional remote HC_SESSION
 	Generation              uint32       `json:"generation"`
 	Online                  bool         `json:"online"`
 	KeepsRunningAfterLogout *bool        `json:"keeps_running_after_logout,omitempty"`
@@ -273,6 +277,7 @@ type Attempt struct {
 	ProjectID         string        `json:"project_id"`
 	HostID            string        `json:"host_id"`
 	Epoch             int64         `json:"epoch"`
+	LeaderTerm        uint64        `json:"leader_term,omitempty"`
 	Status            AttemptStatus `json:"status"`
 	PublishRevoked    bool          `json:"publish_revoked"`
 	IsException       bool          `json:"is_exception"`
@@ -287,6 +292,31 @@ type Attempt struct {
 	StartedAt         time.Time     `json:"started_at"`
 	FinishedAt        *time.Time    `json:"finished_at,omitempty"`
 	UpdatedAt         time.Time     `json:"updated_at"`
+}
+
+// ClusterPeer describes one Raft member in a multi-coordinator cluster.
+type ClusterPeer struct {
+	NodeID   string `json:"node_id"`
+	RaftAddr string `json:"raft_addr"`
+	HTTPURL  string `json:"http_url,omitempty"`
+	Voter    bool   `json:"voter"`
+	Witness  bool   `json:"witness"`
+}
+
+// ClusterStatus summarizes single-node or Raft cluster health for CLI, API, and Herdr Mod.
+type ClusterStatus struct {
+	Mode          string        `json:"mode"` // "single" or "cluster"
+	NodeID        string        `json:"node_id"`
+	Role          string        `json:"role"` // "leader", "follower", "candidate", "shutdown", "single"
+	Witness       bool          `json:"witness"`
+	HasQuorum     bool          `json:"has_quorum"`
+	Term          uint64        `json:"term"`
+	CommitIndex   uint64        `json:"commit_index"`
+	AppliedIndex  uint64        `json:"applied_index"`
+	LeaderID      string        `json:"leader_id,omitempty"`
+	LeaderRaft    string        `json:"leader_raft,omitempty"`
+	LeaderHTTPURL string        `json:"leader_http_url,omitempty"`
+	Peers         []ClusterPeer `json:"peers,omitempty"`
 }
 
 // ArtifactVersion is an immutable, verified output record produced by an Attempt.

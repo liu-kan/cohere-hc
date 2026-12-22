@@ -1,23 +1,27 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/liu-kan/cohere-hc/internal/cluster"
 	"github.com/liu-kan/cohere-hc/internal/domain"
 	"github.com/liu-kan/cohere-hc/internal/store"
 	"github.com/liu-kan/cohere-hc/internal/transport"
 )
 
-// Server exposes the coordinator HTTP+JSON API with strict human/agent role separation.
+// Server exposes the coordinator HTTP+JSON API with strict human/agent role separation,
+// Raft cluster management, and transparent Follower-to-Leader forwarding.
 type Server struct {
 	Coord  *Coordinator
 	Tokens ServerTokens
@@ -33,6 +37,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/snapshot", s.withAuth(s.handleSnapshot))
 	mux.HandleFunc("/v1/events", s.withAuth(s.handleEvents))
 	mux.HandleFunc("/v1/commands", s.withAuth(s.handleCommand))
+	mux.HandleFunc("/v1/cluster/status", s.withAuth(s.handleClusterStatus))
+	mux.HandleFunc("/v1/cluster/join", s.withAuth(s.handleClusterJoin))
+	mux.HandleFunc("/v1/cluster/remove", s.withAuth(s.handleClusterRemove))
+	mux.HandleFunc("/v1/cluster/transfer-leader", s.withAuth(s.handleClusterTransferLeader))
 	return mux
 }
 
@@ -75,14 +83,169 @@ func getAuth(ctx context.Context) authIdentity {
 	return id
 }
 
+// ensureLeaderOrForward ensures writes (and linearizable reads) execute on the current Raft Leader.
+// Returns true if the request was already handled (forwarded or rejected with 503/307).
+func (s *Server) ensureLeaderOrForward(w http.ResponseWriter, r *http.Request) bool {
+	if s.Coord.Applier.IsLeader() {
+		return false
+	}
+	st := s.Coord.Applier.Status()
+	if st.LeaderHTTPURL == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":          "no_quorum_leader",
+			"detail":         "cluster has no elected leader (quorum unavailable; read-only safety mode)",
+			"cluster_status": st,
+		})
+		return true
+	}
+	w.Header().Set("X-Cohere-Leader-URL", st.LeaderHTTPURL)
+	if r.Header.Get("X-Cohere-Forwarded") != "" {
+		w.Header().Set("Location", strings.TrimRight(st.LeaderHTTPURL, "/")+r.URL.RequestURI())
+		writeJSON(w, http.StatusTemporaryRedirect, map[string]any{
+			"error":           "not_leader",
+			"leader_http_url": st.LeaderHTTPURL,
+		})
+		return true
+	}
+	s.proxyToLeader(w, r, st.LeaderHTTPURL)
+	return true
+}
+
+func (s *Server) proxyToLeader(w http.ResponseWriter, r *http.Request, leaderBase string) {
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	targetURL := strings.TrimRight(leaderBase, "/") + r.URL.RequestURI()
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	for _, k := range []string{"Authorization", "Content-Type", "X-Cohere-Actor", "X-Cohere-Cluster-Secret"} {
+		if v := r.Header.Get(k); v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	req.Header.Set("X-Cohere-Forwarded", "1")
+
+	cli := &http.Client{Timeout: 30 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":           "leader_unreachable",
+			"detail":          err.Error(),
+			"leader_http_url": leaderBase,
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	w.Header().Set("X-Cohere-Leader-URL", leaderBase)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	seq, _ := s.Coord.Store.LatestEventSeq(r.Context())
+	cst := s.Coord.Applier.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":            true,
-		"seq":           seq,
-		"local_core_id": s.Coord.LocalCoreID,
-		"timestamp":     time.Now().UTC(),
+		"ok":             true,
+		"seq":            seq,
+		"local_core_id":  s.Coord.LocalCoreID,
+		"cluster_status": cst,
+		"timestamp":      time.Now().UTC(),
 	})
+}
+
+func (s *Server) handleClusterStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Coord.Applier.Status())
+}
+
+func (s *Server) requireClusterAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if getAuth(r.Context()).Role != domain.RoleHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "agent_role_forbidden"})
+		return false
+	}
+	if s.Tokens.ClusterSecret != "" {
+		if sec := r.Header.Get("X-Cohere-Cluster-Secret"); sec != "" && sec != s.Tokens.ClusterSecret {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid_cluster_secret"})
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleClusterJoin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if !s.requireClusterAdmin(w, r) {
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	var peer domain.ClusterPeer
+	if err := json.NewDecoder(r.Body).Decode(&peer); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := s.Coord.Applier.JoinPeer(r.Context(), peer); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"joined": true, "peer": peer, "cluster_status": s.Coord.Applier.Status()})
+}
+
+func (s *Server) handleClusterRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if !s.requireClusterAdmin(w, r) {
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	var p struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p.NodeID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "node_id required"})
+		return
+	}
+	if err := s.Coord.Applier.RemovePeer(r.Context(), p.NodeID); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"removed": p.NodeID, "cluster_status": s.Coord.Applier.Status()})
+}
+
+func (s *Server) handleClusterTransferLeader(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if !s.requireClusterAdmin(w, r) {
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	if err := s.Coord.Applier.TransferLeadership(); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"transferred": true})
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +254,16 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	allowStale := q.Get("stale") == "true" || q.Get("stale") == "1"
+	if !allowStale && !s.Coord.Applier.IsLeader() {
+		st := s.Coord.Applier.Status()
+		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
+			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			return
+		}
+		// No quorum leader: serve local read-only snapshot with cluster_status so UI displays degraded read-only banner.
+	}
+
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	snap, err := s.Coord.Store.BuildSnapshot(r.Context(), q.Get("project"), limit, offset)
@@ -98,7 +271,11 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, snap)
+	cst := s.Coord.Applier.Status()
+	writeJSON(w, http.StatusOK, SnapshotResponse{
+		Snapshot:      snap,
+		ClusterStatus: &cst,
+	})
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +284,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	allowStale := q.Get("stale") == "true" || q.Get("stale") == "1"
+	if !allowStale && !s.Coord.Applier.IsLeader() {
+		st := s.Coord.Applier.Status()
+		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
+			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			return
+		}
+	}
+
 	since, _ := strconv.ParseInt(q.Get("since"), 10, 64)
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	evs, err := s.Coord.Store.ListEventsSince(r.Context(), since, limit)
@@ -115,9 +301,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	latest, _ := s.Coord.Store.LatestEventSeq(r.Context())
-	writeJSON(w, http.StatusOK, map[string]any{
-		"events":     evs,
-		"latest_seq": latest,
+	cst := s.Coord.Applier.Status()
+	writeJSON(w, http.StatusOK, EventsResponse{
+		Events:        evs,
+		LatestSeq:     latest,
+		ClusterStatus: &cst,
 	})
 }
 
@@ -147,6 +335,10 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
 		return
 	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+
 	var req CommandRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
@@ -178,11 +370,74 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
 		return
 
+	case "host.add_ssh":
+		var p struct {
+			SSHTarget      string              `json:"ssh_target"`
+			Name           string              `json:"name"`
+			HCBinary       string              `json:"hc_binary"`
+			HCSession      string              `json:"hc_session"`
+			TotalResources domain.ResourceSpec `json:"total_resources"`
+			AvailableTools []string            `json:"available_tools"`
+			AllowedModels  []string            `json:"allowed_models"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.SSHTarget) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ssh_target is required"})
+			return
+		}
+		id, err := s.Coord.Transport.ProbeHost(ctx, transport.HostTarget{
+			TransportMode: "ssh_hc",
+			SSHTarget:     p.SSHTarget,
+			HCBinary:      p.HCBinary,
+			HCSession:     p.HCSession,
+		})
+		if err != nil || id.CoreID == "" {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("probe ssh host %s failed: %v", p.SSHTarget, err)})
+			return
+		}
+		name := p.Name
+		if name == "" {
+			name = id.CoreName
+		}
+		if name == "" {
+			name = p.SSHTarget
+		}
+		resSpec := p.TotalResources
+		if resSpec.Slots <= 0 {
+			resSpec.Slots = 2
+		}
+		h := domain.Host{
+			ID:                      id.CoreID,
+			Name:                    name,
+			TransportMode:           "ssh_hc",
+			SSHTarget:               p.SSHTarget,
+			HCBinary:                p.HCBinary,
+			HCSession:               p.HCSession,
+			Generation:              id.Generation,
+			Online:                  true,
+			KeepsRunningAfterLogout: id.KeepsRunningAfterLogout,
+			LogoutLingerUser:        id.LogoutLingerUser,
+			HCVersion:               id.HCVersion,
+			TotalResources:          resSpec,
+			AvailableTools:          p.AvailableTools,
+			AllowedModels:           p.AllowedModels,
+			LastSeenAt:              time.Now().UTC(),
+		}
+		res := s.Coord.ApplyCmd(ctx, "host.upsert", req.CommandID, auth.Actor, h)
+		s.writeApply(w, req, res)
+		if res.Err == nil {
+			s.Coord.Wake()
+		}
+		return
+
 	case "host.configure":
 		var p struct {
 			HostID         string              `json:"host_id"`
 			Name           string              `json:"name"`
 			HCMachineName  string              `json:"hc_machine_name"`
+			TransportMode  string              `json:"transport_mode"`
+			SSHTarget      string              `json:"ssh_target"`
+			HCBinary       string              `json:"hc_binary"`
+			HCSession      string              `json:"hc_session"`
 			Online         *bool               `json:"online"`
 			TotalResources domain.ResourceSpec `json:"total_resources"`
 			AvailableTools []string            `json:"available_tools"`
@@ -205,6 +460,18 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		if p.HCMachineName != "" {
 			h.HCMachineName = p.HCMachineName
 		}
+		if p.TransportMode != "" {
+			h.TransportMode = p.TransportMode
+		}
+		if p.SSHTarget != "" {
+			h.SSHTarget = p.SSHTarget
+		}
+		if p.HCBinary != "" {
+			h.HCBinary = p.HCBinary
+		}
+		if p.HCSession != "" {
+			h.HCSession = p.HCSession
+		}
 		if p.Online != nil {
 			h.Online = *p.Online
 		}
@@ -217,13 +484,11 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		if p.AllowedModels != nil {
 			h.AllowedModels = p.AllowedModels
 		}
-		if err := s.Coord.Store.UpsertHost(ctx, h); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
+		res := s.Coord.ApplyCmd(ctx, "host.upsert", req.CommandID, auth.Actor, h)
+		s.writeApply(w, req, res)
+		if res.Err == nil {
+			s.Coord.Wake()
 		}
-		s.Coord.Wake()
-		b, _ := json.Marshal(h)
-		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
 		return
 
 	case "domain.create":
@@ -232,12 +497,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid domain.create payload"})
 			return
 		}
-		if err := s.Coord.Store.CreateStorageDomain(ctx, p); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		b, _ := json.Marshal(p)
-		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		s.writeApply(w, req, s.Coord.ApplyCmd(ctx, "domain.create", req.CommandID, auth.Actor, p))
 		return
 
 	case "mount.add":
@@ -251,7 +511,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "host not found: " + err.Error()})
 			return
 		}
-		res, err := s.Coord.Transport.VerifyMount(ctx, transport.HostTarget{HostID: host.ID, HCMachineName: host.HCMachineName}, p, nil)
+		res, err := s.Coord.Transport.VerifyMount(ctx, transport.TargetFromHost(host), p, nil)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
@@ -263,13 +523,11 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
 		p.VerifiedAt = &now
 		p.LastError = ""
-		if err := s.Coord.Store.UpsertHostMount(ctx, p); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
+		ar := s.Coord.ApplyCmd(ctx, "mount.upsert", req.CommandID, auth.Actor, p)
+		s.writeApply(w, req, ar)
+		if ar.Err == nil {
+			s.Coord.Wake()
 		}
-		s.Coord.Wake()
-		b, _ := json.Marshal(p)
-		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
 		return
 
 	case "mount.verify":
@@ -292,7 +550,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 			return
 		}
-		res, err := s.Coord.Transport.VerifyMount(ctx, transport.HostTarget{HostID: host.ID, HCMachineName: host.HCMachineName}, m, nil)
+		res, err := s.Coord.Transport.VerifyMount(ctx, transport.TargetFromHost(host), m, nil)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
@@ -304,7 +562,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		} else {
 			m.LastError = res.Error
 		}
-		_ = s.Coord.Store.UpsertHostMount(ctx, m)
+		_ = s.Coord.ApplyCmd(ctx, "mount.upsert", req.CommandID, auth.Actor, m)
 		b, _ := json.Marshal(res)
 		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
 		return
@@ -315,13 +573,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid project.create payload"})
 			return
 		}
-		created, err := s.Coord.Store.CreateProject(ctx, p)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		b, _ := json.Marshal(created)
-		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		s.writeApply(w, req, s.Coord.ApplyCmd(ctx, "project.create", req.CommandID, auth.Actor, p))
 		return
 
 	case "project.update_policy":
@@ -335,13 +587,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid project.update_policy payload"})
 			return
 		}
-		updated, err := s.Coord.Store.UpdateProjectPolicy(ctx, p.ProjectID, p.AllowedHosts, p.AllowedModels, p.Restricted)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		b, _ := json.Marshal(updated)
-		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		s.writeApply(w, req, s.Coord.ApplyCmd(ctx, "project.update_policy", req.CommandID, auth.Actor, p))
 		return
 
 	case "goal.create":
@@ -350,13 +596,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid goal.create payload"})
 			return
 		}
-		created, err := s.Coord.Store.CreateGoal(ctx, p)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		b, _ := json.Marshal(created)
-		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		s.writeApply(w, req, s.Coord.ApplyCmd(ctx, "goal.create", req.CommandID, auth.Actor, p))
 		return
 
 	case "plan.create":
@@ -370,13 +610,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid plan.create payload"})
 			return
 		}
-		plan, app, err := s.Coord.Store.CreatePlanRevision(ctx, p.GoalID, p.Summary, p.Tasks, p.Deps)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		b, _ := json.Marshal(map[string]any{"plan": plan, "approval": app})
-		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		s.writeApply(w, req, s.Coord.ApplyCmd(ctx, "plan.create", req.CommandID, auth.Actor, p))
 		return
 
 	case "plan.approve":
@@ -387,9 +621,9 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "approval_id required"})
 			return
 		}
-		res, err := s.Coord.Store.ApprovePlanRevisionTx(ctx, req.CommandID, p.ApprovalID, auth.Actor)
-		s.writeIdem(w, req, res, err)
-		if err == nil {
+		res := s.Coord.ApplyCmd(ctx, "plan.approve", req.CommandID, auth.Actor, p)
+		s.writeApply(w, req, res)
+		if res.Err == nil {
 			s.Coord.Wake()
 		}
 		return
@@ -418,19 +652,23 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		res, err := s.Coord.Store.ApproveBusyExceptionTx(ctx, req.CommandID, p.ApprovalID, p.HostID, reqTransfer, auth.Actor)
-		if err == nil && !reqTransfer && !res.Replayed {
+		res := s.Coord.ApplyCmd(ctx, "busy_exception.approve", req.CommandID, auth.Actor, map[string]any{
+			"approval_id":       p.ApprovalID,
+			"host_id":           p.HostID,
+			"requires_transfer": reqTransfer,
+		})
+		if res.Err == nil && !reqTransfer && !res.Replayed {
 			var body struct {
 				Attempt domain.Attempt `json:"attempt"`
 			}
-			_ = json.Unmarshal([]byte(res.Receipt.ResponseJSON), &body)
+			_ = json.Unmarshal(res.Result, &body)
 			if body.Attempt.ID != "" {
 				go func(attID string) {
 					_ = s.Coord.Runner.LaunchAttempt(context.Background(), attID, nil)
 				}(body.Attempt.ID)
 			}
 		}
-		s.writeIdem(w, req, res, err)
+		s.writeApply(w, req, res)
 		return
 
 	case "transfer.prepare_in":
@@ -477,12 +715,12 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "approval_id required"})
 			return
 		}
-		res, err := s.Coord.Store.ApproveTransferTx(ctx, req.CommandID, p.ApprovalID, auth.Actor)
-		if err == nil && p.ExecuteNow && !res.Replayed {
+		res := s.Coord.ApplyCmd(ctx, "transfer.approve", req.CommandID, auth.Actor, map[string]any{"approval_id": p.ApprovalID})
+		if res.Err == nil && p.ExecuteNow && !res.Replayed {
 			var body struct {
 				TransferID string `json:"transfer_id"`
 			}
-			_ = json.Unmarshal([]byte(res.Receipt.ResponseJSON), &body)
+			_ = json.Unmarshal(res.Result, &body)
 			if body.TransferID != "" {
 				if exErr := s.Coord.Transfer.ExecuteTransfer(ctx, body.TransferID); exErr != nil {
 					writeJSON(w, http.StatusBadGateway, map[string]any{"error": exErr.Error()})
@@ -490,7 +728,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		s.writeIdem(w, req, res, err)
+		s.writeApply(w, req, res)
 		return
 
 	case "transfer.execute":
@@ -506,12 +744,19 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tr, _ := s.Coord.Store.GetTransfer(ctx, p.TransferID)
-		// If inbound transfer completed, claim & launch on exception host!
 		if tr.Direction == domain.TransferIn {
 			task, err := s.Coord.Store.GetTask(ctx, tr.TaskID)
 			if err == nil && task.Status == domain.TaskTransferring {
-				att, claimErr := s.Coord.Store.ClaimTaskForDispatchTx(ctx, task.ID, task.DispatchVersion, tr.TargetHostID, true, task.ExceptionApprovalID)
-				if claimErr == nil {
+				claimRes := s.Coord.ApplyCmd(ctx, "task.claim_dispatch", req.CommandID+"_claim", auth.Actor, map[string]any{
+					"task_id":                   task.ID,
+					"expected_dispatch_version": task.DispatchVersion,
+					"host_id":                   tr.TargetHostID,
+					"is_exception":              true,
+					"exception_approval_id":     task.ExceptionApprovalID,
+				})
+				if claimRes.Err == nil {
+					var att domain.Attempt
+					_ = json.Unmarshal(claimRes.Result, &att)
 					overrides := make(map[string]string, len(tr.Items))
 					for _, it := range tr.Items {
 						overrides[it.LogicalURI] = it.TargetLocalPath
@@ -530,7 +775,11 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 					SizeBytes:  it.SizeBytes,
 				})
 			}
-			_, _ = s.Coord.Store.CompleteOutputTransferTx(ctx, tr.TaskID, tr.AttemptID, updated)
+			_ = s.Coord.ApplyCmd(ctx, "transfer.complete_out", req.CommandID+"_out", auth.Actor, map[string]any{
+				"task_id":    tr.TaskID,
+				"attempt_id": tr.AttemptID,
+				"artifacts":  updated,
+			})
 			s.Coord.Wake()
 		}
 		b, _ := json.Marshal(tr)
@@ -547,9 +796,9 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "approval_id required"})
 			return
 		}
-		res, err := s.Coord.Store.ReviewArtifactTx(ctx, req.CommandID, p.ApprovalID, p.Approve, auth.Actor, p.Note)
-		s.writeIdem(w, req, res, err)
-		if err == nil {
+		res := s.Coord.ApplyCmd(ctx, "artifact.review", req.CommandID, auth.Actor, p)
+		s.writeApply(w, req, res)
+		if res.Err == nil {
 			s.Coord.Wake()
 		}
 		return
@@ -563,9 +812,9 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "approval_id required"})
 			return
 		}
-		res, err := s.Coord.Store.RejectApprovalTx(ctx, req.CommandID, p.ApprovalID, auth.Actor, p.Reason)
-		s.writeIdem(w, req, res, err)
-		if err == nil {
+		res := s.Coord.ApplyCmd(ctx, "approval.reject", req.CommandID, auth.Actor, p)
+		s.writeApply(w, req, res)
+		if res.Err == nil {
 			s.Coord.Wake()
 		}
 		return
@@ -578,9 +827,27 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "task_id required"})
 			return
 		}
-		res, err := s.Coord.Runner.CancelTask(ctx, req.CommandID, p.TaskID, auth.Actor)
-		s.writeIdem(w, req, res, err)
-		if err == nil {
+		res := s.Coord.ApplyCmd(ctx, "task.cancel_begin", req.CommandID, auth.Actor, p)
+		if res.Err == nil && !res.Replayed {
+			var body struct {
+				AttemptID       string `json:"attempt_id"`
+				HostID          string `json:"host_id"`
+				TerminalAddress string `json:"terminal_address"`
+				CancelConfirmed bool   `json:"cancel_confirmed"`
+			}
+			_ = json.Unmarshal(res.Result, &body)
+			if body.AttemptID != "" && !body.CancelConfirmed && body.TerminalAddress != "" {
+				if host, err := s.Coord.Store.GetHost(ctx, body.HostID); err == nil {
+					target := transport.TargetFromHost(host)
+					_ = s.Coord.Transport.InterruptTerminal(ctx, target, body.TerminalAddress)
+					if err := s.Coord.Transport.KillTerminal(ctx, target, body.TerminalAddress); err == nil {
+						_ = s.Coord.ApplyCmd(ctx, "attempt.confirm_cancel", req.CommandID+"_confirm", auth.Actor, map[string]string{"attempt_id": body.AttemptID})
+					}
+				}
+			}
+		}
+		s.writeApply(w, req, res)
+		if res.Err == nil {
 			s.Coord.Wake()
 		}
 		return
@@ -595,9 +862,9 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "task_id and resolution required"})
 			return
 		}
-		res, err := s.Coord.Store.ResolveUnknownTaskTx(ctx, req.CommandID, p.TaskID, p.Resolution, auth.Actor, p.Note)
-		s.writeIdem(w, req, res, err)
-		if err == nil {
+		res := s.Coord.ApplyCmd(ctx, "task.resolve_unknown", req.CommandID, auth.Actor, p)
+		s.writeApply(w, req, res)
+		if res.Err == nil {
 			s.Coord.Wake()
 		}
 		return
@@ -633,6 +900,27 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unknown action: " + req.Action})
 	}
+}
+
+func (s *Server) writeApply(w http.ResponseWriter, req CommandRequest, res cluster.ApplyResult) {
+	if res.Err != nil {
+		code := res.StatusCode
+		if code == 0 {
+			code = http.StatusInternalServerError
+		}
+		writeJSON(w, code, map[string]any{"error": res.Err.Error()})
+		return
+	}
+	code := res.StatusCode
+	if code == 0 {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, CommandResponse{
+		CommandID: req.CommandID,
+		Action:    req.Action,
+		Replayed:  res.Replayed,
+		Result:    res.Result,
+	})
 }
 
 func (s *Server) writeIdem(w http.ResponseWriter, req CommandRequest, res store.IdempotentResult, err error) {

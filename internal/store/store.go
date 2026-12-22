@@ -44,7 +44,14 @@ func Open(dbPath string) (*Store, error) {
 			return nil, err
 		}
 	}
+	db, err := openSQLiteConn(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db, dbPath: dbPath}, nil
+}
 
+func openSQLiteConn(dbPath string) (*sql.DB, error) {
 	dsn := dbPath
 	if dbPath != ":memory:" && !strings.Contains(dbPath, "?") {
 		dsn = dbPath + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
@@ -73,8 +80,11 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
-
-	return &Store{db: db, dbPath: dbPath}, nil
+	if err := runMigrations(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
 // Close closes the underlying SQLite connection.
@@ -163,7 +173,7 @@ func appendEventTx(ctx context.Context, tx *sql.Tx, ev domain.Event) (int64, err
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO events(type, project_id, task_id, attempt_id, approval_id, payload_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, ev.Type, ev.ProjectID, ev.TaskID, ev.AttemptID, ev.ApprovalID, ev.PayloadJSON, nowStr())
+	`, ev.Type, ev.ProjectID, ev.TaskID, ev.AttemptID, ev.ApprovalID, ev.PayloadJSON, nowStrCtx(ctx))
 	if err != nil {
 		return 0, err
 	}
@@ -223,7 +233,7 @@ func (s *Store) WithIdempotentTx(
 		statusCode = 200
 	}
 	respJSON := mustJSON(resp)
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO command_receipts(command_id, action, actor_role, status_code, response_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
@@ -267,20 +277,25 @@ func (s *Store) UpsertHost(ctx context.Context, h domain.Host) error {
 	if h.AllowedModels == nil {
 		h.AllowedModels = []string{}
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	if h.LastSeenAt.IsZero() {
-		h.LastSeenAt = time.Now().UTC()
+		h.LastSeenAt = nowTimeCtx(ctx)
 	}
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO hosts(
-			id, name, hc_machine_name, generation, online, keeps_running_after_logout,
+			id, name, hc_machine_name, transport_mode, ssh_target, hc_binary, hc_session,
+			generation, online, keeps_running_after_logout,
 			logout_linger_user, hc_version, total_resources_json, used_resources_json,
 			available_tools_json, allowed_models_json, last_seen_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			hc_machine_name = excluded.hc_machine_name,
+			transport_mode = excluded.transport_mode,
+			ssh_target = excluded.ssh_target,
+			hc_binary = excluded.hc_binary,
+			hc_session = excluded.hc_session,
 			generation = excluded.generation,
 			online = excluded.online,
 			keeps_running_after_logout = excluded.keeps_running_after_logout,
@@ -292,7 +307,8 @@ func (s *Store) UpsertHost(ctx context.Context, h domain.Host) error {
 			last_seen_at = excluded.last_seen_at,
 			updated_at = excluded.updated_at
 	`,
-		h.ID, h.Name, h.HCMachineName, h.Generation, boolToInt(h.Online),
+		h.ID, h.Name, h.HCMachineName, h.TransportMode, h.SSHTarget, h.HCBinary, h.HCSession,
+		h.Generation, boolToInt(h.Online),
 		nullBoolToAny(h.KeepsRunningAfterLogout), h.LogoutLingerUser, h.HCVersion,
 		mustJSON(h.TotalResources), mustJSON(h.UsedResources),
 		mustJSON(h.AvailableTools), mustJSON(h.AllowedModels),
@@ -311,25 +327,22 @@ func (s *Store) UpsertHost(ctx context.Context, h domain.Host) error {
 	return tx.Commit()
 }
 
+const hostSelectBase = `
+	SELECT id, name, hc_machine_name, transport_mode, ssh_target, hc_binary, hc_session,
+	       generation, online, keeps_running_after_logout,
+	       logout_linger_user, hc_version, total_resources_json, used_resources_json,
+	       available_tools_json, allowed_models_json, last_seen_at, created_at, updated_at
+	FROM hosts`
+
 // GetHost loads a single host by its permanent core.id.
 func (s *Store) GetHost(ctx context.Context, hostID string) (domain.Host, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, hc_machine_name, generation, online, keeps_running_after_logout,
-		       logout_linger_user, hc_version, total_resources_json, used_resources_json,
-		       available_tools_json, allowed_models_json, last_seen_at, created_at, updated_at
-		FROM hosts WHERE id = ?
-	`, hostID)
+	row := s.db.QueryRowContext(ctx, hostSelectBase+` WHERE id = ?`, hostID)
 	return scanHost(row)
 }
 
 // ListHosts returns all registered hosts ordered by ID.
 func (s *Store) ListHosts(ctx context.Context) ([]domain.Host, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, hc_machine_name, generation, online, keeps_running_after_logout,
-		       logout_linger_user, hc_version, total_resources_json, used_resources_json,
-		       available_tools_json, allowed_models_json, last_seen_at, created_at, updated_at
-		FROM hosts ORDER BY id
-	`)
+	rows, err := s.db.QueryContext(ctx, hostSelectBase+` ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +370,8 @@ func scanHost(row scannable) (domain.Host, error) {
 	var totalJSON, usedJSON, toolsJSON, modelsJSON string
 	var lastSeen, created, updated string
 	err := row.Scan(
-		&h.ID, &h.Name, &h.HCMachineName, &h.Generation, &online, &linger,
+		&h.ID, &h.Name, &h.HCMachineName, &h.TransportMode, &h.SSHTarget, &h.HCBinary, &h.HCSession,
+		&h.Generation, &online, &linger,
 		&h.LogoutLingerUser, &h.HCVersion, &totalJSON, &usedJSON,
 		&toolsJSON, &modelsJSON, &lastSeen, &created, &updated,
 	)
@@ -388,7 +402,7 @@ func (s *Store) SetHostOnline(ctx context.Context, hostID string, online bool) e
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	res, err := tx.ExecContext(ctx, `UPDATE hosts SET online = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, boolToInt(online), ts, ts, hostID)
 	if err != nil {
 		return err
@@ -418,7 +432,7 @@ func (s *Store) CreateStorageDomain(ctx context.Context, d domain.StorageDomain)
 		INSERT INTO storage_domains(id, name, description, restricted, created_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, restricted=excluded.restricted
-	`, d.ID, d.Name, d.Description, boolToInt(d.Restricted), nowStr())
+	`, d.ID, d.Name, d.Description, boolToInt(d.Restricted), nowStrCtx(ctx))
 	return err
 }
 
@@ -520,7 +534,7 @@ func (s *Store) CreateProject(ctx context.Context, p domain.Project) (domain.Pro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p.ID == "" {
-		p.ID = NewID("proj")
+		p.ID = newIDCtx(ctx, "proj")
 	}
 	if p.PolicyVersion <= 0 {
 		p.PolicyVersion = 1
@@ -531,7 +545,7 @@ func (s *Store) CreateProject(ctx context.Context, p domain.Project) (domain.Pro
 	if p.AllowedModels == nil {
 		p.AllowedModels = []string{}
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO projects(id, name, description, allowed_hosts_json, allowed_models_json, restricted, policy_version, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -561,7 +575,7 @@ func (s *Store) UpdateProjectPolicy(ctx context.Context, projectID string, allow
 	if allowedModels == nil {
 		allowedModels = []string{}
 	}
-	ts := nowStr()
+	ts := nowStrCtx(ctx)
 	res, err := tx.ExecContext(ctx, `
 		UPDATE projects
 		SET allowed_hosts_json = ?, allowed_models_json = ?, restricted = ?, policy_version = policy_version + 1, updated_at = ?

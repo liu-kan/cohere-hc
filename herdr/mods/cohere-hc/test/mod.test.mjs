@@ -192,3 +192,41 @@ test("verified terminal navigation: focus open pane, peek background, refuse mis
   assert.equal(mismatch.ok, false);
   assert.equal(mismatch.status, "mismatch");
 });
+
+test("cluster mode banner and degraded no-quorum read-only lockout", async () => {
+  let clusterStatus = {
+    mode: "cluster",
+    node_id: "b1",
+    role: "leader",
+    has_quorum: true,
+    leader_id: "b1",
+    peers: [{ node_id: "b1" }, { node_id: "b2" }, { node_id: "b3", witness: true }],
+  };
+  const ctrl = createModController({
+    checking: () => false,
+    exec: async (_bin, args) => {
+      if (args[1] === "snapshot") {
+        return JSON.stringify({ ...SAMPLE_SNAPSHOT, cluster_status: clusterStatus });
+      }
+      throw new Error("unexpected exec");
+    },
+  });
+
+  const healthy = await ctrl.refresh();
+  assert.equal(healthy.writesEnabled, true);
+  assert.match(healthy.banner, /Cluster · Leader b1 · 3 peers/);
+
+  // Lose quorum -> reads still work, writes strictly disabled!
+  clusterStatus = { mode: "cluster", node_id: "b2", role: "follower", has_quorum: false, leader_id: "" };
+  const degraded = await ctrl.refresh();
+  assert.equal(degraded.online, true);
+  assert.equal(degraded.hasQuorum, false);
+  assert.equal(degraded.writesEnabled, false);
+  assert.match(degraded.banner, /DEGRADED · No Quorum/);
+
+  const planCard = degraded.cards.find((c) => c.category === "plan_approval");
+  assert.equal(planCard.actionsDisabled, true);
+  const res = await ctrl.triggerCardAction(planCard, planCard.actions[0]);
+  assert.equal(res.ok, false);
+  assert.equal(res.blockedNoQuorum, true);
+});

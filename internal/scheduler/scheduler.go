@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -46,9 +47,10 @@ type DispatchClaim struct {
 }
 
 // Scheduler evaluates admission, ranks eligible nodes, manages deduplicated busy Inbox cards,
-// and performs CAS dispatch claims.
+// and performs CAS dispatch claims (routed through Replicate when running in Raft cluster mode).
 type Scheduler struct {
-	Store *store.Store
+	Store     *store.Store
+	Replicate func(ctx context.Context, typ string, payload any) (json.RawMessage, error)
 }
 
 func New(st *store.Store) *Scheduler {
@@ -324,12 +326,28 @@ func (s *Scheduler) Tick(ctx context.Context) ([]DispatchClaim, error) {
 		}
 		if len(eval.ReadyCandidates) > 0 {
 			best := eval.ReadyCandidates[0]
-			att, err := s.Store.ClaimTaskForDispatchTx(ctx, t.ID, t.DispatchVersion, best.HostID, false, "")
-			if err != nil {
-				if errors.Is(err, store.ErrConflict) {
+			var att domain.Attempt
+			var claimErr error
+			if s.Replicate != nil {
+				raw, rErr := s.Replicate(ctx, "task.claim_dispatch", map[string]any{
+					"task_id":                   t.ID,
+					"expected_dispatch_version": t.DispatchVersion,
+					"host_id":                   best.HostID,
+					"is_exception":              false,
+					"exception_approval_id":     "",
+				})
+				claimErr = rErr
+				if rErr == nil {
+					_ = json.Unmarshal(raw, &att)
+				}
+			} else {
+				att, claimErr = s.Store.ClaimTaskForDispatchTx(ctx, t.ID, t.DispatchVersion, best.HostID, false, "")
+			}
+			if claimErr != nil {
+				if errors.Is(claimErr, store.ErrConflict) {
 					continue // lost CAS race to manual exception or another worker
 				}
-				return claims, err
+				return claims, claimErr
 			}
 			h, err := s.Store.GetHost(ctx, best.HostID)
 			if err != nil {
@@ -345,21 +363,39 @@ func (s *Scheduler) Tick(ctx context.Context) ([]DispatchClaim, error) {
 			if err != nil {
 				return claims, err
 			}
-			_, _, err = s.Store.MarkTaskWaitingBusyTx(ctx, t.ID, proj.PolicyVersion, map[string]any{
+			busyPayload := map[string]any{
 				"task_id":           t.ID,
 				"task_title":        t.Title,
 				"required":          t.Resources,
 				"busy_hosts":        eval.BusyEligible,
 				"exception_options": eval.ExceptionOptions,
-			})
-			if err != nil && !errors.Is(err, store.ErrConflict) {
-				return claims, err
+			}
+			var busyErr error
+			if s.Replicate != nil {
+				_, busyErr = s.Replicate(ctx, "task.mark_waiting_busy", map[string]any{
+					"task_id":        t.ID,
+					"policy_version": proj.PolicyVersion,
+					"payload":        busyPayload,
+				})
+			} else {
+				_, _, busyErr = s.Store.MarkTaskWaitingBusyTx(ctx, t.ID, proj.PolicyVersion, busyPayload)
+			}
+			if busyErr != nil && !errors.Is(busyErr, store.ErrConflict) {
+				return claims, busyErr
 			}
 			continue
 		}
 
 		// Non-busy blockage: record exact diagnostic wait_reason and do NOT create busy_exception card.
-		if err := s.Store.MarkTaskBlocked(ctx, t.ID, eval.WaitReason, eval.Details); err != nil {
+		if s.Replicate != nil {
+			if _, err := s.Replicate(ctx, "task.mark_blocked", map[string]any{
+				"task_id": t.ID,
+				"reason":  eval.WaitReason,
+				"details": eval.Details,
+			}); err != nil {
+				return claims, err
+			}
+		} else if err := s.Store.MarkTaskBlocked(ctx, t.ID, eval.WaitReason, eval.Details); err != nil {
 			return claims, err
 		}
 	}

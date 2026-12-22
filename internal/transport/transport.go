@@ -6,10 +6,36 @@ import (
 	"github.com/liu-kan/cohere-hc/internal/domain"
 )
 
-// HostTarget identifies a local or remote hc node.
+// HostTarget identifies a local or remote hc node across local_hc, hc_machine, or ssh_hc transports.
 type HostTarget struct {
 	HostID        string // permanent hc core.id
 	HCMachineName string // empty for coordinator's own local hc
+	TransportMode string // "" / "local_hc" / "hc_machine" / "ssh_hc"
+	SSHTarget     string // e.g. user@node-c.tailnet.ts.net (for ssh_hc)
+	HCBinary      string // remote hc binary (default "hc")
+	HCSession     string // optional remote HC_SESSION
+}
+
+// TargetFromHost constructs a HostTarget from a domain.Host record.
+func TargetFromHost(h domain.Host) HostTarget {
+	mode := h.TransportMode
+	if mode == "" {
+		if h.SSHTarget != "" {
+			mode = "ssh_hc"
+		} else if h.HCMachineName != "" {
+			mode = "hc_machine"
+		} else {
+			mode = "local_hc"
+		}
+	}
+	return HostTarget{
+		HostID:        h.ID,
+		HCMachineName: h.HCMachineName,
+		TransportMode: mode,
+		SSHTarget:     h.SSHTarget,
+		HCBinary:      h.HCBinary,
+		HCSession:     h.HCSession,
+	}
 }
 
 // HostIdentity holds permanent identity and runtime metadata from hc hello/status.
