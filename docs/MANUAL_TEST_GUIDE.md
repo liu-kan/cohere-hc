@@ -288,25 +288,37 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
 **目标**：验证通过 Tailscale Mesh 组建 2+1（Witness）或 3 节点高可用协调集群、协调端完全不装 `hc` 经 SSH 直连执行节点、Follower 透明转发、Leader 宕机自动接管对账，以及失多数派只读锁定与 `recover-single` 显式恢复。
 
 ### 6.1 零 `hc` 协调端与系统 SSH 节点纳管
-1. 在 3 台 Tailscale 主机（或本机 3 个端口 + 独立 `--state-dir`）拷贝相同的 `tokens.json`（`0600`），启动 `--mode cluster --transport ssh`（默认调用系统 `ssh` 客户端，而非 `tailscale ssh`；可通过 `--ssh-bin /path/to/ssh` 或环境变量 `COHERE_HC_SSH_BIN` 指定 `ssh` 程序路径）：
-   ```bash
-   # 节点 B1（初始 Leader）
-   cohere-hc coord serve --mode cluster --transport ssh --ssh-bin /usr/bin/ssh --bootstrap \
-     --node-id b1 --listen 100.64.0.1:7420 --raft-addr 100.64.0.1:7421 \
-     --advertise-http http://100.64.0.1:7420 --state-dir ~/.local/state/cohere-b1
+1. 在 3 台 Tailscale 主机上拷贝相同的 `tokens.json`（`0600`）。
+   - **最简默认启动形式（推荐）**：首节点 `--bootstrap` 必须显式指定 `--advertise-http`（程序自动据此推导本机 `--listen` 与 `--raft-addr`）；后续节点只要传入 `--join` 或 `--witness --join`，即自动开启 `--mode cluster`、以本机主机名为 `--node-id`、按 `--join` 目标 IP 所属网段 / Tailscale `100.64.0.0/10` / 系统路由表自动选出本机监听 IP，默认端口为 `7420`（HTTP）与 `7421`（Raft），`--advertise-http` 自动推导；本机无 `hc` 时默认 `--transport auto` 会自动走系统 `ssh`：
+     ```bash
+     # 节点 B1（首节点建群：显式指定 --advertise-http，自动推导 --listen 与 --raft-addr）
+     cohere-hc coord serve --bootstrap --advertise-http http://100.64.0.1:7420
 
-   # 节点 B2（热备全量 Voter）
-   cohere-hc coord serve --mode cluster --transport ssh \
-     --node-id b2 --listen 100.64.0.2:7420 --raft-addr 100.64.0.2:7421 \
-     --advertise-http http://100.64.0.2:7420 --join http://100.64.0.1:7420 \
-     --state-dir ~/.local/state/cohere-b2
+     # 节点 B2（自动匹配 --join 所属网段的本机 IP）
+     cohere-hc coord serve --join http://100.64.0.1:7420
 
-   # 节点 B3（轻量见证 Witness：不跑调度与中转，仅投票）
-   cohere-hc coord serve --mode cluster --witness --transport ssh \
-     --node-id b3 --listen 100.64.0.3:7420 --raft-addr 100.64.0.3:7421 \
-     --advertise-http http://100.64.0.3:7420 --join http://100.64.0.1:7420 \
-     --state-dir ~/.local/state/cohere-b3
-   ```
+     # 节点 B3（轻量见证 Witness：不跑调度与中转，仅投票）
+     cohere-hc coord serve --witness --join http://100.64.0.1:7420
+     ```
+   - **显式全参数形式（自定义端口、`node-id`、`--ssh-bin` 或同机多实例测试）**：
+     ```bash
+     # 节点 B1（初始 Leader）
+     cohere-hc coord serve --mode cluster --transport ssh --ssh-bin /usr/bin/ssh --bootstrap \
+       --node-id b1 --listen 100.64.0.1:7420 --raft-addr 100.64.0.1:7421 \
+       --advertise-http http://100.64.0.1:7420 --state-dir ~/.local/state/cohere-b1
+
+     # 节点 B2（热备全量 Voter）
+     cohere-hc coord serve --mode cluster --transport ssh \
+       --node-id b2 --listen 100.64.0.2:7420 --raft-addr 100.64.0.2:7421 \
+       --advertise-http http://100.64.0.2:7420 --join http://100.64.0.1:7420 \
+       --state-dir ~/.local/state/cohere-b2
+
+     # 节点 B3（轻量见证 Witness）
+     cohere-hc coord serve --mode cluster --witness --transport ssh \
+       --node-id b3 --listen 100.64.0.3:7420 --raft-addr 100.64.0.3:7421 \
+       --advertise-http http://100.64.0.3:7420 --join http://100.64.0.1:7420 \
+       --state-dir ~/.local/state/cohere-b3
+     ```
 2. 将客户端 `~/.config/cohere-hc/client.json` 配置为多地址 `coordinator_urls: ["http://100.64.0.2:7420", "http://100.64.0.1:7420", "http://100.64.0.3:7420"]`（故意把 Follower B2 放第一位验证透明转发）。
 3. 通过 SSH 直连纳管执行节点 C（协调端 B1/B2/B3 本机无需安装 `hc`）：
    ```bash
@@ -332,7 +344,26 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
    - **复核点 2（跨切主幂等）**：客户端自动切至 `b2`，返回 `"replayed": true`，绝不重复派发。
 5. 等待节点 C 上的任务跑完，确认 `b2` 自动经 SSH 对账完成产物核验并将任务推进至 `done`（若原任务处于跨机中转阶段，确认 `b2` 自动复位缺失分块并完整经 SHA-256 落盘）。
 
-### 6.3 失多数派只读锁定与孤岛显式恢复
+### 6.3 自动按 RTT 择优切主与“后启动节点同名参数覆盖”复核
+1. **三层优先级延时测量目标**（每隔 `lt_timeout`，默认 `60s` 评估一轮）：
+   - **优先级 1（`herdr-app` 在线）**：测量各 `cohere-hc` 节点到在线 `herdr-app` 的延时（`cohere-hc mod` 轮询时自动上报在线心跳与往返 RTT，也支持在 `client.json` 中配 `herdr_app_probe_addr` 直探）。
+   - **优先级 2（`herdr-app` 不在线且有活跃任务）**：测量到**所有有活跃任务的 `herdr-core` 节点**的平均延时。
+   - **优先级 3（`herdr-app` 不在线且无活跃任务）**：测量到**所有在线 `herdr-core` 节点**的平均延时。
+2. **连续改善切主条件**：当某非 Witness 全量候选节点的有效延时比当前 Leader **连续 `lt_times` 次**（默认 `2` 次）均改善 **≥ `lt_torr`**（默认 `50ms`，设 `0` 关闭）时，自动触发 `LeadershipTransfer`；中途任意一轮未达标或测速层级切换都会重置连续计数，Witness 绝不被选为 Leader。
+3. 支持通过启动参数 `--lt-torr` / `--lt-times` / `--lt-timeout` 或配置文件 `<state-dir>/coord.json`（`--config`）独立设置：
+   ```json
+   {
+     "lt_torr": 50,
+     "lt_times": 2,
+     "lt_timeout": "60s"
+   }
+   ```
+4. **验证“后启动节点仅覆盖同名参数”**：
+   - B1 启动时指定 `--lt-torr 80 --lt-times 3 --lt-timeout 30s`；
+   - 后启动的 B2 仅传 `--lt-torr 40` 加入集群（未显式设置 `--lt-times` 与 `--lt-timeout`）；
+   - 执行 `cohere-hc coord cluster rtt-policy`，确认集群策略合并为 `lt_torr == 40`、`lt_times == 3`、`lt_timeout_ms == 30000`（仅覆盖了同名参数 `lt_torr`，原有 `lt_times` 与 `lt_timeout` 完整保留）。
+
+### 6.4 失多数派只读锁定与孤岛显式恢复
 1. 再关闭 Witness B3（此时 3 节点仅剩 B2 存活，失去多数派）。
 2. 执行任意写操作（如 `cohere-hc project create --name should-fail`）：
    - **复核点 3（防脑裂锁写）**：必须返回 `503 no_quorum_leader`，拒绝写入与派发；Herdr Mod 顶部高亮显示 `DEGRADED · No Quorum (Read-Only)` 且写按钮全部禁用。
@@ -344,36 +375,129 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
 
 ---
 
-## 7. Herdr 桌面端与安装/卸载复核
+## 7. Herdr 桌面端（macOS）手动安装与测试
 
-### 7.1 桌面端 Mod 校验（macOS / glibc ≥ 2.35 Linux）
-```bash
-herdr-app check herdr/mods/cohere-hc
-```
+> **当前状态提示**：`herdr/mods/cohere-hc/` 与 `herdr/layouts/cohere-hc.json` 已完成逻辑层与节点测试（`node --test`），但在 EL9 Linux 环境中因缺少 `GLIBC_2.35` 尚未运行过 `herdr-app check`。请在 macOS 桌面机按以下步骤完成手动安装、Schema 校验与交互复核。
 
-### 7.2 分角色安装与卸载检查
-```bash
-# 沙盒化演练（不影响本机真实配置）
-TMP_HOME="$(mktemp -d /tmp/chc-inst.XXXXXX)"
-HOME="$TMP_HOME" ./scripts/install.sh --role local --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/state"
-HOME="$TMP_HOME" ./scripts/install.sh --role witness --node-id w1 --listen 127.0.0.1:7430 --raft-addr 127.0.0.1:7431 --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/wstate"
-ls -la "$TMP_HOME/bin/cohere-hc" \
-       "$TMP_HOME/.config/herdr-app/mods/cohere-hc" \
-       "$TMP_HOME/.config/herdr-app/layouts/cohere-hc.json"
+### 7.1 准备 macOS 版 `cohere-hc` 客户端二进制
+- **方式 A（在 macOS 上直接编译，需 Go 1.23+）**：
+  ```bash
+  cd /path/to/cohere-hc
+  CGO_ENABLED=0 go build -o ~/.local/bin/cohere-hc ./cmd/cohere-hc
+  chmod 0755 ~/.local/bin/cohere-hc
+  ```
+- **方式 B（在 Linux 构建机交叉编译后拷到 macOS）**：
+  ```bash
+  # Apple Silicon (M1/M2/M3/M4)
+  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o cohere-hc-darwin-arm64 ./cmd/cohere-hc
+  # Intel Mac
+  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o cohere-hc-darwin-amd64 ./cmd/cohere-hc
+  ```
+  拷到 macOS 后放入 `~/.local/bin/cohere-hc`（确保 `~/.local/bin` 在 `PATH` 中，若 macOS Gatekeeper 拦截可执行 `xattr -d com.apple.quarantine ~/.local/bin/cohere-hc`）。
 
-# 卸载（默认保留 state，加 --purge-state 彻底清理）
-HOME="$TMP_HOME" ./scripts/uninstall.sh --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/state"
-test -d "$TMP_HOME/state" || true
-HOME="$TMP_HOME" ./scripts/uninstall.sh --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/state" --purge-state
-rm -rf "$TMP_HOME"
-```
+### 7.2 手动安装 Mod 与 Layout 到 `~/.config/herdr-app/`
+可选择脚本一键安装或纯手动软链（便于独立排障）：
 
-### 7.3 Herdr UI 交互核验清单
-在安装桌面角色（`./scripts/install.sh --role desktop`）并在 Herdr 中执行 `layout.switch { name: "cohere-hc" }` 后逐项确认：
+- **方式 A（使用脚本安装桌面角色）**：
+  ```bash
+  ./scripts/install.sh --role desktop
+  ```
+- **方式 B（纯手动安装）**：
+  ```bash
+  REPO_DIR="/path/to/cohere-hc"
+  mkdir -p ~/.local/bin ~/.config/herdr-app/mods ~/.config/herdr-app/layouts ~/.config/cohere-hc
+
+  # 软链 Mod 目录与 Layout 文件（不触碰 ~/.config/herdr-app 下其他已有配置）
+  ln -sfn "$REPO_DIR/herdr/mods/cohere-hc" ~/.config/herdr-app/mods/cohere-hc
+  ln -sfn "$REPO_DIR/herdr/layouts/cohere-hc.json" ~/.config/herdr-app/layouts/cohere-hc.json
+
+  # 检查软链是否有效
+  ls -la ~/.config/herdr-app/mods/cohere-hc ~/.config/herdr-app/layouts/cohere-hc.json
+  ```
+
+### 7.3 配置客户端凭据与先验连通性检查（先测 CLI 再进 Herdr）
+1. 写入 `~/.config/cohere-hc/client.json` 并锁定权限为 `0600`（单机模式运行 `cohere-hc coord serve --local` 会自动生成；多机模式手动写入协调端 Tailscale 地址与 `tokens.json` 中的 `human_token` / `cluster_secret`）：
+   ```bash
+   cat > ~/.config/cohere-hc/client.json <<'EOF'
+   {
+     "coordinator_urls": [
+       "http://100.64.0.1:7420",
+       "http://100.64.0.2:7420",
+       "http://100.64.0.3:7420"
+     ],
+     "token": "chc_h_REPLACE_WITH_HUMAN_TOKEN",
+     "cluster_secret": "chc_c_REPLACE_WITH_CLUSTER_SECRET",
+     "role": "human",
+     "actor_name": "mac-operator"
+   }
+   EOF
+   chmod 0600 ~/.config/cohere-hc/client.json
+   ```
+2. 验证 Mod 底层调用的薄客户端命令全部畅通：
+   ```bash
+   cohere-hc doctor
+   cohere-hc mod snapshot | head -n 40
+   cohere-hc mod events --since 0 | head -n 40
+   ```
+   **预期结果**：`doctor` 显示 `coordinator.ok == true`（以及 `cluster.has_quorum == true`），`mod snapshot` 返回合法 JSON 且不含任何明文 token。
+
+### 7.4 macOS 实机 `herdr-app check` 与 Layout 切换验证
+1. 检查 `herdr-app` 与 `hc` 版本：
+   ```bash
+   herdr-app --version
+   hc --version
+   ```
+2. 执行 Mod 静态与首帧渲染校验：
+   ```bash
+   herdr-app check ~/.config/herdr-app/mods/cohere-hc
+   ```
+   > **如遇 Schema / API 不兼容报错**：请导出本机 `herdr-app` 版本规范与完整报错用于精确对齐 `mod.json` / `gpui-kit` 渲染接口及 `layouts/cohere-hc.json`：
+   > ```bash
+   > herdr-app --skill > /tmp/herdr-app-skill.txt
+   > herdr-app check ~/.config/herdr-app/mods/cohere-hc > /tmp/herdr-check.log 2>&1 || true
+   > ```
+3. 在 Herdr 中打开布局与核对远端终端路由：
+   - 核对 macOS 桌面端 `hc machine ls` 中的机器别名与 `cohere-hc host ls` 中的永久 `core.id` 一一对应（别名仅作为本机跳转路由）。
+   - 在 Herdr 窗口中按 `ctrl-shift-l` 或通过命令面板执行 `layout.switch { name: "cohere-hc" }` 切换至 `cohere-hc` 布局（左侧全局任务池与审批 Inbox，右侧保留原生 Herdr 终端 Pane 区）。
+
+### 7.5 macOS Herdr UI 交互核验清单
+在 `cohere-hc` 布局成功加载后逐项手测并勾选：
 - [ ] **全局池与 Space 隔离**：切换 Herdr Space 仅改变任务列表筛选器，Inbox 未处理审批数不丢失。
-- [ ] **4 类审批卡完整展示**：`plan_approval`、`busy_exception`、`transfer_approval`（入站/回传逐文件展示 SHA-256、大小与过期时间）、`question / review / unknown`。
-- [ ] **离线与无 Quorum 安全态**：停止协调端后顶部出现 `OFFLINE · Last synced #<seq> — write actions disabled`；集群失去多数派时顶部出现 `DEGRADED · No Quorum (Read-Only · #<seq>) — write actions disabled`，所有审批/取消按钮禁用，不出现伪成功。
-- [ ] **标签核验精确跳终端**：已打开终端触发 `pane.focus`；后台终端触发 `terminal.peek` / `terminal.keep` 并给出 `hc attach <addr>`；未绑定主机或 `cohere.epoch` 不匹配时提示重新绑定，**绝不盲猜跳转**。
+- [ ] **4 类审批卡完整展示与操作**：
+  - `plan_approval`：展示任务数与摘要，点击批准后携带客户端 `command_id` 幂等提交并刷新状态。
+  - `busy_exception`：展示忙碌白名单节点与可选例外节点（标注同域 0 拷贝或需跨域审批）。
+  - `transfer_approval`（入站/回传）：逐文件展示逻辑 URI、SHA-256、大小、源 → 中转 → 目标与 TTL，点批准或拒绝生效。
+  - `question / review / unknown`：支持一键跳转终端处理 OSC 7501 问答、按 `ArtifactVersion` 签收/打回、解除 `unknown` 锁。
+- [ ] **离线与无 Quorum 安全态**：
+  - 停止协调端（或断开 macOS 网络）后，顶部出现 `OFFLINE · Last synced #<seq> — write actions disabled`，全部审批/取消按钮禁用，绝不出现伪成功。
+  - 集群失去多数派时，顶部出现 `DEGRADED · No Quorum (Read-Only · #<seq>) — write actions disabled`，全部写按钮禁用。
+- [ ] **标签核验精确跳终端**：
+  - 已在屏幕打开的终端 → 核验 `cohere.attempt` 与 `cohere.epoch` 标签后触发 `pane.focus`。
+  - 后台运行未展示的终端 → 触发 `terminal.peek` / `terminal.keep` 并展示可复制的 `hc attach <addr>`。
+  - 未绑定主机别名或 `cohere.epoch` 不匹配 → 明确提示重新绑定，**绝不盲猜跳转**。
+
+### 7.6 沙盒与 macOS 手动卸载复核
+- **自动化脚本沙盒演练（Linux/macOS 通用，不影响真实配置）**：
+  ```bash
+  TMP_HOME="$(mktemp -d /tmp/chc-inst.XXXXXX)"
+  HOME="$TMP_HOME" ./scripts/install.sh --role local --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/state"
+  HOME="$TMP_HOME" ./scripts/install.sh --role witness --node-id w1 --listen 127.0.0.1:7430 --raft-addr 127.0.0.1:7431 --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/wstate"
+  ls -la "$TMP_HOME/bin/cohere-hc" \
+         "$TMP_HOME/.config/herdr-app/mods/cohere-hc" \
+         "$TMP_HOME/.config/herdr-app/layouts/cohere-hc.json"
+  HOME="$TMP_HOME" ./scripts/uninstall.sh --bin-dir "$TMP_HOME/bin" --state-dir "$TMP_HOME/state" --purge-state
+  rm -rf "$TMP_HOME"
+  ```
+- **macOS 真实环境手动卸载**（仅清理 `cohere-hc` 自身文件，绝不影响其他 Herdr Mod/Layout）：
+  ```bash
+  ./scripts/uninstall.sh
+  # 或手动删除：
+  rm -f ~/.local/bin/cohere-hc \
+        ~/.config/herdr-app/mods/cohere-hc \
+        ~/.config/herdr-app/layouts/cohere-hc.json \
+        ~/Library/LaunchAgents/dev.cohere.hc.coord.plist \
+        ~/Library/LaunchAgents/dev.cohere.hc.witness.plist
+  ```
 
 ---
 

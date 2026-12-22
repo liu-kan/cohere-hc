@@ -113,11 +113,64 @@ func (c *Client) ClusterStatus(ctx context.Context) (domain.ClusterStatus, error
 }
 
 func (c *Client) ClusterJoin(ctx context.Context, peer domain.ClusterPeer) error {
+	return c.ClusterJoinWithPolicy(ctx, peer, nil)
+}
+
+func (c *Client) ClusterJoinWithPolicy(ctx context.Context, peer domain.ClusterPeer, patch *domain.ClusterRTTPolicyPatch) error {
 	hdrs := map[string]string{}
 	if c.ClusterSecret != "" {
 		hdrs["X-Cohere-Cluster-Secret"] = c.ClusterSecret
 	}
-	return c.doJSON(ctx, http.MethodPost, "/v1/cluster/join", peer, hdrs, nil)
+	body := map[string]any{"peer": peer}
+	if patch != nil && !patch.IsEmpty() {
+		body["rtt_policy"] = patch
+	}
+	return c.doJSON(ctx, http.MethodPost, "/v1/cluster/join", body, hdrs, nil)
+}
+
+func (c *Client) ClusterPatchRTTPolicy(ctx context.Context, patch domain.ClusterRTTPolicyPatch) (domain.ClusterRTTPolicy, error) {
+	hdrs := map[string]string{}
+	if c.ClusterSecret != "" {
+		hdrs["X-Cohere-Cluster-Secret"] = c.ClusterSecret
+	}
+	var resp struct {
+		RTTPolicy domain.ClusterRTTPolicy `json:"rtt_policy"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/v1/cluster/policy", patch, hdrs, &resp)
+	return resp.RTTPolicy, err
+}
+
+// ReportHerdrAppHeartbeat measures round-trip HTTP RTT from this desktop client to all known
+// cluster coordinator peers and posts online presence so Priority-1 herdr-app RTT evaluation works
+// even when the desktop does not open an inbound listening port.
+func (c *Client) ReportHerdrAppHeartbeat(ctx context.Context, clientID, probeAddr string, peers []domain.ClusterPeer) error {
+	rtts := make(map[string]int64)
+	probeCli := &http.Client{Timeout: 2 * time.Second}
+	for _, p := range peers {
+		if p.HTTPURL == "" || p.Witness {
+			continue
+		}
+		u := strings.TrimRight(p.HTTPURL, "/") + "/v1/health"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			continue
+		}
+		start := time.Now()
+		resp, err := probeCli.Do(req)
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			rtts[p.NodeID] = time.Since(start).Milliseconds()
+		}
+	}
+	return c.doJSON(ctx, http.MethodPost, "/v1/cluster/herdr-app/heartbeat", domain.HerdrAppPresence{
+		ClientID:     clientID,
+		ProbeAddr:    probeAddr,
+		ReportedRTTs: rtts,
+	}, nil, nil)
 }
 
 func (c *Client) ClusterRemove(ctx context.Context, nodeID string) error {

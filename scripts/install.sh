@@ -17,6 +17,9 @@ STATE_DIR="${COHERE_HC_STATE_DIR:-$HOME/.local/state/cohere-hc}"
 MODE="single"
 TRANSPORT="auto"
 SSH_BIN="${COHERE_HC_SSH_BIN:-}"
+LT_TORR=""
+LT_TIMES=""
+LT_TIMEOUT=""
 NODE_ID="$(hostname -s 2>/dev/null || hostname || echo coord-1)"
 RAFT_ADDR="127.0.0.1:7421"
 ADVERTISE_HTTP=""
@@ -32,6 +35,9 @@ while [[ $# -gt 0 ]]; do
     --mode) MODE="$2"; shift 2 ;;
     --transport) TRANSPORT="$2"; shift 2 ;;
     --ssh-bin) SSH_BIN="$2"; shift 2 ;;
+    --lt-torr) LT_TORR="$2"; shift 2 ;;
+    --lt-times) LT_TIMES="$2"; shift 2 ;;
+    --lt-timeout) LT_TIMEOUT="$2"; shift 2 ;;
     --node-id) NODE_ID="$2"; shift 2 ;;
     --raft-addr) RAFT_ADDR="$2"; shift 2 ;;
     --advertise-http) ADVERTISE_HTTP="$2"; shift 2 ;;
@@ -82,6 +88,15 @@ if [[ "$ROLE" == "coordinator" || "$ROLE" == "local" || "$ROLE" == "witness" ]];
 
   if [[ -n "$SSH_BIN" ]]; then
     EXTRA_ARGS="$EXTRA_ARGS --ssh-bin $SSH_BIN"
+  fi
+  if [[ -n "$LT_TORR" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --lt-torr $LT_TORR"
+  fi
+  if [[ -n "$LT_TIMES" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --lt-times $LT_TIMES"
+  fi
+  if [[ -n "$LT_TIMEOUT" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --lt-timeout $LT_TIMEOUT"
   fi
   if [[ -n "$ADVERTISE_HTTP" ]]; then
     EXTRA_ARGS="$EXTRA_ARGS --advertise-http $ADVERTISE_HTTP"

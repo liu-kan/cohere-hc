@@ -113,6 +113,27 @@ func ApplyToStore(ctx context.Context, st *store.Store, cmd LogCommand, term uin
 		}
 		return okJSON(p)
 
+	case "cluster.set_rtt_policy":
+		var patch domain.ClusterRTTPolicyPatch
+		if err := json.Unmarshal(cmd.Payload, &patch); err != nil {
+			return ApplyResult{StatusCode: 400, Err: err}
+		}
+		merged, err := st.MergeClusterRTTPolicy(dctx, patch)
+		if err != nil {
+			return ApplyResult{StatusCode: 500, Err: err}
+		}
+		return okJSON(merged)
+
+	case "cluster.herdr_app_heartbeat":
+		var p domain.HerdrAppPresence
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return ApplyResult{StatusCode: 400, Err: err}
+		}
+		if err := st.UpsertHerdrAppPresence(dctx, p); err != nil {
+			return ApplyResult{StatusCode: 400, Err: err}
+		}
+		return okJSON(p)
+
 	case "host.upsert":
 		var h domain.Host
 		if err := json.Unmarshal(cmd.Payload, &h); err != nil {

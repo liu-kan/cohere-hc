@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -281,6 +283,154 @@ func (s *Store) ListClusterPeers(ctx context.Context) ([]domain.ClusterPeer, err
 		p.Voter = v != 0
 		p.Witness = w != 0
 		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// MergeClusterRTTPolicy applies only the non-nil fields in patch onto the existing cluster policy
+// (initializing from defaults if none exists yet), so later-started nodes override only matching named parameters.
+func (s *Store) MergeClusterRTTPolicy(ctx context.Context, patch domain.ClusterRTTPolicyPatch) (domain.ClusterRTTPolicy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cur := domain.DefaultClusterRTTPolicy(patch.UpdatedBy)
+	var raw string
+	if err := s.db.QueryRowContext(ctx, `SELECT value_json FROM cluster_settings WHERE key = 'rtt_policy'`).Scan(&raw); err == nil {
+		_ = json.Unmarshal([]byte(raw), &cur)
+	}
+
+	if patch.LTTorrMS != nil {
+		cur.LTTorrMS = *patch.LTTorrMS
+		cur.Enabled = cur.LTTorrMS > 0
+	}
+	if patch.LTTimes != nil {
+		if *patch.LTTimes >= 1 {
+			cur.LTTimes = *patch.LTTimes
+		}
+	}
+	if patch.LTTimeoutMS != nil {
+		if *patch.LTTimeoutMS > 0 {
+			cur.LTTimeoutMS = *patch.LTTimeoutMS
+		}
+	}
+	if patch.UpdatedBy != "" {
+		cur.UpdatedBy = patch.UpdatedBy
+	}
+	if !patch.UpdatedAt.IsZero() {
+		cur.UpdatedAt = patch.UpdatedAt.UTC()
+	} else {
+		cur.UpdatedAt = nowTimeCtx(ctx)
+	}
+	cur.Enabled = cur.LTTorrMS > 0
+
+	b, err := json.Marshal(cur)
+	if err != nil {
+		return domain.ClusterRTTPolicy{}, err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO cluster_settings(key, value_json, updated_at)
+		VALUES ('rtt_policy', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+	`, string(b), nowStrCtx(ctx))
+	return cur, err
+}
+
+// GetClusterRTTPolicy loads the replicated cluster RTT policy, or returns ErrNotFound if not set yet.
+func (s *Store) GetClusterRTTPolicy(ctx context.Context) (domain.ClusterRTTPolicy, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM cluster_settings WHERE key = 'rtt_policy'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ClusterRTTPolicy{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.ClusterRTTPolicy{}, err
+	}
+	var p domain.ClusterRTTPolicy
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return domain.ClusterRTTPolicy{}, err
+	}
+	return p, nil
+}
+
+// UpsertHerdrAppPresence records an online herdr-app desktop client and its latest RTT measurements.
+func (s *Store) UpsertHerdrAppPresence(ctx context.Context, p domain.HerdrAppPresence) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p.ClientID == "" {
+		return fmt.Errorf("client_id is required")
+	}
+	if p.LastSeenAt.IsZero() {
+		p.LastSeenAt = nowTimeCtx(ctx)
+	}
+	if p.ExpiresAt.IsZero() {
+		p.ExpiresAt = p.LastSeenAt.Add(2 * time.Minute)
+	}
+	rtts := p.ReportedRTTs
+	if rtts == nil {
+		rtts = map[string]int64{}
+	}
+	b, _ := json.Marshal(rtts)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO herdr_app_clients(client_id, probe_addr, reported_rtts_json, last_seen_at, expires_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(client_id) DO UPDATE SET
+			probe_addr = excluded.probe_addr,
+			reported_rtts_json = excluded.reported_rtts_json,
+			last_seen_at = excluded.last_seen_at,
+			expires_at = excluded.expires_at
+	`, p.ClientID, p.ProbeAddr, string(b), p.LastSeenAt.UTC().Format(time.RFC3339Nano), p.ExpiresAt.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// ListActiveHerdrAppPresences returns all herdr-app desktop clients whose presence has not expired.
+func (s *Store) ListActiveHerdrAppPresences(ctx context.Context, now time.Time) ([]domain.HerdrAppPresence, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT client_id, probe_addr, reported_rtts_json, last_seen_at, expires_at
+		FROM herdr_app_clients ORDER BY client_id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.HerdrAppPresence
+	for rows.Next() {
+		var p domain.HerdrAppPresence
+		var rttsJSON, seenStr, expStr string
+		if err := rows.Scan(&p.ClientID, &p.ProbeAddr, &rttsJSON, &seenStr, &expStr); err != nil {
+			return nil, err
+		}
+		p.LastSeenAt = parseTime(seenStr)
+		p.ExpiresAt = parseTime(expStr)
+		if !p.ExpiresAt.After(now) {
+			continue
+		}
+		_ = json.Unmarshal([]byte(rttsJSON), &p.ReportedRTTs)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListActiveAttemptHostIDs returns the deduplicated set of host IDs currently running active attempts.
+func (s *Store) ListActiveAttemptHostIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT host_id FROM attempts
+		WHERE status IN ('starting', 'running', 'waiting_human', 'canceling')
+		ORDER BY host_id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
 	}
 	return out, rows.Err()
 }

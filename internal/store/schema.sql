@@ -260,3 +260,17 @@ CREATE TABLE IF NOT EXISTS cluster_peers (
     is_witness INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS cluster_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS herdr_app_clients (
+    client_id TEXT PRIMARY KEY,
+    probe_addr TEXT NOT NULL DEFAULT '',
+    reported_rtts_json TEXT NOT NULL DEFAULT '{}',
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);

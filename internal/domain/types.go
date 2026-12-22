@@ -303,20 +303,86 @@ type ClusterPeer struct {
 	Witness  bool   `json:"witness"`
 }
 
+// ClusterRTTPolicy governs automatic RTT-based leader selection across a Raft cluster.
+// Parameters:
+//   - lt_torr: improvement threshold in milliseconds (default 50ms; <=0 disables auto transfer)
+//   - lt_times: required consecutive rounds meeting lt_torr (default 2)
+//   - lt_timeout_ms: interval between RTT evaluation rounds in milliseconds (default 60000ms = 60s)
+// When a later-started node joins or restarts with explicitly set parameters, its named parameters
+// override the matching fields in the cluster-wide policy while preserving unset fields.
+type ClusterRTTPolicy struct {
+	Enabled     bool      `json:"enabled"`
+	LTTorrMS    int64     `json:"lt_torr"`       // ms (default 50)
+	LTTimes     int       `json:"lt_times"`      // consecutive rounds (default 2)
+	LTTimeoutMS int64     `json:"lt_timeout_ms"` // interval in ms (default 60000 = 60s)
+	UpdatedBy   string    `json:"updated_by,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+}
+
+// ClusterRTTPolicyPatch carries only explicitly configured fields from a node so
+// later-started nodes override ONLY the named parameters they set.
+type ClusterRTTPolicyPatch struct {
+	LTTorrMS    *int64    `json:"lt_torr,omitempty"`
+	LTTimes     *int      `json:"lt_times,omitempty"`
+	LTTimeoutMS *int64    `json:"lt_timeout_ms,omitempty"`
+	UpdatedBy   string    `json:"updated_by,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+}
+
+func (p ClusterRTTPolicyPatch) IsEmpty() bool {
+	return p.LTTorrMS == nil && p.LTTimes == nil && p.LTTimeoutMS == nil
+}
+
+// DefaultClusterRTTPolicy returns the default policy (lt_torr=50ms, lt_times=2, lt_timeout=60s).
+func DefaultClusterRTTPolicy(nodeID string) ClusterRTTPolicy {
+	return ClusterRTTPolicy{
+		Enabled:     true,
+		LTTorrMS:    50,
+		LTTimes:     2,
+		LTTimeoutMS: 60000,
+		UpdatedBy:   nodeID,
+		UpdatedAt:   time.Now().UTC(),
+	}
+}
+
+// HerdrAppPresence tracks an online herdr-app desktop client for Priority-1 RTT evaluation.
+type HerdrAppPresence struct {
+	ClientID     string           `json:"client_id"`
+	ProbeAddr    string           `json:"probe_addr,omitempty"`    // optional direct TCP host:port of herdr-app
+	ReportedRTTs map[string]int64 `json:"reported_rtts,omitempty"` // client-measured RTT to each coord node_id (ms)
+	LastSeenAt   time.Time        `json:"last_seen_at"`
+	ExpiresAt    time.Time        `json:"expires_at"`
+}
+
+// PeerRTTReport summarizes a coordinator node's measured latency toward the active priority target set:
+//   1. "herdr_app"  — online herdr-app client(s)
+//   2. "active_hc"  — average RTT to herdr-core hosts currently running active attempts
+//   3. "online_hc"  — average RTT to all online herdr-core hosts
+//   4. "none"       — no reachable targets
+type PeerRTTReport struct {
+	NodeID         string           `json:"node_id"`
+	TargetMode     string           `json:"target_mode"` // herdr_app | active_hc | online_hc | none
+	EffectiveRTTMS int64            `json:"effective_rtt_ms"`
+	TargetRTTs     map[string]int64 `json:"target_rtts,omitempty"`
+	MeasuredAt     time.Time        `json:"measured_at,omitempty"`
+}
+
 // ClusterStatus summarizes single-node or Raft cluster health for CLI, API, and Herdr Mod.
 type ClusterStatus struct {
-	Mode          string        `json:"mode"` // "single" or "cluster"
-	NodeID        string        `json:"node_id"`
-	Role          string        `json:"role"` // "leader", "follower", "candidate", "shutdown", "single"
-	Witness       bool          `json:"witness"`
-	HasQuorum     bool          `json:"has_quorum"`
-	Term          uint64        `json:"term"`
-	CommitIndex   uint64        `json:"commit_index"`
-	AppliedIndex  uint64        `json:"applied_index"`
-	LeaderID      string        `json:"leader_id,omitempty"`
-	LeaderRaft    string        `json:"leader_raft,omitempty"`
-	LeaderHTTPURL string        `json:"leader_http_url,omitempty"`
-	Peers         []ClusterPeer `json:"peers,omitempty"`
+	Mode          string            `json:"mode"` // "single" or "cluster"
+	NodeID        string            `json:"node_id"`
+	Role          string            `json:"role"` // "leader", "follower", "candidate", "shutdown", "single"
+	Witness       bool              `json:"witness"`
+	HasQuorum     bool              `json:"has_quorum"`
+	Term          uint64            `json:"term"`
+	CommitIndex   uint64            `json:"commit_index"`
+	AppliedIndex  uint64            `json:"applied_index"`
+	LeaderID      string            `json:"leader_id,omitempty"`
+	LeaderRaft    string            `json:"leader_raft,omitempty"`
+	LeaderHTTPURL string            `json:"leader_http_url,omitempty"`
+	Peers         []ClusterPeer     `json:"peers,omitempty"`
+	RTTPolicy     *ClusterRTTPolicy `json:"rtt_policy,omitempty"`
+	RTTReport     *PeerRTTReport    `json:"rtt_report,omitempty"`
 }
 
 // ArtifactVersion is an immutable, verified output record produced by an Attempt.

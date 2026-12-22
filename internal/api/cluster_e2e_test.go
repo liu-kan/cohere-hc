@@ -109,11 +109,33 @@ func TestClusterEndToEndFailoverForwardingAndReconcile(t *testing.T) {
 		Role:           domain.RoleHuman,
 		ActorName:      "alice",
 	})
-	if err := cliB1.ClusterJoin(ctx, domain.ClusterPeer{NodeID: "b2", RaftAddr: b2.rn.RaftAddr(), HTTPURL: b2.ts.URL, Voter: true}); err != nil {
+	// b2 joins with lt_times=4 and lt_timeout=45s; then b3 joins later overriding ONLY lt_torr=35!
+	ltTimes4 := 4
+	ltTimeout45s := int64(45000)
+	if err := cliB1.ClusterJoinWithPolicy(ctx, domain.ClusterPeer{NodeID: "b2", RaftAddr: b2.rn.RaftAddr(), HTTPURL: b2.ts.URL, Voter: true}, &domain.ClusterRTTPolicyPatch{
+		LTTimes:     &ltTimes4,
+		LTTimeoutMS: &ltTimeout45s,
+		UpdatedBy:   "b2",
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
 		t.Fatalf("join b2: %v", err)
 	}
-	if err := cliB1.ClusterJoin(ctx, domain.ClusterPeer{NodeID: "b3", RaftAddr: b3.rn.RaftAddr(), HTTPURL: b3.ts.URL, Voter: true, Witness: true}); err != nil {
+	ltTorr35 := int64(35)
+	if err := cliB1.ClusterJoinWithPolicy(ctx, domain.ClusterPeer{NodeID: "b3", RaftAddr: b3.rn.RaftAddr(), HTTPURL: b3.ts.URL, Voter: true, Witness: true}, &domain.ClusterRTTPolicyPatch{
+		LTTorrMS:  &ltTorr35,
+		UpdatedBy: "b3",
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
 		t.Fatalf("join b3: %v", err)
+	}
+	// Verify field-level partial override: b3's lt_torr=35 took effect while b2's lt_times=4 and lt_timeout=45s were preserved!
+	cstCheck, err := cliB1.ClusterStatus(ctx)
+	if err != nil || cstCheck.RTTPolicy == nil ||
+		cstCheck.RTTPolicy.LTTorrMS != 35 ||
+		cstCheck.RTTPolicy.LTTimes != 4 ||
+		cstCheck.RTTPolicy.LTTimeoutMS != 45000 ||
+		cstCheck.RTTPolicy.UpdatedBy != "b3" {
+		t.Fatalf("expected merged RTT policy (lt_torr=35, lt_times=4, lt_timeout_ms=45000, updated_by=b3), got %+v err=%v", cstCheck.RTTPolicy, err)
 	}
 
 	// Client configured with ALL 3 coordinator URLs — start by pointing at Follower b2 to verify transparent forwarding!

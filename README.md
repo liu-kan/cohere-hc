@@ -45,20 +45,56 @@ HOST_ID=$(./cohere-hc host ls | python3 -c 'import sys,json; print(json.load(sys
 
 ## Multi-Node High Availability over Tailscale Mesh (2+1 Witness or 3+ Nodes)
 
-All coordinator nodes share the same `tokens.json` (`0600`) and bind to their Tailscale IPs (`100.x.y.z`). Coordinators running `--transport ssh` need **no local `hc` or `herdr-app`**.
+All coordinator nodes share the same `tokens.json` (`0600`). Passing `--bootstrap`, `--join`, or `--witness` automatically enables `--mode cluster`, uses the host's hostname as `--node-id`, and auto-detects the matching local bind IP (matching the `--join` CIDR, Tailscale `100.64.0.0/10`, or OS route table) on default ports `7420` (HTTP) and `7421` (Raft) with `--advertise-http` derived automatically.
+
+### Minimal Default Commands (Recommended)
 
 ```bash
-# Node B1 (Initial Leader; optionally pass --ssh-bin /usr/bin/ssh or set COHERE_HC_SSH_BIN)
+# Node B1 (Initial Leader — --advertise-http is required; --listen and --raft-addr derive from its IP automatically)
+cohere-hc coord serve --bootstrap --advertise-http http://100.64.0.1:7420
+
+# Node B2 (Full Hot-Standby Voter — auto-selects local IP matching seed CIDR/route)
+cohere-hc coord serve --join http://100.64.0.1:7420
+
+# Node B3 (Lightweight Voting Witness — auto-enables cluster + ssh transport + local IP)
+cohere-hc coord serve --witness --join http://100.64.0.1:7420
+```
+
+> Add `--transport ssh` on B1/B2 if those coordinators have no local `hc` installed (or rely on the default `--transport auto`, which automatically uses system `ssh` when local `hc` is absent). Pass `--ssh-bin /path/to/ssh` (or `COHERE_HC_SSH_BIN`) if your `ssh` binary is in a custom path.
+
+### Automatic RTT-Aware Leader Selection
+
+In cluster mode, every coordinator node periodically evaluates latency every `lt_timeout` (default **`60s`**) using a strict 3-tier target priority:
+1. **`herdr-app` online**: latency from each `cohere-hc` node to the online `herdr-app` client(s) (reported automatically via `cohere-hc mod` heartbeat, or direct TCP probe if `herdr_app_probe_addr` is configured).
+2. **`herdr-app` offline + active tasks**: average latency from each `cohere-hc` node to the `herdr-core` (`hc`) hosts currently running active attempts.
+3. **`herdr-app` offline + no active tasks**: average latency from each `cohere-hc` node to all online `herdr-core` (`hc`) hosts.
+
+When an eligible non-witness voter improves latency over the current Leader by at least `lt_torr` (default **`50` ms**, set `0` to disable) for **`lt_times` consecutive rounds** (default **`2`**), the Leader automatically triggers `LeadershipTransferToServer`.
+
+- Configure via CLI flags (`--lt-torr 50 --lt-times 2 --lt-timeout 60s`) or `<state-dir>/coord.json` (`--config`):
+  ```json
+  {
+    "lt_torr": 50,
+    "lt_times": 2,
+    "lt_timeout": "60s"
+  }
+  ```
+- **Later-started node named-parameter override**: when a new node joins or restarts with explicit parameters, **only the named parameters it sets** override the existing cluster policy while unset parameters preserve the cluster's current values. You can also inspect or patch live via `cohere-hc coord cluster rtt-policy [--lt-torr N] [--lt-times N] [--lt-timeout 60s]`.
+
+### Full Explicit Flags (Custom Ports / Node IDs / Multi-Instance on One Host)
+
+```bash
+# Node B1
 cohere-hc coord serve --mode cluster --transport ssh --ssh-bin /usr/bin/ssh --bootstrap \
   --node-id b1 --listen 100.64.0.1:7420 --raft-addr 100.64.0.1:7421 \
   --advertise-http http://100.64.0.1:7420
 
-# Node B2 (Full Hot-Standby Voter)
+# Node B2
 cohere-hc coord serve --mode cluster --transport ssh \
   --node-id b2 --listen 100.64.0.2:7420 --raft-addr 100.64.0.2:7421 \
   --advertise-http http://100.64.0.2:7420 --join http://100.64.0.1:7420
 
-# Node B3 (Lightweight Voting Witness — e.g., NAS / Raspberry Pi / small VPS)
+# Node B3 (Witness)
 cohere-hc coord serve --mode cluster --witness --transport ssh \
   --node-id b3 --listen 100.64.0.3:7420 --raft-addr 100.64.0.3:7421 \
   --advertise-http http://100.64.0.3:7420 --join http://100.64.0.1:7420

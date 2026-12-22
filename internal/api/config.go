@@ -14,12 +14,14 @@ import (
 // ClientConfig is stored privately (mode 0600) at ~/.config/cohere-hc/client.json.
 // Credentials are NEVER embedded in Mod source code, CLI arguments, or task logs.
 type ClientConfig struct {
-	CoordinatorURL  string      `json:"coordinator_url,omitempty"`
-	CoordinatorURLs []string    `json:"coordinator_urls,omitempty"`
-	Token           string      `json:"token"`
-	ClusterSecret   string      `json:"cluster_secret,omitempty"`
-	Role            domain.Role `json:"role"`
-	ActorName       string      `json:"actor_name,omitempty"`
+	CoordinatorURL    string      `json:"coordinator_url,omitempty"`
+	CoordinatorURLs   []string    `json:"coordinator_urls,omitempty"`
+	Token             string      `json:"token"`
+	ClusterSecret     string      `json:"cluster_secret,omitempty"`
+	Role              domain.Role `json:"role"`
+	ActorName         string      `json:"actor_name,omitempty"`
+	HerdrAppID        string      `json:"herdr_app_id,omitempty"`
+	HerdrAppProbeAddr string      `json:"herdr_app_probe_addr,omitempty"` // optional direct host:port if herdr-app exposes a TCP probe port
 }
 
 // Endpoints returns the ordered deduplicated list of coordinator URLs.
@@ -43,6 +45,35 @@ type ServerTokens struct {
 	HumanToken    string `json:"human_token"`
 	AgentToken    string `json:"agent_token"`
 	ClusterSecret string `json:"cluster_secret"`
+}
+
+// CoordConfig holds optional file-based coordinator settings (<state-dir>/coord.json).
+// CLI flags take precedence over CoordConfig; within a Raft cluster, a later-started node overrides
+// ONLY the matching named parameters it explicitly configures.
+type CoordConfig struct {
+	LTTorrMS    *int64 `json:"lt_torr,omitempty"`       // ms (default 50)
+	LTTimes     *int   `json:"lt_times,omitempty"`      // consecutive rounds (default 2)
+	LTTimeout   string `json:"lt_timeout,omitempty"`    // duration string e.g. "60s"
+	LTTimeoutMS *int64 `json:"lt_timeout_ms,omitempty"` // optional ms form
+	SSHBinary   string `json:"ssh_bin,omitempty"`
+	Transport   string `json:"transport,omitempty"`
+}
+
+// LoadCoordConfig reads a coordinator JSON config file if present.
+// When required is false and the file does not exist, it returns an empty CoordConfig and nil error.
+func LoadCoordConfig(path string, required bool) (CoordConfig, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if !required && os.IsNotExist(err) {
+			return CoordConfig{}, nil
+		}
+		return CoordConfig{}, fmt.Errorf("read coord config %s: %w", path, err)
+	}
+	var cfg CoordConfig
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return CoordConfig{}, fmt.Errorf("parse coord config %s: %w", path, err)
+	}
+	return cfg, nil
 }
 
 func DefaultStateDir() string {

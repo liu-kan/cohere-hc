@@ -32,6 +32,9 @@ type Applier interface {
 	JoinPeer(ctx context.Context, peer domain.ClusterPeer) error
 	RemovePeer(ctx context.Context, nodeID string) error
 	TransferLeadership() error
+	MergeRTTPolicy(ctx context.Context, patch domain.ClusterRTTPolicyPatch) (domain.ClusterRTTPolicy, error)
+	ReportHerdrAppHeartbeat(ctx context.Context, presence domain.HerdrAppPresence) error
+	LocalRTTReport() domain.PeerRTTReport
 	Close() error
 }
 
@@ -64,7 +67,16 @@ func (s *SingleApplier) VerifyLeader() error     { return nil }
 func (s *SingleApplier) Term() uint64            { return 1 }
 func (s *SingleApplier) LeaderCh() <-chan bool   { return s.leaderCh }
 func (s *SingleApplier) TransferLeadership() error { return nil }
-func (s *SingleApplier) Close() error            { return nil }
+func (s *SingleApplier) MergeRTTPolicy(ctx context.Context, patch domain.ClusterRTTPolicyPatch) (domain.ClusterRTTPolicy, error) {
+	return s.Store.MergeClusterRTTPolicy(ctx, patch)
+}
+func (s *SingleApplier) ReportHerdrAppHeartbeat(ctx context.Context, presence domain.HerdrAppPresence) error {
+	return s.Store.UpsertHerdrAppPresence(ctx, presence)
+}
+func (s *SingleApplier) LocalRTTReport() domain.PeerRTTReport {
+	return domain.PeerRTTReport{NodeID: s.NodeID, TargetMode: "none", EffectiveRTTMS: 0, MeasuredAt: time.Now().UTC()}
+}
+func (s *SingleApplier) Close() error { return nil }
 func (s *SingleApplier) JoinPeer(_ context.Context, _ domain.ClusterPeer) error {
 	return errors.New("cluster join requires coordinator running with --mode cluster")
 }
@@ -91,15 +103,18 @@ func (s *SingleApplier) Status() domain.ClusterStatus {
 
 // RaftConfig configures an embedded Raft coordinator node.
 type RaftConfig struct {
-	NodeID         string
-	RaftAddr       string // e.g. 100.64.0.1:7421
-	AdvertiseAddr  string // optional; defaults to RaftAddr
-	HTTPURL        string // e.g. http://100.64.0.1:7420
-	StateDir       string
-	Bootstrap      bool
-	Witness        bool
-	ApplyTimeout   time.Duration
-	ElectionTimout time.Duration
+	NodeID            string
+	RaftAddr          string // e.g. 100.64.0.1:7421
+	AdvertiseAddr     string // optional; defaults to RaftAddr
+	HTTPURL           string // e.g. http://100.64.0.1:7420
+	StateDir          string
+	Bootstrap         bool
+	Witness           bool
+	ApplyTimeout      time.Duration
+	ElectionTimout    time.Duration
+	RTTPolicyPatch    *domain.ClusterRTTPolicyPatch // only explicitly set fields override existing cluster policy
+	TargetProbe       TargetProbeFunc
+	PeerReportFetcher func(ctx context.Context, peer domain.ClusterPeer) (domain.PeerRTTReport, error)
 }
 
 // RaftNode embeds hashicorp/raft + BoltDB log store + SQLiteFSM.
@@ -112,6 +127,9 @@ type RaftNode struct {
 	transport *raft.NetworkTransport
 	stopCh    chan struct{}
 	closeOnce sync.Once
+	rttMu     sync.RWMutex
+	localRTT  domain.PeerRTTReport
+	streaks   *StreakTracker
 }
 
 // StartRaftNode starts an embedded Raft node backed by BoltDB logs and SQLiteFSM.
@@ -216,26 +234,59 @@ func StartRaftNode(st *store.Store, cfg RaftConfig) (*RaftNode, error) {
 		logStore:  boltStore,
 		transport: tr,
 		stopCh:    make(chan struct{}),
+		localRTT:  domain.PeerRTTReport{NodeID: cfg.NodeID, TargetMode: "none", EffectiveRTTMS: -1},
+		streaks:   NewStreakTracker(),
 	}
 
-	// Self-register HTTP metadata once leader is ready, and if witness accidentally wins
-	// leadership, immediately hand leadership over to a non-witness full voter.
+	// Self-register HTTP metadata, periodically measure RTT to priority targets (herdr-app -> active hc -> online hc),
+	// yield leadership if witness, and transfer leadership after lt_times consecutive rounds improving by >= lt_torr.
 	go node.maintainRole()
 	return node, nil
 }
 
 func (n *RaftNode) maintainRole() {
-	ticker := time.NewTicker(400 * time.Millisecond)
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	registered := false
+	policyPublished := false
+	var lastRTTEval time.Time
+
 	for {
 		select {
 		case <-n.stopCh:
 			return
 		case <-ticker.C:
+			st := n.Status()
+			policy := n.effectiveRTTPolicy()
+			evalInterval := time.Duration(policy.LTTimeoutMS) * time.Millisecond
+			if evalInterval < 50*time.Millisecond {
+				evalInterval = 50 * time.Millisecond
+			}
+
+			// Measure local RTT toward the active priority target set on ALL nodes every lt_timeout.
+			now := time.Now()
+			if lastRTTEval.IsZero() || now.Sub(lastRTTEval) >= evalInterval {
+				probeCtx, probeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				rep := MeasureNodeRTT(probeCtx, n.store, n.cfg.NodeID, n.cfg.TargetProbe)
+				probeCancel()
+				n.rttMu.Lock()
+				n.localRTT = rep
+				n.rttMu.Unlock()
+				lastRTTEval = now
+
+				if n.raft.State() == raft.Leader && !n.cfg.Witness && policy.Enabled && policy.LTTorrMS > 0 && len(st.Peers) > 1 {
+					n.evaluateRTTTransfer(st.Peers, rep, policy)
+				} else if n.raft.State() != raft.Leader {
+					n.rttMu.Lock()
+					n.streaks.Reset()
+					n.rttMu.Unlock()
+				}
+			}
+
 			if n.raft.State() != raft.Leader {
 				continue
 			}
+
 			if !registered {
 				cmd, _ := NewLogCommand("cluster.upsert_peer", "peer_self_"+n.cfg.NodeID, "system", domain.ClusterPeer{
 					NodeID:   n.cfg.NodeID,
@@ -249,8 +300,29 @@ func (n *RaftNode) maintainRole() {
 					registered = true
 				}
 			}
+
+			// Initialize cluster RTT policy (applying any explicit startup patch from this bootstrap/restarted leader).
+			if !policyPublished {
+				existing, err := n.store.GetClusterRTTPolicy(context.Background())
+				if errors.Is(err, store.ErrNotFound) {
+					patch := domain.ClusterRTTPolicyPatch{UpdatedBy: n.cfg.NodeID, UpdatedAt: time.Now().UTC()}
+					if n.cfg.RTTPolicyPatch != nil {
+						patch = *n.cfg.RTTPolicyPatch
+					}
+					if _, mErr := n.MergeRTTPolicy(context.Background(), patch); mErr == nil {
+						policyPublished = true
+					}
+				} else if n.cfg.RTTPolicyPatch != nil && !n.cfg.RTTPolicyPatch.IsEmpty() && n.cfg.RTTPolicyPatch.UpdatedAt.After(existing.UpdatedAt) {
+					if _, mErr := n.MergeRTTPolicy(context.Background(), *n.cfg.RTTPolicyPatch); mErr == nil {
+						policyPublished = true
+					}
+				} else {
+					policyPublished = true
+				}
+			}
+
 			if n.cfg.Witness {
-				// Witness should yield leadership to a healthy non-witness voter whenever one is available.
+				// Witness yields leadership to a healthy non-witness voter whenever one is available.
 				peers, err := n.store.ListClusterPeers(context.Background())
 				if err == nil {
 					for _, p := range peers {
@@ -264,6 +336,98 @@ func (n *RaftNode) maintainRole() {
 			}
 		}
 	}
+}
+
+func (n *RaftNode) effectiveRTTPolicy() domain.ClusterRTTPolicy {
+	if p, err := n.store.GetClusterRTTPolicy(context.Background()); err == nil {
+		return p
+	}
+	def := domain.DefaultClusterRTTPolicy(n.cfg.NodeID)
+	if n.cfg.RTTPolicyPatch != nil {
+		if n.cfg.RTTPolicyPatch.LTTorrMS != nil {
+			def.LTTorrMS = *n.cfg.RTTPolicyPatch.LTTorrMS
+			def.Enabled = def.LTTorrMS > 0
+		}
+		if n.cfg.RTTPolicyPatch.LTTimes != nil && *n.cfg.RTTPolicyPatch.LTTimes >= 1 {
+			def.LTTimes = *n.cfg.RTTPolicyPatch.LTTimes
+		}
+		if n.cfg.RTTPolicyPatch.LTTimeoutMS != nil && *n.cfg.RTTPolicyPatch.LTTimeoutMS > 0 {
+			def.LTTimeoutMS = *n.cfg.RTTPolicyPatch.LTTimeoutMS
+		}
+	}
+	return def
+}
+
+func (n *RaftNode) evaluateRTTTransfer(peers []domain.ClusterPeer, selfRep domain.PeerRTTReport, policy domain.ClusterRTTPolicy) {
+	fetcher := n.cfg.PeerReportFetcher
+	if fetcher == nil {
+		fetcher = DefaultPeerReportFetcher
+	}
+
+	reports := make(map[string]domain.PeerRTTReport)
+	fetchCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, p := range peers {
+		if p.NodeID == n.cfg.NodeID || !p.Voter || p.Witness {
+			continue
+		}
+		if rep, err := fetcher(fetchCtx, p); err == nil {
+			reports[p.NodeID] = rep
+		}
+	}
+
+	n.rttMu.Lock()
+	best, _ := n.streaks.EvaluateRound(n.cfg.NodeID, selfRep, reports, peers, policy)
+	n.rttMu.Unlock()
+	if best == nil {
+		return
+	}
+
+	_ = n.raft.LeadershipTransferToServer(raft.ServerID(best.NodeID), raft.ServerAddress(best.RaftAddr)).Error()
+}
+
+func (n *RaftNode) LocalRTTReport() domain.PeerRTTReport {
+	n.rttMu.RLock()
+	defer n.rttMu.RUnlock()
+	cp := n.localRTT
+	if len(n.localRTT.TargetRTTs) > 0 {
+		cp.TargetRTTs = make(map[string]int64, len(n.localRTT.TargetRTTs))
+		for k, v := range n.localRTT.TargetRTTs {
+			cp.TargetRTTs[k] = v
+		}
+	}
+	return cp
+}
+
+func (n *RaftNode) MergeRTTPolicy(ctx context.Context, patch domain.ClusterRTTPolicyPatch) (domain.ClusterRTTPolicy, error) {
+	if n.raft.State() != raft.Leader {
+		return domain.ClusterRTTPolicy{}, ErrNotLeader
+	}
+	if patch.UpdatedAt.IsZero() {
+		patch.UpdatedAt = time.Now().UTC()
+	}
+	cmd, err := NewLogCommand("cluster.set_rtt_policy", "rtt_pol_"+fmt.Sprint(time.Now().UnixNano()), patch.UpdatedBy, patch)
+	if err != nil {
+		return domain.ClusterRTTPolicy{}, err
+	}
+	res := n.Apply(ctx, cmd)
+	if res.Err != nil {
+		return domain.ClusterRTTPolicy{}, res.Err
+	}
+	var merged domain.ClusterRTTPolicy
+	_ = json.Unmarshal(res.Result, &merged)
+	return merged, nil
+}
+
+func (n *RaftNode) ReportHerdrAppHeartbeat(ctx context.Context, presence domain.HerdrAppPresence) error {
+	if n.raft.State() != raft.Leader {
+		return ErrNotLeader
+	}
+	cmd, err := NewLogCommand("cluster.herdr_app_heartbeat", "happ_"+presence.ClientID+"_"+fmt.Sprint(time.Now().UnixNano()), "herdr-app", presence)
+	if err != nil {
+		return err
+	}
+	return n.Apply(ctx, cmd).Err
 }
 
 func (n *RaftNode) RaftAddr() string { return n.cfg.RaftAddr }
@@ -391,6 +555,13 @@ func (n *RaftNode) Status() domain.ClusterStatus {
 		}
 	}
 
+	pol := n.effectiveRTTPolicy()
+	rep := n.LocalRTTReport()
+	var repPtr *domain.PeerRTTReport
+	if rep.TargetMode != "none" || rep.EffectiveRTTMS >= 0 {
+		repPtr = &rep
+	}
+
 	return domain.ClusterStatus{
 		Mode:          "cluster",
 		NodeID:        n.cfg.NodeID,
@@ -404,6 +575,8 @@ func (n *RaftNode) Status() domain.ClusterStatus {
 		LeaderRaft:    string(leaderAddr),
 		LeaderHTTPURL: leaderHTTP,
 		Peers:         peers,
+		RTTPolicy:     &pol,
+		RTTReport:     repPtr,
 	}
 }
 

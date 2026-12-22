@@ -41,6 +41,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/cluster/join", s.withAuth(s.handleClusterJoin))
 	mux.HandleFunc("/v1/cluster/remove", s.withAuth(s.handleClusterRemove))
 	mux.HandleFunc("/v1/cluster/transfer-leader", s.withAuth(s.handleClusterTransferLeader))
+	mux.HandleFunc("/v1/cluster/policy", s.withAuth(s.handleClusterPolicy))
+	mux.HandleFunc("/v1/cluster/herdr-app/heartbeat", s.withAuth(s.handleHerdrAppHeartbeat))
 	return mux
 }
 
@@ -151,11 +153,13 @@ func (s *Server) proxyToLeader(w http.ResponseWriter, r *http.Request, leaderBas
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	seq, _ := s.Coord.Store.LatestEventSeq(r.Context())
 	cst := s.Coord.Applier.Status()
+	rep := s.Coord.Applier.LocalRTTReport()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"seq":            seq,
 		"local_core_id":  s.Coord.LocalCoreID,
 		"cluster_status": cst,
+		"rtt_report":     rep,
 		"timestamp":      time.Now().UTC(),
 	})
 }
@@ -193,16 +197,93 @@ func (s *Server) handleClusterJoin(w http.ResponseWriter, r *http.Request) {
 	if s.ensureLeaderOrForward(w, r) {
 		return
 	}
-	var peer domain.ClusterPeer
-	if err := json.NewDecoder(r.Body).Decode(&peer); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	// Accept either wrapped {"peer": ..., "rtt_policy": ...} or bare ClusterPeer JSON.
+	var wrapped struct {
+		Peer      *domain.ClusterPeer           `json:"peer"`
+		RTTPolicy *domain.ClusterRTTPolicyPatch `json:"rtt_policy,omitempty"`
+	}
+	var peer domain.ClusterPeer
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Peer != nil {
+		peer = *wrapped.Peer
+	} else if err := json.Unmarshal(raw, &peer); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+
 	if err := s.Coord.Applier.JoinPeer(r.Context(), peer); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
+	// Later-started joining node overrides ONLY the named RTT parameters it explicitly configured.
+	if wrapped.RTTPolicy != nil && !wrapped.RTTPolicy.IsEmpty() {
+		_, _ = s.Coord.Applier.MergeRTTPolicy(r.Context(), *wrapped.RTTPolicy)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"joined": true, "peer": peer, "cluster_status": s.Coord.Applier.Status()})
+}
+
+func (s *Server) handleClusterPolicy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if !s.requireClusterAdmin(w, r) {
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	var patch domain.ClusterRTTPolicyPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	merged, err := s.Coord.Applier.MergeRTTPolicy(r.Context(), patch)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rtt_policy": merged, "cluster_status": s.Coord.Applier.Status()})
+}
+
+func (s *Server) handleHerdrAppHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if getAuth(r.Context()).Role != domain.RoleHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "agent_role_forbidden"})
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	var p domain.HerdrAppPresence
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || strings.TrimSpace(p.ClientID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "client_id required"})
+		return
+	}
+	now := time.Now().UTC()
+	p.LastSeenAt = now
+	if p.ExpiresAt.IsZero() || !p.ExpiresAt.After(now) {
+		ttl := 2 * time.Minute
+		if cst := s.Coord.Applier.Status(); cst.RTTPolicy != nil && cst.RTTPolicy.LTTimeoutMS > 0 {
+			cand := time.Duration(cst.RTTPolicy.LTTimeoutMS*2) * time.Millisecond
+			if cand > ttl {
+				ttl = cand
+			}
+		}
+		p.ExpiresAt = now.Add(ttl)
+	}
+	if err := s.Coord.Applier.ReportHerdrAppHeartbeat(r.Context(), p); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presence": p})
 }
 
 func (s *Server) handleClusterRemove(w http.ResponseWriter, r *http.Request) {

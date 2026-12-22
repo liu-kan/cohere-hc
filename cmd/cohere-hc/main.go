@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -85,10 +86,11 @@ func printUsage() {
 Usage: cohere-hc <command> [options]
 
 Coordinator & Cluster:
-  coord serve [--mode single|cluster] [--listen ADDR] [--state-dir DIR] [--local]
+  coord serve [--mode single|cluster] [--listen ADDR] [--state-dir DIR] [--local] [--config FILE]
               [--transport auto|hc|ssh] [--ssh-bin PATH] [--node-id ID] [--raft-addr ADDR]
               [--advertise-http URL] [--bootstrap] [--join SEED_URL] [--witness]
-  coord cluster status | remove --node-id <id> | transfer-leader
+              [--lt-torr 50] [--lt-times 2] [--lt-timeout 60s]
+  coord cluster status | remove --node-id <id> | transfer-leader | rtt-policy [--lt-torr N] [--lt-times N] [--lt-timeout 60s]
   coord recover-single --state-dir DIR --node-id ID --raft-addr ADDR
   coord backup --dest <path>
   doctor                                   Check hc, Raft cluster, SQLite WAL, SSH & coordinator
@@ -165,9 +167,10 @@ func cmdCoord(args []string) error {
 	switch args[0] {
 	case "serve":
 		fs := flag.NewFlagSet("coord serve", flag.ContinueOnError)
-		mode := fs.String("mode", "single", "Coordinator mode: single or cluster")
-		listen := fs.String("listen", "127.0.0.1:7420", "HTTP listen address")
+		mode := fs.String("mode", "single", "Coordinator mode: single or cluster (auto-set to cluster when --bootstrap/--join/--witness is given)")
+		listen := fs.String("listen", "127.0.0.1:7420", "HTTP listen address (auto-detected from --join CIDR / Tailscale IP in cluster mode)")
 		stateDir := fs.String("state-dir", api.DefaultStateDir(), "Local SQLite/Raft state directory (must not be NFS/SMB)")
+		cfgPath := fs.String("config", "", "Optional coordinator config JSON (default <state-dir>/coord.json if present)")
 		localMode := fs.Bool("local", false, "Local single-host mode: auto-register local hc and write client config")
 		writeClientCfg := fs.Bool("write-client-config", false, "Write human client config (0600) to default config path")
 		transportMode := fs.String("transport", "auto", "Node transport: auto (local hc + ssh), hc (local hc only), ssh (zero local hc)")
@@ -178,14 +181,122 @@ func cmdCoord(args []string) error {
 		}
 		sshBin := fs.String("ssh-bin", defaultSSH, "Path to system ssh binary (or env COHERE_HC_SSH_BIN)")
 		nodeID := fs.String("node-id", "", "Unique Raft node ID (default hostname)")
-		raftAddr := fs.String("raft-addr", "127.0.0.1:7421", "Raft TCP listen/advertise address (use Tailscale IP in multi-node)")
+		raftAddr := fs.String("raft-addr", "127.0.0.1:7421", "Raft TCP listen/advertise address (auto-detected from --listen / --join CIDR / Tailscale IP in cluster mode)")
 		advHTTP := fs.String("advertise-http", "", "Advertised HTTP URL for peer forwarding (default http://<listen>)")
 		bootstrap := fs.Bool("bootstrap", false, "Bootstrap a new Raft cluster as initial leader")
 		joinURL := fs.String("join", "", "Existing cluster seed HTTP URL to join on startup")
 		witness := fs.Bool("witness", false, "Lightweight voting witness node (participates in quorum, never schedules or stages files)")
+		ltTorr := fs.Int64("lt-torr", 50, "Auto-transfer Raft leader if improvement >= lt_torr ms (<=0 disables; overrides cluster lt_torr when explicitly set)")
+		ltTimes := fs.Int("lt-times", 2, "Required consecutive RTT evaluation rounds meeting lt_torr (overrides cluster lt_times when explicitly set)")
+		ltTimeout := fs.Duration("lt-timeout", 60*time.Second, "Interval between RTT evaluation rounds (overrides cluster lt_timeout when explicitly set)")
 		interval := fs.Duration("interval", 2*time.Second, "Reconcile/schedule tick interval")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+
+		// Track explicitly provided flags so omitted flags preserve existing cluster policy values.
+		setFlags := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+		// Load optional coordinator config file (<state-dir>/coord.json unless --config is explicitly passed).
+		coordCfgPath := *cfgPath
+		coordCfgRequired := coordCfgPath != ""
+		if coordCfgPath == "" {
+			coordCfgPath = filepath.Join(*stateDir, "coord.json")
+		}
+		coordCfg, err := api.LoadCoordConfig(coordCfgPath, coordCfgRequired)
+		if err != nil {
+			return err
+		}
+		if !setFlags["transport"] && coordCfg.Transport != "" {
+			*transportMode = coordCfg.Transport
+		}
+		if !setFlags["ssh-bin"] && coordCfg.SSHBinary != "" {
+			*sshBin = coordCfg.SSHBinary
+		}
+
+		// Build partial named-parameter patch: ONLY explicitly configured parameters (CLI > coord.json)
+		// override matching parameters in the existing cluster.
+		startupPatch := domain.ClusterRTTPolicyPatch{
+			UpdatedAt: time.Now().UTC(),
+		}
+		if setFlags["lt-torr"] {
+			v := *ltTorr
+			startupPatch.LTTorrMS = &v
+		} else if coordCfg.LTTorrMS != nil {
+			v := *coordCfg.LTTorrMS
+			startupPatch.LTTorrMS = &v
+		}
+		if setFlags["lt-times"] {
+			v := *ltTimes
+			startupPatch.LTTimes = &v
+		} else if coordCfg.LTTimes != nil {
+			v := *coordCfg.LTTimes
+			startupPatch.LTTimes = &v
+		}
+		if setFlags["lt-timeout"] {
+			v := ltTimeout.Milliseconds()
+			startupPatch.LTTimeoutMS = &v
+		} else if coordCfg.LTTimeout != "" {
+			d, pErr := time.ParseDuration(coordCfg.LTTimeout)
+			if pErr != nil {
+				return fmt.Errorf("invalid lt_timeout %q in %s: %w", coordCfg.LTTimeout, coordCfgPath, pErr)
+			}
+			v := d.Milliseconds()
+			startupPatch.LTTimeoutMS = &v
+		} else if coordCfg.LTTimeoutMS != nil {
+			v := *coordCfg.LTTimeoutMS
+			startupPatch.LTTimeoutMS = &v
+		}
+
+		// Auto-enable cluster mode whenever --bootstrap, --join, or --witness is supplied.
+		if !setFlags["mode"] && (*bootstrap || *joinURL != "" || *witness) {
+			*mode = "cluster"
+		}
+		// Witness nodes default to pure SSH transport (zero local hc required).
+		if *witness && !setFlags["transport"] {
+			*transportMode = "ssh"
+		}
+
+		// Require explicit --advertise-http when bootstrapping a new cluster so the initial
+		// leader never ambiguously advertises the wrong interface/IP.
+		if *bootstrap && strings.TrimSpace(*advHTTP) == "" {
+			return errors.New("--advertise-http is required with --bootstrap (e.g. --advertise-http http://100.64.0.1:7420)")
+		}
+
+		// Auto-detect local bind IP in cluster mode based on --advertise-http, --listen, or --join CIDR/route.
+		if *mode == "cluster" {
+			autoIP := ""
+			httpPort := "7420"
+			if !setFlags["listen"] || !setFlags["raft-addr"] {
+				if setFlags["listen"] {
+					if h, p, err := net.SplitHostPort(*listen); err == nil {
+						if h != "" && h != "0.0.0.0" && h != "::" {
+							autoIP = h
+						}
+						if p != "" {
+							httpPort = p
+						}
+					}
+				}
+				if autoIP == "" && *advHTTP != "" {
+					if u, err := url.Parse(*advHTTP); err == nil {
+						if p := u.Port(); p != "" {
+							httpPort = p
+						}
+					}
+					autoIP = cluster.DetectLocalBindIP(*advHTTP)
+				}
+				if autoIP == "" {
+					autoIP = cluster.DetectLocalBindIP(*joinURL)
+				}
+			}
+			if !setFlags["listen"] {
+				*listen = net.JoinHostPort(autoIP, httpPort)
+			}
+			if !setFlags["raft-addr"] {
+				*raftAddr = net.JoinHostPort(autoIP, "7421")
+			}
 		}
 
 		if *nodeID == "" {
@@ -233,15 +344,22 @@ func cmdCoord(args []string) error {
 		}
 		hybTr := transport.NewHybridTransport(localTr, sshTr)
 
+		startupPatch.UpdatedBy = *nodeID
+		var patchPtr *domain.ClusterRTTPolicyPatch
+		if !startupPatch.IsEmpty() {
+			patchPtr = &startupPatch
+		}
+
 		var applier cluster.Applier
 		if *mode == "cluster" {
 			rn, err := cluster.StartRaftNode(st, cluster.RaftConfig{
-				NodeID:    *nodeID,
-				RaftAddr:  *raftAddr,
-				HTTPURL:   baseURL,
-				StateDir:  *stateDir,
-				Bootstrap: *bootstrap,
-				Witness:   *witness,
+				NodeID:         *nodeID,
+				RaftAddr:       *raftAddr,
+				HTTPURL:        baseURL,
+				StateDir:       *stateDir,
+				Bootstrap:      *bootstrap,
+				Witness:        *witness,
+				RTTPolicyPatch: patchPtr,
 			})
 			if err != nil {
 				return err
@@ -287,15 +405,43 @@ func cmdCoord(args []string) error {
 				ActorName:      *nodeID,
 			})
 			rn := applier.(*cluster.RaftNode)
-			if err := seedCli.ClusterJoin(ctx, domain.ClusterPeer{
+			if err := seedCli.ClusterJoinWithPolicy(ctx, domain.ClusterPeer{
 				NodeID:   *nodeID,
 				RaftAddr: rn.RaftAddr(),
 				HTTPURL:  baseURL,
 				Voter:    true,
 				Witness:  *witness,
-			}); err != nil {
+			}, patchPtr); err != nil {
 				return fmt.Errorf("join cluster via %s: %w", *joinURL, err)
 			}
+		} else if !*bootstrap && patchPtr != nil {
+			// Restarted existing cluster node with explicit RTT parameters: push partial patch to Leader
+			// so its explicitly configured named parameters override the cluster's matching fields.
+			go func() {
+				deadline := time.Now().Add(20 * time.Second)
+				for time.Now().Before(deadline) && ctx.Err() == nil {
+					cst := applier.Status()
+					if cst.LeaderID != "" {
+						if applier.IsLeader() {
+							_, _ = applier.MergeRTTPolicy(ctx, *patchPtr)
+							return
+						}
+						if cst.LeaderHTTPURL != "" {
+							lCli := api.NewClient(api.ClientConfig{
+								CoordinatorURL: cst.LeaderHTTPURL,
+								Token:          tokens.HumanToken,
+								ClusterSecret:  tokens.ClusterSecret,
+								Role:           domain.RoleHuman,
+								ActorName:      *nodeID,
+							})
+							if _, err := lCli.ClusterPatchRTTPolicy(ctx, *patchPtr); err == nil {
+								return
+							}
+						}
+					}
+					time.Sleep(500 * time.Millisecond)
+				}
+			}()
 		}
 
 		coord.StartLoop(ctx, *interval)
@@ -348,6 +494,44 @@ func cmdCoord(args []string) error {
 				return err
 			}
 			return printJSON(map[string]any{"transferred": true})
+		case "rtt-policy":
+			fs := flag.NewFlagSet("coord cluster rtt-policy", flag.ContinueOnError)
+			ltTorr := fs.Int64("lt-torr", 50, "Set lt_torr improvement threshold in ms (0 disables auto transfer)")
+			ltTimes := fs.Int("lt-times", 2, "Set lt_times consecutive evaluation rounds")
+			ltTimeout := fs.Duration("lt-timeout", 60*time.Second, "Set lt_timeout interval between evaluation rounds")
+			if err := fs.Parse(args[2:]); err != nil {
+				return err
+			}
+			setFlags := make(map[string]bool)
+			fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+			if len(setFlags) == 0 {
+				st, err := cli.ClusterStatus(ctx)
+				if err != nil {
+					return err
+				}
+				return printJSON(map[string]any{"rtt_policy": st.RTTPolicy, "rtt_report": st.RTTReport})
+			}
+			patch := domain.ClusterRTTPolicyPatch{
+				UpdatedBy: os.Getenv("USER"),
+				UpdatedAt: time.Now().UTC(),
+			}
+			if setFlags["lt-torr"] {
+				v := *ltTorr
+				patch.LTTorrMS = &v
+			}
+			if setFlags["lt-times"] {
+				v := *ltTimes
+				patch.LTTimes = &v
+			}
+			if setFlags["lt-timeout"] {
+				v := ltTimeout.Milliseconds()
+				patch.LTTimeoutMS = &v
+			}
+			merged, err := cli.ClusterPatchRTTPolicy(ctx, patch)
+			if err != nil {
+				return err
+			}
+			return printJSON(merged)
 		default:
 			return fmt.Errorf("unknown cluster subcommand %q", args[1])
 		}
@@ -879,11 +1063,28 @@ func cmdMod(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: cohere-hc mod snapshot|events|action")
 	}
-	cli, err := mustClient()
+	cfg, err := api.LoadClientConfig("")
 	if err != nil {
 		return err
 	}
+	cli := api.NewClient(cfg)
 	ctx := context.Background()
+	reportHerdrApp := func(cst *domain.ClusterStatus) {
+		if cst == nil || cst.Mode != "cluster" || !cst.HasQuorum {
+			return
+		}
+		clientID := cfg.HerdrAppID
+		if clientID == "" {
+			hn, _ := os.Hostname()
+			if hn == "" {
+				hn = "desktop"
+			}
+			clientID = "herdr-app-" + hn
+		}
+		hbCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_ = cli.ReportHerdrAppHeartbeat(hbCtx, clientID, cfg.HerdrAppProbeAddr, cst.Peers)
+	}
 	switch args[0] {
 	case "snapshot":
 		fs := flag.NewFlagSet("mod snapshot", flag.ContinueOnError)
@@ -897,6 +1098,7 @@ func cmdMod(args []string) error {
 		if err != nil {
 			return err
 		}
+		reportHerdrApp(snap.ClusterStatus)
 		return printJSON(snap)
 	case "events":
 		fs := flag.NewFlagSet("mod events", flag.ContinueOnError)
@@ -909,6 +1111,7 @@ func cmdMod(args []string) error {
 		if err != nil {
 			return err
 		}
+		reportHerdrApp(evs.ClusterStatus)
 		return printJSON(evs)
 	case "action":
 		fs := flag.NewFlagSet("mod action", flag.ContinueOnError)
