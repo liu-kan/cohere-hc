@@ -1,0 +1,874 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/liu-kan/cohere-hc/internal/api"
+	"github.com/liu-kan/cohere-hc/internal/domain"
+	"github.com/liu-kan/cohere-hc/internal/store"
+	"github.com/liu-kan/cohere-hc/internal/transport"
+)
+
+const version = "0.1.0"
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(2)
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+	var err error
+	switch sub {
+	case "version", "-v", "--version":
+		fmt.Printf("cohere-hc %s\n", version)
+		return
+	case "help", "-h", "--help":
+		printUsage()
+		return
+	case "coord":
+		err = cmdCoord(args)
+	case "host":
+		err = cmdHost(args)
+	case "domain":
+		err = cmdDomain(args)
+	case "mount":
+		err = cmdMount(args)
+	case "project":
+		err = cmdProject(args)
+	case "goal":
+		err = cmdGoal(args)
+	case "plan":
+		err = cmdPlan(args)
+	case "task":
+		err = cmdTask(args)
+	case "approve":
+		err = cmdApprove(args)
+	case "transfer":
+		err = cmdTransfer(args)
+	case "artifact":
+		err = cmdArtifact(args)
+	case "mod":
+		err = cmdMod(args)
+	case "run-wrapper":
+		err = cmdRunWrapper(args)
+	case "doctor":
+		err = cmdDoctor(args)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
+		printUsage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Print(`cohere-hc - multi-node research & agent task coordinator built on herdr-core (hc)
+
+Usage: cohere-hc <command> [options]
+
+Coordinator & Diagnostics:
+  coord serve [--listen 127.0.0.1:7420] [--state-dir DIR] [--local] [--write-client-config]
+  coord backup --dest <path>
+  doctor                                   Check hc, linger, SQLite WAL, mounts & coordinator
+
+Nodes & Storage Domains:
+  host sync | ls | configure ...
+  domain create --id <id> [--name NAME] [--restricted]
+  mount add --host <id> --domain <d> --root <r> --path <abs> [--rw rw|ro] [--sentinel rel] [--sentinel-sha sha]
+  mount verify --host <id> --domain <d> --root <r>
+  mount ls [--host <id>]
+
+Projects, Plans, Tasks & Approvals:
+  project create --name <name> [--hosts h1,h2] [--models m1,m2] [--restricted]
+  project ls
+  goal create --project <id> --title <title>
+  plan create --file <plan.json>
+  task ls [--project <id>]
+  task cancel <task_id>
+  task resolve-unknown <task_id> --resolution fail|retry [--note TEXT]
+  approve ls
+  approve plan <approval_id>
+  approve busy <approval_id> --host <host_id>
+  approve transfer <approval_id> [--execute]
+  approve review <approval_id> [--reject] [--note TEXT]
+  approve reject <approval_id> [--reason TEXT]
+  transfer prepare-in <task_id> --host <host_id> [--only uri1,uri2] [--dest-dir DIR]
+  transfer execute <transfer_id>
+  artifact ls [--task <id>]
+
+Herdr Mod Thin Client:
+  mod snapshot [--project <id>] [--limit 100] [--offset 0]
+  mod events --since <seq> [--limit 200]
+  mod action --command-id <id> --action <name> [--payload '{...}']
+
+Execution Helper:
+  run-wrapper --spec <spec.json>
+`)
+}
+
+func mustClient() (*api.Client, error) {
+	cfg, err := api.LoadClientConfig("")
+	if err != nil {
+		return nil, err
+	}
+	return api.NewClient(cfg), nil
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	var out []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func cmdCoord(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc coord serve|backup ...")
+	}
+	switch args[0] {
+	case "serve":
+		fs := flag.NewFlagSet("coord serve", flag.ContinueOnError)
+		listen := fs.String("listen", "127.0.0.1:7420", "HTTP listen address")
+		stateDir := fs.String("state-dir", api.DefaultStateDir(), "Local SQLite state directory (must not be NFS/SMB)")
+		localMode := fs.Bool("local", false, "Local single-host mode: auto-register local hc and write client config")
+		writeClientCfg := fs.Bool("write-client-config", false, "Write human client config (0600) to default config path")
+		hcBin := fs.String("hc", "hc", "Path to hc binary")
+		interval := fs.Duration("interval", 2*time.Second, "Reconcile/schedule tick interval")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+
+		dbPath := filepath.Join(*stateDir, "cohere.db")
+		st, err := store.Open(dbPath)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+
+		tokens, err := api.LoadOrCreateServerTokens(*stateDir)
+		if err != nil {
+			return err
+		}
+
+		tr := transport.NewHCTargetTransport(*hcBin)
+		coord := api.NewCoordinator(st, tr, *stateDir)
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+
+		if _, err := coord.SyncHosts(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: initial hc host sync failed: %v\n", err)
+		}
+
+		ln, err := net.Listen("tcp", *listen)
+		if err != nil {
+			return err
+		}
+		baseURL := "http://" + ln.Addr().String()
+		if *localMode || *writeClientCfg {
+			cfgPath := api.DefaultClientConfigPath()
+			if err := api.SaveClientConfig(cfgPath, api.ClientConfig{
+				CoordinatorURL: baseURL,
+				Token:          tokens.HumanToken,
+				Role:           domain.RoleHuman,
+				ActorName:      os.Getenv("USER"),
+			}); err != nil {
+				return err
+			}
+		}
+
+		coord.StartLoop(ctx, *interval)
+		srv := &http.Server{Handler: api.NewServer(coord, tokens).Handler()}
+		go func() {
+			<-ctx.Done()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutCancel()
+			_ = srv.Shutdown(shutCtx)
+		}()
+
+		fmt.Fprintf(os.Stderr, "cohere-hc coordinator listening on %s (state=%s, local_core_id=%s)\n", baseURL, *stateDir, coord.LocalCoreID)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+
+	case "backup":
+		fs := flag.NewFlagSet("coord backup", flag.ContinueOnError)
+		dest := fs.String("dest", "", "Destination SQLite backup path")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *dest == "" {
+			return errors.New("--dest is required")
+		}
+		cli, err := mustClient()
+		if err != nil {
+			return err
+		}
+		resp, err := cli.Command(context.Background(), "", "coord.backup", map[string]any{"dest_path": *dest})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	default:
+		return fmt.Errorf("unknown coord subcommand %q", args[0])
+	}
+}
+
+func cmdHost(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc host sync|ls|configure")
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "sync":
+		resp, err := cli.Command(ctx, "", "host.sync", nil)
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "ls":
+		snap, err := cli.Snapshot(ctx, "", 1, 0)
+		if err != nil {
+			return err
+		}
+		return printJSON(snap.Hosts)
+	case "configure":
+		fs := flag.NewFlagSet("host configure", flag.ContinueOnError)
+		id := fs.String("id", "", "Host permanent core.id")
+		name := fs.String("name", "", "Display name")
+		machine := fs.String("machine", "", "hc machine alias")
+		slots := fs.Int("slots", 2, "Total concurrent slots")
+		cpu := fs.Int("cpu", 0, "Total CPU cores")
+		gpu := fs.Int("gpu", 0, "Total GPUs")
+		tools := fs.String("tools", "", "Comma-separated available tools")
+		models := fs.String("models", "", "Comma-separated allowed models")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *id == "" {
+			return errors.New("--id is required")
+		}
+		resp, err := cli.Command(ctx, "", "host.configure", map[string]any{
+			"host_id":         *id,
+			"name":            *name,
+			"hc_machine_name": *machine,
+			"total_resources": domain.ResourceSpec{Slots: *slots, CPU: *cpu, GPU: *gpu},
+			"available_tools": splitCSV(*tools),
+			"allowed_models":  splitCSV(*models),
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	default:
+		return fmt.Errorf("unknown host subcommand %q", args[0])
+	}
+}
+
+func cmdDomain(args []string) error {
+	if len(args) == 0 || args[0] != "create" {
+		return errors.New("usage: cohere-hc domain create --id <id> [--name NAME] [--restricted]")
+	}
+	fs := flag.NewFlagSet("domain create", flag.ContinueOnError)
+	id := fs.String("id", "", "Domain ID")
+	name := fs.String("name", "", "Domain name")
+	restricted := fs.Bool("restricted", false, "Mark storage domain restricted")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	resp, err := cli.Command(context.Background(), "", "domain.create", domain.StorageDomain{
+		ID: *id, Name: *name, Restricted: *restricted,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(resp)
+}
+
+func cmdMount(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc mount add|verify|ls")
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("mount add", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Host ID")
+		domainID := fs.String("domain", "", "Storage domain ID")
+		rootID := fs.String("root", "", "Root ID")
+		localPath := fs.String("path", "", "Absolute path on host")
+		rwMode := fs.String("rw", "rw", "rw or ro")
+		sentinel := fs.String("sentinel", "", "Sentinel relative path")
+		sentinelSHA := fs.String("sentinel-sha", "", "Expected sentinel SHA-256")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "mount.add", domain.HostMount{
+			HostID: *hostID, DomainID: *domainID, RootID: *rootID,
+			LocalPath: *localPath, RWMode: *rwMode,
+			SentinelRelPath: *sentinel, SentinelSHA256: *sentinelSHA,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "verify":
+		fs := flag.NewFlagSet("mount verify", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Host ID")
+		domainID := fs.String("domain", "", "Domain ID")
+		rootID := fs.String("root", "", "Root ID")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "mount.verify", map[string]any{
+			"host_id": *hostID, "domain_id": *domainID, "root_id": *rootID,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "ls":
+		snap, err := cli.Snapshot(ctx, "", 1, 0)
+		if err != nil {
+			return err
+		}
+		return printJSON(snap.Mounts)
+	default:
+		return fmt.Errorf("unknown mount subcommand %q", args[0])
+	}
+}
+
+func cmdProject(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc project create|ls")
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("project create", flag.ContinueOnError)
+		name := fs.String("name", "", "Project name")
+		desc := fs.String("desc", "", "Description")
+		hosts := fs.String("hosts", "", "Comma-separated allowed host IDs")
+		models := fs.String("models", "", "Comma-separated allowed model services")
+		restricted := fs.Bool("restricted", false, "Mark project restricted")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "project.create", domain.Project{
+			Name: *name, Description: *desc,
+			AllowedHosts: splitCSV(*hosts), AllowedModels: splitCSV(*models),
+			Restricted: *restricted,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "ls":
+		snap, err := cli.Snapshot(ctx, "", 1, 0)
+		if err != nil {
+			return err
+		}
+		return printJSON(snap.Projects)
+	default:
+		return fmt.Errorf("unknown project subcommand %q", args[0])
+	}
+}
+
+func cmdGoal(args []string) error {
+	if len(args) == 0 || args[0] != "create" {
+		return errors.New("usage: cohere-hc goal create --project <id> --title <title>")
+	}
+	fs := flag.NewFlagSet("goal create", flag.ContinueOnError)
+	projID := fs.String("project", "", "Project ID")
+	title := fs.String("title", "", "Goal title")
+	desc := fs.String("desc", "", "Goal description")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	resp, err := cli.Command(context.Background(), "", "goal.create", domain.Goal{
+		ProjectID: *projID, Title: *title, Description: *desc,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(resp)
+}
+
+func cmdPlan(args []string) error {
+	if len(args) == 0 || args[0] != "create" {
+		return errors.New("usage: cohere-hc plan create --file <plan.json>")
+	}
+	fs := flag.NewFlagSet("plan create", flag.ContinueOnError)
+	file := fs.String("file", "", "JSON plan file")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *file == "" {
+		return errors.New("--file is required")
+	}
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		return err
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	resp, err := cli.Command(context.Background(), "", "plan.create", json.RawMessage(raw))
+	if err != nil {
+		return err
+	}
+	return printJSON(resp)
+}
+
+func cmdTask(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc task ls|cancel|resolve-unknown")
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "ls":
+		fs := flag.NewFlagSet("task ls", flag.ContinueOnError)
+		proj := fs.String("project", "", "Filter by project ID")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		snap, err := cli.Snapshot(ctx, *proj, 200, 0)
+		if err != nil {
+			return err
+		}
+		return printJSON(snap.Tasks)
+	case "cancel":
+		if len(args) < 2 {
+			return errors.New("usage: cohere-hc task cancel <task_id>")
+		}
+		resp, err := cli.Command(ctx, "", "task.cancel", map[string]any{"task_id": args[1]})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "resolve-unknown":
+		if len(args) < 2 {
+			return errors.New("usage: cohere-hc task resolve-unknown <task_id> --resolution fail|retry")
+		}
+		taskID := args[1]
+		fs := flag.NewFlagSet("task resolve-unknown", flag.ContinueOnError)
+		res := fs.String("resolution", "", "fail or retry")
+		note := fs.String("note", "", "Audit note")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "task.resolve_unknown", map[string]any{
+			"task_id": taskID, "resolution": *res, "note": *note,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	default:
+		return fmt.Errorf("unknown task subcommand %q", args[0])
+	}
+}
+
+func cmdApprove(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc approve ls|plan|busy|transfer|review|reject")
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "ls":
+		snap, err := cli.Snapshot(ctx, "", 1, 0)
+		if err != nil {
+			return err
+		}
+		return printJSON(snap.Approvals)
+	case "plan":
+		if len(args) < 2 {
+			return errors.New("approval_id required")
+		}
+		resp, err := cli.Command(ctx, "", "plan.approve", map[string]any{"approval_id": args[1]})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "busy":
+		if len(args) < 2 {
+			return errors.New("approval_id required")
+		}
+		appID := args[1]
+		fs := flag.NewFlagSet("approve busy", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Exception host ID")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "busy_exception.approve", map[string]any{"approval_id": appID, "host_id": *hostID})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "transfer":
+		if len(args) < 2 {
+			return errors.New("approval_id required")
+		}
+		appID := args[1]
+		fs := flag.NewFlagSet("approve transfer", flag.ContinueOnError)
+		execNow := fs.Bool("execute", false, "Execute transfer immediately after approving")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "transfer.approve", map[string]any{"approval_id": appID, "execute_now": *execNow})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "review":
+		if len(args) < 2 {
+			return errors.New("approval_id required")
+		}
+		appID := args[1]
+		fs := flag.NewFlagSet("approve review", flag.ContinueOnError)
+		reject := fs.Bool("reject", false, "Reject instead of approving")
+		note := fs.String("note", "", "Review note")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "artifact.review", map[string]any{
+			"approval_id": appID, "approve": !*reject, "note": *note,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "reject":
+		if len(args) < 2 {
+			return errors.New("approval_id required")
+		}
+		appID := args[1]
+		fs := flag.NewFlagSet("approve reject", flag.ContinueOnError)
+		reason := fs.String("reason", "", "Rejection reason")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "approval.reject", map[string]any{"approval_id": appID, "reason": *reason})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	default:
+		return fmt.Errorf("unknown approve subcommand %q", args[0])
+	}
+}
+
+func cmdTransfer(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc transfer prepare-in|execute")
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "prepare-in":
+		if len(args) < 2 {
+			return errors.New("task_id required")
+		}
+		taskID := args[1]
+		fs := flag.NewFlagSet("transfer prepare-in", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Target exception host ID")
+		only := fs.String("only", "", "Comma-separated subset of logical URIs to include")
+		destDir := fs.String("dest-dir", "", "Target staging base directory")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "transfer.prepare_in", map[string]any{
+			"task_id": taskID, "host_id": *hostID, "target_base_dir": *destDir, "only_uris": splitCSV(*only),
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "execute":
+		if len(args) < 2 {
+			return errors.New("transfer_id required")
+		}
+		resp, err := cli.Command(ctx, "", "transfer.execute", map[string]any{"transfer_id": args[1]})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	default:
+		return fmt.Errorf("unknown transfer subcommand %q", args[0])
+	}
+}
+
+func cmdArtifact(args []string) error {
+	if len(args) == 0 || args[0] != "ls" {
+		return errors.New("usage: cohere-hc artifact ls [--task <id>]")
+	}
+	fs := flag.NewFlagSet("artifact ls", flag.ContinueOnError)
+	taskID := fs.String("task", "", "Filter by task ID")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	snap, err := cli.Snapshot(context.Background(), "", 1, 0)
+	if err != nil {
+		return err
+	}
+	if *taskID == "" {
+		return printJSON(snap.Artifacts)
+	}
+	var filtered []domain.ArtifactVersion
+	for _, a := range snap.Artifacts {
+		if a.TaskID == *taskID {
+			filtered = append(filtered, a)
+		}
+	}
+	return printJSON(filtered)
+}
+
+// cmdMod is the thin client invoked by the Herdr JS Mod (`exec("cohere-hc", ["mod", ...])`).
+// Credentials are read privately from 0600 client.json and never passed as arguments.
+func cmdMod(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc mod snapshot|events|action")
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "snapshot":
+		fs := flag.NewFlagSet("mod snapshot", flag.ContinueOnError)
+		proj := fs.String("project", "", "Optional project filter")
+		limit := fs.Int("limit", 100, "Page limit")
+		offset := fs.Int("offset", 0, "Page offset")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		snap, err := cli.Snapshot(ctx, *proj, *limit, *offset)
+		if err != nil {
+			return err
+		}
+		return printJSON(snap)
+	case "events":
+		fs := flag.NewFlagSet("mod events", flag.ContinueOnError)
+		since := fs.Int64("since", 0, "Event sequence cursor")
+		limit := fs.Int("limit", 200, "Max events")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		evs, err := cli.Events(ctx, *since, *limit)
+		if err != nil {
+			return err
+		}
+		return printJSON(evs)
+	case "action":
+		fs := flag.NewFlagSet("mod action", flag.ContinueOnError)
+		cmdID := fs.String("command-id", "", "Client-generated idempotent command ID")
+		action := fs.String("action", "", "Action name")
+		payload := fs.String("payload", "{}", "JSON payload")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, *cmdID, *action, json.RawMessage(*payload))
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	default:
+		return fmt.Errorf("unknown mod subcommand %q", args[0])
+	}
+}
+
+func cmdRunWrapper(args []string) error {
+	fs := flag.NewFlagSet("run-wrapper", flag.ContinueOnError)
+	specPath := fs.String("spec", "", "Path to JSON run spec")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *specPath == "" {
+		return errors.New("--spec is required")
+	}
+	raw, err := os.ReadFile(*specPath)
+	if err != nil {
+		return err
+	}
+	var spec struct {
+		Argv         []string `json:"argv"`
+		Cwd          string   `json:"cwd"`
+		ResultPath   string   `json:"result_path"`
+		OutputPaths  []string `json:"output_paths"`
+	}
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return err
+	}
+	if len(spec.Argv) == 0 {
+		return errors.New("spec argv empty")
+	}
+	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
+	cmd.Dir = spec.Cwd
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 127
+		}
+	}
+	type manifestFile struct {
+		Path      string `json:"path"`
+		SHA256    string `json:"sha256"`
+		SizeBytes int64  `json:"size_bytes"`
+	}
+	var files []manifestFile
+	for _, p := range spec.OutputPaths {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			if sha, err := domain.FileSHA256(p); err == nil {
+				files = append(files, manifestFile{Path: p, SHA256: sha, SizeBytes: st.Size()})
+			}
+		}
+	}
+	if spec.ResultPath != "" {
+		b, _ := json.MarshalIndent(map[string]any{
+			"exit_code":   exitCode,
+			"finished_at": time.Now().UTC(),
+			"files":       files,
+		}, "", "  ")
+		tmp := spec.ResultPath + ".tmp"
+		_ = os.WriteFile(tmp, b, 0o644)
+		_ = os.Rename(tmp, spec.ResultPath)
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+	return nil
+}
+
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", api.DefaultStateDir(), "State directory to inspect")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	report := map[string]any{
+		"version":   version,
+		"state_dir": *stateDir,
+	}
+
+	// 1. Check hc binary and identity.
+	tr := transport.NewHCTargetTransport("hc")
+	if id, err := tr.ProbeHost(ctx, transport.HostTarget{}); err != nil {
+		report["hc"] = map[string]any{"ok": false, "error": err.Error()}
+	} else {
+		report["hc"] = map[string]any{
+			"ok":                         true,
+			"core_id":                    id.CoreID,
+			"core_name":                  id.CoreName,
+			"version":                    id.HCVersion,
+			"generation":                 id.Generation,
+			"keeps_running_after_logout": id.KeepsRunningAfterLogout,
+			"logout_linger_user":         id.LogoutLingerUser,
+		}
+	}
+	if machines, err := tr.ListMachines(ctx); err == nil {
+		report["hc_machines"] = machines
+	}
+
+	// 2. Check SQLite WAL state directory.
+	dbPath := filepath.Join(*stateDir, "cohere.db")
+	if _, err := os.Stat(dbPath); err == nil {
+		if st, err := store.Open(dbPath); err != nil {
+			report["sqlite"] = map[string]any{"ok": false, "error": err.Error()}
+		} else {
+			seq, _ := st.LatestEventSeq(ctx)
+			_ = st.Close()
+			report["sqlite"] = map[string]any{"ok": true, "path": dbPath, "latest_seq": seq}
+		}
+	} else {
+		report["sqlite"] = map[string]any{"ok": true, "initialized": false, "path": dbPath}
+	}
+
+	// 3. Check coordinator connectivity via client config.
+	if cli, err := mustClient(); err != nil {
+		report["coordinator"] = map[string]any{"ok": false, "error": err.Error()}
+	} else if health, err := cli.Health(ctx); err != nil {
+		report["coordinator"] = map[string]any{"ok": false, "url": cli.BaseURL, "error": err.Error()}
+	} else {
+		report["coordinator"] = map[string]any{"ok": true, "url": cli.BaseURL, "health": health}
+	}
+
+	return printJSON(report)
+}

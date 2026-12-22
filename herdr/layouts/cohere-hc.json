@@ -1,0 +1,19 @@
+{
+  "name": "cohere-hc",
+  "description": "Global multi-node task pool and approval inbox paired with native Herdr terminal panes",
+  "version": 1,
+  "root": {
+    "type": "split",
+    "direction": "horizontal",
+    "ratio": 0.34,
+    "first": {
+      "type": "mod",
+      "mod": "cohere-hc",
+      "title": "Cohere HC"
+    },
+    "second": {
+      "type": "terminals",
+      "title": "Terminals"
+    }
+  }
+}

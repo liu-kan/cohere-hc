@@ -1,0 +1,19 @@
+# Binaries
+/cohere-hc
+/bin/
+*.exe
+*.test
+*.out
+
+# Local state & caches
+.gocache/
+.state/
+*.db
+*.db-wal
+*.db-shm
+/tmp/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/

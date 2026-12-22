@@ -1,0 +1,145 @@
+package transport
+
+import (
+	"context"
+
+	"github.com/liu-kan/cohere-hc/internal/domain"
+)
+
+// HostTarget identifies a local or remote hc node.
+type HostTarget struct {
+	HostID        string // permanent hc core.id
+	HCMachineName string // empty for coordinator's own local hc
+}
+
+// HostIdentity holds permanent identity and runtime metadata from hc hello/status.
+type HostIdentity struct {
+	CoreID                  string `json:"core_id"`
+	CoreName                string `json:"core_name"`
+	Generation              uint32 `json:"generation"`
+	HCVersion               string `json:"hc_version"`
+	KeepsRunningAfterLogout *bool  `json:"keeps_running_after_logout,omitempty"`
+	LogoutLingerUser        string `json:"logout_linger_user,omitempty"`
+	Online                  bool   `json:"online"`
+}
+
+// MachineSnapshot mirrors hc machine.list entries.
+type MachineSnapshot struct {
+	Name                    string `json:"name"`
+	Target                  string `json:"target"`
+	CoreID                  string `json:"id"`
+	Host                    string `json:"host"`
+	Version                 string `json:"version"`
+	State                   string `json:"state"` // connecting, connected, needs_login, unreachable
+	KeepsRunningAfterLogout *bool  `json:"keeps_running_after_logout,omitempty"`
+	LogoutLingerUser        string `json:"logout_linger_user,omitempty"`
+}
+
+// RunTerminalReq launches a persistent hc terminal with strict argv array (no shell interpolation).
+type RunTerminalReq struct {
+	Argv   []string          `json:"argv"`
+	Cwd    string            `json:"cwd"`
+	Env    map[string]string `json:"env,omitempty"`
+	Labels map[string]string `json:"labels"`
+	Name   string            `json:"name,omitempty"`
+	Keep   bool              `json:"keep"`
+}
+
+// TerminalHandle identifies a launched terminal.
+type TerminalHandle struct {
+	Address string            `json:"address"`
+	HostID  string            `json:"host_id"`
+	Labels  map[string]string `json:"labels"`
+	PID     int               `json:"pid"`
+}
+
+// OSCStatus represents an OSC 7501 status record reported by an agent/program.
+type OSCStatus struct {
+	State    string `json:"state"` // idle, working, done, blocked, error
+	Kind     string `json:"kind,omitempty"`
+	Msg      string `json:"msg,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Progress *int   `json:"progress,omitempty"`
+}
+
+// TerminalInfo represents full terminal state from hc terminal.list / terminal.get.
+type TerminalInfo struct {
+	Address    string            `json:"address"`
+	Labels     map[string]string `json:"labels"`
+	State      string            `json:"state"` // live, finished
+	ExitCode   *int              `json:"exit_code,omitempty"`
+	Reason     string            `json:"reason,omitempty"`
+	Status     *OSCStatus        `json:"status,omitempty"`
+	PID        *int              `json:"pid,omitempty"`
+	Cwd        string            `json:"cwd"`
+	Argv       []string          `json:"argv"`
+	FinishedMS *uint64           `json:"finished_ms,omitempty"`
+}
+
+// TerminalEvent is emitted by hc events subscription.
+type TerminalEvent struct {
+	Seq      uint64            `json:"seq"`
+	Type     string            `json:"type"` // created, status, finished, lost, restarted, removed
+	Terminal string            `json:"terminal"`
+	HostID   string            `json:"host_id,omitempty"`
+	Labels   map[string]string `json:"labels,omitempty"`
+	ExitCode *int              `json:"exit_code,omitempty"`
+	Reason   string            `json:"reason,omitempty"`
+	Status   *OSCStatus        `json:"status,omitempty"`
+}
+
+// ExecReq runs a non-terminal command with strict argv array.
+type ExecReq struct {
+	Argv       []string          `json:"argv"`
+	Cwd        string            `json:"cwd,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Stdin      []byte            `json:"stdin,omitempty"`
+	TimeoutSec float64           `json:"timeout_sec,omitempty"`
+}
+
+// ExecResp holds the result of a non-terminal command execution.
+type ExecResp struct {
+	Code       *int   `json:"code"`
+	Signal     *int   `json:"signal,omitempty"`
+	Stdout     []byte `json:"stdout"`
+	Stderr     []byte `json:"stderr"`
+	TimedOut   bool   `json:"timed_out"`
+	Truncated  bool   `json:"truncated"`
+	DurationMS uint64 `json:"ms"`
+}
+
+// FileMeta holds verified metadata of a file inside a mount.
+type FileMeta struct {
+	RelPath      string `json:"rel_path"`
+	ResolvedPath string `json:"resolved_path"`
+	Exists       bool   `json:"exists"`
+	SHA256       string `json:"sha256,omitempty"`
+	SizeBytes    int64  `json:"size_bytes"`
+}
+
+// MountVerifyResult is returned by VerifyMount.
+type MountVerifyResult struct {
+	OK    bool                `json:"ok"`
+	Error string              `json:"error,omitempty"`
+	Files map[string]FileMeta `json:"files,omitempty"`
+}
+
+// NodeTransport isolates all host/node interaction behind a clean V1/V2 boundary.
+// V1 implements this via hc (`HCTargetTransport`); V2 can plug in a ReverseRelayTransport.
+type NodeTransport interface {
+	ProbeHost(ctx context.Context, target HostTarget) (HostIdentity, error)
+	ListMachines(ctx context.Context) ([]MachineSnapshot, error)
+
+	RunTerminal(ctx context.Context, target HostTarget, req RunTerminalReq) (TerminalHandle, error)
+	ListTerminals(ctx context.Context, target HostTarget, labels map[string]string, includeFinished bool) ([]TerminalInfo, error)
+	SubscribeEvents(ctx context.Context, labelFilter map[string]string) (<-chan TerminalEvent, error)
+	InterruptTerminal(ctx context.Context, target HostTarget, addr string) error
+	KillTerminal(ctx context.Context, target HostTarget, addr string) error
+
+	Exec(ctx context.Context, target HostTarget, req ExecReq) (ExecResp, error)
+	VerifyMount(ctx context.Context, target HostTarget, mount domain.HostMount, checkRelPaths []string) (MountVerifyResult, error)
+
+	PullFileChunk(ctx context.Context, target HostTarget, absPath string, offset int64, length int64) ([]byte, error)
+	PushFileChunk(ctx context.Context, target HostTarget, stagingPath string, offset int64, data []byte) error
+	FinalizeStagedFile(ctx context.Context, target HostTarget, stagingPath, destPath, expectedSHA256 string) error
+}
