@@ -461,6 +461,7 @@ func cmdCoord(args []string) error {
 
 		coord := api.NewClusterCoordinator(st, hybTr, *stateDir, applier)
 		coord.ReverseHub = revHub
+		coord.PeerToken = tokens.HumanToken
 		if sshTr != nil {
 			sshTr.PeersFn = coord.SSHHostTargets
 		}
@@ -597,6 +598,10 @@ func cmdCoord(args []string) error {
 		srv := &http.Server{Handler: api.NewServer(coord, tokens).Handler()}
 		go func() {
 			<-ctx.Done()
+			// If this node holds a local_hc-only host without SSH fallback, mark it offline before stepping down.
+			preCtx, preCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			coord.MarkLocalHostOfflineOnShutdown(preCtx)
+			preCancel()
 			// Hand off Raft leadership cleanly BEFORE stopping HTTP so peers & clients
 			// fail over immediately without an election outage.
 			if rn, ok := applier.(*cluster.RaftNode); ok {

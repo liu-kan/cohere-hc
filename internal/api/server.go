@@ -315,15 +315,16 @@ func isValidScheduleMode(m domain.HostScheduleMode) bool {
 
 // WorkerRegisterRequest registers or refreshes an outbound reverse_hc worker node.
 type WorkerRegisterRequest struct {
-	Identity       transport.HostIdentity  `json:"identity"`
-	Name           string                  `json:"name,omitempty"`
-	OverrideName   bool                    `json:"override_name,omitempty"`
-	Ephemeral      *bool                   `json:"ephemeral,omitempty"`
-	ScheduleMode   domain.HostScheduleMode `json:"schedule_mode,omitempty"`
-	TotalResources *domain.ResourceSpec    `json:"total_resources,omitempty"`
-	AvailableTools []string                `json:"available_tools,omitempty"`
-	AllowedModels  []string                `json:"allowed_models,omitempty"`
-	LeaseTTLMS     int64                   `json:"lease_ttl_ms,omitempty"`
+	Identity              transport.HostIdentity  `json:"identity"`
+	Name                  string                  `json:"name,omitempty"`
+	OverrideName          bool                    `json:"override_name,omitempty"`
+	PreserveTransportMode bool                    `json:"preserve_transport_mode,omitempty"`
+	Ephemeral             *bool                   `json:"ephemeral,omitempty"`
+	ScheduleMode          domain.HostScheduleMode `json:"schedule_mode,omitempty"`
+	TotalResources        *domain.ResourceSpec    `json:"total_resources,omitempty"`
+	AvailableTools        []string                `json:"available_tools,omitempty"`
+	AllowedModels         []string                `json:"allowed_models,omitempty"`
+	LeaseTTLMS            int64                   `json:"lease_ttl_ms,omitempty"`
 }
 
 func (s *Server) handleWorkerRegister(w http.ResponseWriter, r *http.Request) {
@@ -370,7 +371,15 @@ func (s *Server) handleWorkerRegister(w http.ResponseWriter, r *http.Request) {
 		name = coreID
 	}
 
-	ephemeral := true
+	transportMode := "reverse_hc"
+	if req.PreserveTransportMode {
+		transportMode = "local_hc"
+		if hasExisting && existing.TransportMode != "" {
+			transportMode = existing.TransportMode
+		}
+	}
+
+	ephemeral := !req.PreserveTransportMode
 	if hasExisting {
 		ephemeral = existing.Ephemeral
 	}
@@ -410,7 +419,7 @@ func (s *Server) handleWorkerRegister(w http.ResponseWriter, r *http.Request) {
 	h := domain.Host{
 		ID:                      coreID,
 		Name:                    name,
-		TransportMode:           "reverse_hc",
+		TransportMode:           transportMode,
 		Ephemeral:               ephemeral,
 		ScheduleMode:            schedMode,
 		Generation:              req.Identity.Generation,

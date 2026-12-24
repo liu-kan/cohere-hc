@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,21 +21,65 @@ import (
 // Coordinator orchestrates host discovery, scheduling, transfers, execution, and reconciliation.
 // In cluster mode, only the active non-witness Raft Leader runs orchestration loops.
 type Coordinator struct {
-	Store      *store.Store
-	Applier    cluster.Applier
-	Transport  transport.NodeTransport
-	ReverseHub *transport.ReverseWorkerHub
-	Transfer   *transfer.Engine
-	Scheduler  *scheduler.Scheduler
-	Runner     *runner.Runner
-	StateDir   string
+	Store                *store.Store
+	Applier              cluster.Applier
+	Transport            transport.NodeTransport
+	LocalBridgeTransport transport.NodeTransport // optional override for tests; defaults to HybridTransport.Local
+	ReverseHub           *transport.ReverseWorkerHub
+	Transfer             *transfer.Engine
+	Scheduler            *scheduler.Scheduler
+	Runner               *runner.Runner
+	StateDir             string
+	PeerToken            string // human bearer token used by Follower local_hc bridge to register with Leader
 
 	LocalCoreID    string
+	localIDMu      sync.RWMutex
 	leaderSince    time.Time
 	lastSSHProbeAt time.Time
 	lastHBWakeAt   time.Time
 	wakeCh         chan struct{}
 	mu             sync.Mutex
+}
+
+// GetLocalCoreID returns the thread-safe local herdr-core ID for this coordinator node.
+func (c *Coordinator) GetLocalCoreID() string {
+	c.localIDMu.RLock()
+	defer c.localIDMu.RUnlock()
+	return c.LocalCoreID
+}
+
+// SetLocalCoreID records the local herdr-core ID on both Coordinator and HybridTransport.
+func (c *Coordinator) SetLocalCoreID(id string) {
+	c.localIDMu.Lock()
+	c.LocalCoreID = id
+	c.localIDMu.Unlock()
+	if hyb, ok := c.Transport.(*transport.HybridTransport); ok {
+		hyb.SetLocalCoreID(id)
+	}
+}
+
+func (c *Coordinator) localBridgeTr() transport.NodeTransport {
+	if c.LocalBridgeTransport != nil {
+		return c.LocalBridgeTransport
+	}
+	if hyb, ok := c.Transport.(*transport.HybridTransport); ok && hyb.Local != nil {
+		return hyb.Local
+	}
+	return nil
+}
+
+// MarkLocalHostOfflineOnShutdown marks this Leader's local_hc-only host offline before stepping down
+// so the next Leader never tries to query a stopped local_hc node without SSH fallback.
+func (c *Coordinator) MarkLocalHostOfflineOnShutdown(ctx context.Context) {
+	localID := c.GetLocalCoreID()
+	if !c.Applier.IsLeader() || c.Applier.IsWitness() || localID == "" {
+		return
+	}
+	h, err := c.Store.GetHost(ctx, localID)
+	if err != nil || !h.Online || h.SSHTarget != "" {
+		return
+	}
+	_ = c.ApplyCmd(ctx, "host.set_online", "", "system", map[string]any{"host_id": h.ID, "online": false})
 }
 
 func NewCoordinator(st *store.Store, tr transport.NodeTransport, stateDir string) *Coordinator {
@@ -109,10 +155,7 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 
 	// 1. Probe local hc (ignored cleanly when coordinator runs in zero-hc pure SSH mode).
 	if id, err := c.Transport.ProbeHost(ctx, transport.HostTarget{TransportMode: "local_hc"}); err == nil && id.CoreID != "" {
-		c.LocalCoreID = id.CoreID
-		if hyb, ok := c.Transport.(*transport.HybridTransport); ok {
-			hyb.LocalCoreID = id.CoreID
-		}
+		c.SetLocalCoreID(id.CoreID)
 		existing, gErr := c.Store.GetHost(ctx, id.CoreID)
 		cst := c.Applier.Status()
 		hostName := id.CoreName
@@ -278,6 +321,7 @@ func (c *Coordinator) ReconcileHostsHealth(ctx context.Context) {
 		}
 	}
 
+	localCoreID := c.GetLocalCoreID()
 	for _, h := range hosts {
 		if expiredSet[h.ID] {
 			markOfflineOrSSHFallback(h)
@@ -286,6 +330,13 @@ func (c *Coordinator) ReconcileHostsHealth(ctx context.Context) {
 		// After leader failover grace window, mark stale reverse_hc hosts offline if worker didn't reconnect.
 		if h.TransportMode == "reverse_hc" && h.Online && (c.ReverseHub == nil || !c.ReverseHub.HasActiveSession(h.ID)) {
 			if !c.leaderSince.IsZero() && now.Sub(c.leaderSince) > 20*time.Second && now.Sub(h.LastSeenAt) > 20*time.Second {
+				markOfflineOrSSHFallback(h)
+			}
+			continue
+		}
+		// After failover grace window, mark unreachable non-local local_hc hosts offline if their Follower bridge did not reconnect.
+		if (h.TransportMode == "local_hc" || h.TransportMode == "") && h.HCMachineName == "" && h.Online && h.ID != localCoreID && (c.ReverseHub == nil || !c.ReverseHub.HasActiveSession(h.ID)) {
+			if !c.leaderSince.IsZero() && now.Sub(c.leaderSince) > 8*time.Second {
 				markOfflineOrSSHFallback(h)
 			}
 		}
@@ -450,16 +501,25 @@ func (c *Coordinator) StartLoop(ctx context.Context, interval time.Duration) {
 		return
 	}
 
-	// Cluster mode: strictly gate orchestration on Raft LeaderCh().
+	// Cluster mode: strictly gate orchestration on Raft LeaderCh(), and run an automatic
+	// local_hc reverse bridge while acting as a Follower so pure-SSH Leaders can reach this node's hc.
 	go func() {
 		var leaderCancel context.CancelFunc
+		var followerCancel context.CancelFunc
 		stopLeader := func() {
 			if leaderCancel != nil {
 				leaderCancel()
 				leaderCancel = nil
 			}
 		}
+		stopFollower := func() {
+			if followerCancel != nil {
+				followerCancel()
+				followerCancel = nil
+			}
+		}
 		startLeader := func() {
+			stopFollower()
 			if c.Applier.IsWitness() || leaderCancel != nil {
 				return
 			}
@@ -467,26 +527,165 @@ func (c *Coordinator) StartLoop(ctx context.Context, interval time.Duration) {
 			lCtx, leaderCancel = context.WithCancel(ctx)
 			go runAsLeader(lCtx)
 		}
+		startFollower := func() {
+			stopLeader()
+			if c.Applier.IsWitness() || followerCancel != nil || c.PeerToken == "" || c.localBridgeTr() == nil {
+				return
+			}
+			var fCtx context.Context
+			fCtx, followerCancel = context.WithCancel(ctx)
+			go c.runFollowerLocalHCBridge(fCtx, ctx)
+		}
 
 		if c.Applier.IsLeader() {
 			startLeader()
+		} else {
+			startFollower()
 		}
 		for {
 			select {
 			case <-ctx.Done():
 				stopLeader()
+				stopFollower()
 				return
 			case isLeader, ok := <-c.Applier.LeaderCh():
 				if !ok {
 					stopLeader()
+					stopFollower()
 					return
 				}
 				if isLeader {
 					startLeader()
 				} else {
-					stopLeader()
+					startFollower()
 				}
 			}
 		}
 	}()
+}
+
+// runFollowerLocalHCBridge registers this Follower's local herdr-core with the active Raft Leader
+// over the internal reverse_hc long-poll channel so pure-SSH Leaders can seamlessly manage its panels.
+func (c *Coordinator) runFollowerLocalHCBridge(fCtx, rootCtx context.Context) {
+	localTr := c.localBridgeTr()
+	if localTr == nil || c.PeerToken == "" {
+		return
+	}
+	sleepCtx := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return true
+		case <-fCtx.Done():
+			return false
+		}
+	}
+
+	falseVal := false
+	for fCtx.Err() == nil {
+		cst := c.Applier.Status()
+		if c.Applier.IsLeader() || cst.LeaderHTTPURL == "" {
+			if !sleepCtx(500 * time.Millisecond) {
+				return
+			}
+			continue
+		}
+
+		pCtx, pCancel := context.WithTimeout(fCtx, 4*time.Second)
+		id, err := localTr.ProbeHost(pCtx, transport.HostTarget{HostID: c.GetLocalCoreID(), TransportMode: "local_hc"})
+		pCancel()
+		if err != nil || id.CoreID == "" {
+			if !sleepCtx(5 * time.Second) {
+				return
+			}
+			continue
+		}
+		c.SetLocalCoreID(id.CoreID)
+
+		leaderURL := cst.LeaderHTTPURL
+		lCli := NewClient(ClientConfig{
+			CoordinatorURL: leaderURL,
+			Token:          c.PeerToken,
+			Role:           domain.RoleHuman,
+			ActorName:      cst.NodeID,
+		})
+		regReq := WorkerRegisterRequest{
+			Identity:              id,
+			Name:                  cst.NodeID,
+			PreserveTransportMode: true,
+			Ephemeral:             &falseVal,
+			LeaseTTLMS:            transport.DefaultWorkerLeaseTTL.Milliseconds(),
+		}
+		if _, err := lCli.WorkerRegister(fCtx, regReq); err != nil {
+			if !sleepCtx(1500 * time.Millisecond) {
+				return
+			}
+			continue
+		}
+		log.Printf("[cluster] follower local_hc bridge connected: core=%s node=%s -> leader=%s (%s)", id.CoreID, cst.NodeID, cst.LeaderID, leaderURL)
+
+		sessCtx, sessCancel := context.WithCancel(fCtx)
+		evDone := make(chan struct{})
+		go func() {
+			defer close(evDone)
+			for sessCtx.Err() == nil {
+				evCh, sErr := localTr.SubscribeEvents(sessCtx, nil)
+				if sErr != nil {
+					select {
+					case <-time.After(2 * time.Second):
+						continue
+					case <-sessCtx.Done():
+						return
+					}
+				}
+				for ev := range evCh {
+					if sessCtx.Err() != nil {
+						return
+					}
+					ev.HostID = id.CoreID
+					_ = lCli.WorkerPostEvents(sessCtx, id.CoreID, []transport.TerminalEvent{ev})
+				}
+			}
+		}()
+
+		for sessCtx.Err() == nil && !c.Applier.IsLeader() && c.Applier.Status().LeaderHTTPURL == leaderURL {
+			req, pErr := lCli.WorkerPoll(sessCtx, id.CoreID, 4000)
+			if pErr != nil {
+				if sessCtx.Err() != nil {
+					break
+				}
+				if strings.Contains(pErr.Error(), "worker_not_registered") || strings.Contains(pErr.Error(), "410") {
+					if _, rErr := lCli.WorkerRegister(sessCtx, regReq); rErr != nil {
+						break
+					}
+					continue
+				}
+				break
+			}
+			if req == nil {
+				continue
+			}
+			go func(r transport.ReverseRPCRequest) {
+				rCtx, rCancel := context.WithTimeout(sessCtx, 30*time.Second)
+				defer rCancel()
+				resp := transport.ExecuteReverseRPC(rCtx, localTr, id.CoreID, r)
+				_ = lCli.WorkerRespond(rCtx, id.CoreID, resp)
+			}(*req)
+		}
+
+		sessCancel()
+		<-evDone
+
+		// Only unregister when this coordinator process itself is shutting down (NOT when promoted to Leader).
+		if rootCtx.Err() != nil {
+			uCtx, uCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = lCli.WorkerUnregister(uCtx, id.CoreID)
+			uCancel()
+			return
+		}
+		if !sleepCtx(500 * time.Millisecond) {
+			return
+		}
+	}
 }

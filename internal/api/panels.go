@@ -137,6 +137,7 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 	if err != nil {
 		return PanelListResult{}, err
 	}
+	localCoreID := c.GetLocalCoreID()
 	var targets []domain.Host
 	for _, h := range hosts {
 		if hostIDFilter != "" && h.ID != hostIDFilter {
@@ -144,6 +145,18 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 		}
 		if !h.Online {
 			continue
+		}
+		// During the brief failover/reconnect grace window for a non-local local_hc host without SSH or active bridge,
+		// skip silently rather than surfacing a misleading "local hc transport is disabled" error banner.
+		if (h.TransportMode == "local_hc" || h.TransportMode == "") && h.HCMachineName == "" && h.SSHTarget == "" &&
+			localCoreID != "" && h.ID != localCoreID && (c.ReverseHub == nil || !c.ReverseHub.HasActiveSession(h.ID)) {
+			continue
+		}
+		if (h.TransportMode == "local_hc" || h.TransportMode == "") && h.HCMachineName == "" && h.SSHTarget == "" && localCoreID == "" &&
+			(c.ReverseHub == nil || !c.ReverseHub.HasActiveSession(h.ID)) {
+			if hyb, ok := c.Transport.(*transport.HybridTransport); ok && hyb.Local == nil {
+				continue
+			}
 		}
 		targets = append(targets, h)
 	}

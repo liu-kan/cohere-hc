@@ -909,3 +909,161 @@ func (r *reverseTestRouter) PushFileChunk(ctx context.Context, target transport.
 func (r *reverseTestRouter) FinalizeStagedFile(ctx context.Context, target transport.HostTarget, stagingPath, destPath, expectedSHA256 string) error {
 	return r.pick(target).FinalizeStagedFile(ctx, target, stagingPath, destPath, expectedSHA256)
 }
+
+func TestClusterFollowerLocalHCBridgeToPureSSHLeader(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tokens := api.ServerTokens{HumanToken: "h-tok-fbr", AgentToken: "a-tok-fbr", ClusterSecret: "c-sec-fbr"}
+
+	// gpu.pve (b1) owns a local herdr-core (core-gpu) with a live terminal.
+	gpuLocalMT := transport.NewMockTransport()
+	gpuLocalMT.AddHost(transport.HostIdentity{CoreID: "core-gpu", CoreName: "gpu.pve", Online: true}, "")
+	gpuTerm, err := gpuLocalMT.RunTerminal(ctx, transport.HostTarget{HostID: "core-gpu"}, transport.RunTerminalReq{
+		Argv: []string{"claude"}, Name: "gpu-lead", Cwd: "/srv/cohere-hc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpuLocalMT.SetScreen("core-gpu", gpuTerm.Address, "gpu.pve live screen OK")
+
+	type nodePack struct {
+		id    string
+		st    *store.Store
+		rn    *cluster.RaftNode
+		coord *api.Coordinator
+		srv   *httptest.Server
+	}
+
+	startNode := func(id string, bootstrap, witness bool, hasLocalHC bool) *nodePack {
+		d := t.TempDir()
+		st, err := store.Open(filepath.Join(d, "cohere.db"))
+		if err != nil {
+			t.Fatalf("open store %s: %v", id, err)
+		}
+		var srvHandler http.Handler
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if srvHandler == nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			srvHandler.ServeHTTP(w, r)
+		}))
+		rn, err := cluster.StartRaftNode(st, cluster.RaftConfig{
+			NodeID:         id,
+			RaftAddr:       "127.0.0.1:0",
+			HTTPURL:        ts.URL,
+			StateDir:       d,
+			Bootstrap:      bootstrap,
+			Witness:        witness,
+			ElectionTimout: 250 * time.Millisecond,
+		})
+		if err != nil {
+			ts.Close()
+			t.Fatalf("start raft %s: %v", id, err)
+		}
+		revHub := transport.NewReverseWorkerHub(10 * time.Second)
+		hyb := transport.NewHybridTransport(nil, nil)
+		hyb.Reverse = revHub
+		coord := api.NewClusterCoordinator(st, hyb, d, rn)
+		coord.ReverseHub = revHub
+		coord.PeerToken = tokens.HumanToken
+		if hasLocalHC {
+			coord.LocalBridgeTransport = gpuLocalMT
+			coord.SetLocalCoreID("core-gpu")
+		}
+		srvHandler = api.NewServer(coord, tokens).Handler()
+		return &nodePack{id: id, st: st, rn: rn, coord: coord, srv: ts}
+	}
+
+	// b1 = gpu.pve (has local_hc), b2 = hz1 (pure SSH, ZERO local hc), b3 = witness.
+	b1 := startNode("gpu.pve", true, false, true)
+	defer func() { b1.srv.Close(); _ = b1.rn.Close(); _ = b1.st.Close() }()
+	for dl := time.Now().Add(8 * time.Second); time.Now().Before(dl) && !b1.rn.IsLeader(); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !b1.rn.IsLeader() {
+		t.Fatalf("b1 failed to become initial leader")
+	}
+
+	b2 := startNode("hz1", false, false, false)
+	defer func() { b2.srv.Close(); _ = b2.rn.Close(); _ = b2.st.Close() }()
+	b3 := startNode("w1", false, true, false)
+	defer func() { b3.srv.Close(); _ = b3.rn.Close(); _ = b3.st.Close() }()
+
+	adminCli := api.NewClient(api.ClientConfig{
+		CoordinatorURL: b1.srv.URL, Token: tokens.HumanToken, ClusterSecret: tokens.ClusterSecret, Role: domain.RoleHuman, ActorName: "admin",
+	})
+	for _, p := range []*nodePack{b2, b3} {
+		if err := adminCli.ClusterJoin(ctx, domain.ClusterPeer{
+			NodeID: p.id, RaftAddr: p.rn.RaftAddr(), HTTPURL: p.srv.URL, Voter: true, Witness: p.id == "w1",
+		}); err != nil {
+			t.Fatalf("join %s: %v", p.id, err)
+		}
+	}
+
+	// Register gpu.pve's local_hc host (NO ssh_target!) in Raft while b1 is Leader.
+	if err := b1.coord.ApplyCmd(ctx, "host.upsert", "reg-gpu-local", "system", domain.Host{
+		ID:             "core-gpu",
+		Name:           "gpu.pve",
+		TransportMode:  "local_hc",
+		Online:         true,
+		TotalResources: domain.ResourceSpec{Slots: 2},
+	}).Err; err != nil {
+		t.Fatalf("register core-gpu: %v", err)
+	}
+
+	// Start coordinator loops on all 3 nodes.
+	b1.coord.StartLoop(ctx, 200*time.Millisecond)
+	b2.coord.StartLoop(ctx, 200*time.Millisecond)
+	b3.coord.StartLoop(ctx, 200*time.Millisecond)
+
+	// Transfer leadership from gpu.pve (b1) -> hz1 (b2, pure SSH with no local hc!).
+	if err := b1.rn.TransferLeadership(); err != nil {
+		t.Fatalf("TransferLeadership: %v", err)
+	}
+	for dl := time.Now().Add(8 * time.Second); time.Now().Before(dl); {
+		if b2.rn.IsLeader() && b2.coord.ReverseHub.HasActiveSession("core-gpu") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !b2.rn.IsLeader() {
+		t.Fatalf("expected hz1 (b2) to become leader, b2 status=%+v", b2.rn.Status())
+	}
+	if !b2.coord.ReverseHub.HasActiveSession("core-gpu") {
+		t.Fatalf("expected Follower gpu.pve to automatically bridge core-gpu to pure-SSH Leader hz1")
+	}
+
+	// Verify host preserved transport_mode=local_hc and ephemeral=false (NOT overwritten to reverse_hc/ephemeral!).
+	hAfter, err := b2.st.GetHost(ctx, "core-gpu")
+	if err != nil || hAfter.TransportMode != "local_hc" || hAfter.Ephemeral || !hAfter.Online {
+		t.Fatalf("expected core-gpu preserved as online non-ephemeral local_hc, got %+v err=%v", hAfter, err)
+	}
+
+	// Querying Leader hz1 directly returns gpu.pve's live panel with ZERO host_errors!
+	hz1Cli := api.NewClient(api.ClientConfig{CoordinatorURL: b2.srv.URL, Token: tokens.HumanToken, Role: domain.RoleHuman, ActorName: "liuk"})
+	listed, err := hz1Cli.Panels(ctx, "", false)
+	if err != nil {
+		t.Fatalf("ListPanels on pure-SSH leader hz1: %v", err)
+	}
+	if len(listed.HostErrors) != 0 {
+		t.Fatalf("expected zero host_errors on Leader hz1, got %+v", listed.HostErrors)
+	}
+	if len(listed.Panels) != 1 || listed.Panels[0].Address != gpuTerm.Address {
+		t.Fatalf("expected gpu.pve panel %s via Leader hz1, got %+v", gpuTerm.Address, listed.Panels)
+	}
+
+	// Read & send to gpu.pve panel via pure-SSH Leader hz1.
+	readResp, err := hz1Cli.Command(ctx, "read-via-hz1", "panel.read", map[string]any{
+		"host_id": "core-gpu", "terminal": gpuTerm.Address, "lines": 20,
+	})
+	if err != nil || !strings.Contains(string(readResp.Result), "gpu.pve live screen OK") {
+		t.Fatalf("panel.read via pure-SSH Leader hz1 failed: resp=%s err=%v", string(readResp.Result), err)
+	}
+	if _, err := hz1Cli.Command(ctx, "send-via-hz1", "panel.send", api.SendPanelRequest{
+		HostID: "core-gpu", Terminal: gpuTerm.Address, Text: "hello from hz1",
+	}); err != nil {
+		t.Fatalf("panel.send via pure-SSH Leader hz1 failed: %v", err)
+	}
+}

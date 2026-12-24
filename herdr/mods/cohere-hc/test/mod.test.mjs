@@ -449,11 +449,21 @@ test("configureHost updates ephemeral/schedule_mode and connectLocalWorker spawn
     payload: { host_id: "core-a", ephemeral: true, schedule_mode: "overflow" },
   });
 
-  // First connect spawns worker with --outlive-parent and cohere.worker=1.
+  // First connect spawns worker detached with --bg, --no-parent, --outlive-parent, and cohere.worker=1.
   const c1 = await ctrl.connectLocalWorker();
   assert.equal(c1.ok, true);
   assert.equal(c1.alreadyRunning, false);
-  assert.ok(hcCalls.some((a) => a[0] === "run" && a.includes("--outlive-parent") && a.includes("cohere.worker=1") && a.includes("worker")));
+  assert.ok(
+    hcCalls.some(
+      (a) =>
+        a[0] === "run" &&
+        a.includes("--bg") &&
+        a.includes("--no-parent") &&
+        a.includes("--outlive-parent") &&
+        a.includes("cohere.worker=1") &&
+        a.some((tok) => tok.includes("cohere-hc worker"))
+    )
+  );
 
   // Second connect sees existing live worker and does NOT spawn a duplicate.
   const runCountBefore = hcCalls.filter((a) => a[0] === "run").length;

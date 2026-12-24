@@ -170,14 +170,17 @@ export function createModController(env = {}) {
       if (!alreadyRunning) {
         const res = await env.hc([
           "run",
+          "--bg",
+          "--no-parent",
           "--outlive-parent",
           "--name",
           "cohere-hc-worker",
           "--label",
           "cohere.worker=1",
           "--",
-          "cohere-hc",
-          "worker",
+          "/bin/sh",
+          "-c",
+          'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin" exec cohere-hc worker',
         ]);
         if (res && typeof res === "object" && typeof res.code === "number" && res.code !== 0) {
           const msg = (res.stderr || res.stdout || `exit ${res.code}`).trim();
@@ -186,8 +189,14 @@ export function createModController(env = {}) {
         }
       }
       setNotice("success", alreadyRunning ? "本机 worker 已在运行，正在刷新..." : "已启动本机 reverse_hc worker，正在同步...");
-      await new Promise((resolve) => setTimeout(resolve, 600));
-      await refresh();
+      for (let i = 0; i < 5; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const vm = await refresh();
+        if (vm.localHostOnline) {
+          setNotice("success", "本机 Agent 已接入协调网络");
+          break;
+        }
+      }
       return { ok: true, alreadyRunning };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

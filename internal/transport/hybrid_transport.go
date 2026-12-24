@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/liu-kan/cohere-hc/internal/domain"
@@ -16,6 +17,19 @@ type HybridTransport struct {
 	SSH         *SSHDirectTransport
 	Reverse     *ReverseWorkerHub
 	LocalCoreID string
+	mu          sync.RWMutex
+}
+
+func (h *HybridTransport) SetLocalCoreID(id string) {
+	h.mu.Lock()
+	h.LocalCoreID = id
+	h.mu.Unlock()
+}
+
+func (h *HybridTransport) getLocalCoreID() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.LocalCoreID
 }
 
 func NewHybridTransport(local *HCTargetTransport, ssh *SSHDirectTransport) *HybridTransport {
@@ -23,13 +37,14 @@ func NewHybridTransport(local *HCTargetTransport, ssh *SSHDirectTransport) *Hybr
 }
 
 func (h *HybridTransport) pick(target HostTarget) (NodeTransport, error) {
+	localCoreID := h.getLocalCoreID()
 	// 1. Same-machine local_hc (or hc_machine alias) when enabled and matching local core.
-	if h.Local != nil && (target.TransportMode == "local_hc" || (target.TransportMode == "" && target.SSHTarget == "")) {
-		if h.LocalCoreID == "" || target.HostID == "" || target.HostID == h.LocalCoreID || target.HCMachineName != "" {
+	if h.Local != nil && (target.TransportMode == "local_hc" || target.TransportMode == "hc_machine" || (target.TransportMode == "" && target.SSHTarget == "")) {
+		if target.HostID == "" || target.HCMachineName != "" || (localCoreID != "" && target.HostID == localCoreID) {
 			return h.Local, nil
 		}
 	}
-	// 2. Active outbound reverse_hc worker session (preferred even if ssh_target is also configured).
+	// 2. Active outbound reverse_hc worker session (covers both laptops and Follower local_hc bridges).
 	if h.Reverse != nil && target.HostID != "" && h.Reverse.HasActiveSession(target.HostID) {
 		return h.Reverse, nil
 	}
@@ -47,10 +62,11 @@ func (h *HybridTransport) pick(target HostTarget) (NodeTransport, error) {
 		}
 		return nil, errors.New("reverse_hc transport is not enabled on this coordinator")
 	}
-	if h.Local != nil {
+	// 5. Backwards-compatible fallback when LocalCoreID has not been populated yet (e.g. unit tests).
+	if h.Local != nil && localCoreID == "" {
 		return h.Local, nil
 	}
-	return nil, errors.New("local hc transport is disabled (coordinator running in pure SSH mode)")
+	return nil, fmt.Errorf("host %s is not local to current leader and has no active worker or SSH session", target.HostID)
 }
 
 func (h *HybridTransport) ProbeHost(ctx context.Context, target HostTarget) (HostIdentity, error) {
