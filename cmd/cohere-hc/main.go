@@ -132,6 +132,7 @@ Projects, Plans, Tasks & Approvals:
 Herdr Mod Thin Client & Cross-Node Agent Panels:
   panel ls [--host <id>] [--all]
   panel spawn [--host <id>] [--name NAME] [--cwd DIR] [--space ID] [--tab ID] [--prompt TEXT] -- <argv...>
+  panel rename [--host <id>] --terminal <addr> --name <new-name>
   panel read [--host <id>] --terminal <addr> [--lines 80]
   panel send [--host <id>] --terminal <addr> [--if idle|working] [--force] --text <msg>
   panel handoff [--from-host <id>] [--from <addr>] [--to-host <id>] --to <addr> [--note TEXT] [--lines 60]
@@ -843,9 +844,15 @@ func cmdHost(args []string) error {
 			"hc_machine_name": *machine,
 			"transport_mode":  *mode,
 			"ssh_target":      *sshTarget,
-			"total_resources": domain.ResourceSpec{Slots: *slots, CPU: *cpu, GPU: *gpu},
-			"available_tools": splitCSV(*tools),
-			"allowed_models":  splitCSV(*models),
+		}
+		if setFlags["slots"] || setFlags["cpu"] || setFlags["gpu"] {
+			payload["total_resources"] = domain.ResourceSpec{Slots: *slots, CPU: *cpu, GPU: *gpu}
+		}
+		if setFlags["tools"] {
+			payload["available_tools"] = splitCSV(*tools)
+		}
+		if setFlags["models"] {
+			payload["allowed_models"] = splitCSV(*models)
 		}
 		if setFlags["ssh-port"] {
 			payload["ssh_port"] = *sshPort
@@ -1273,7 +1280,7 @@ func detectCallerIdentity(ctx context.Context, explicitHost, explicitTerm string
 
 func cmdPanel(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: cohere-hc panel ls|spawn|read|send|handoff|call|wait|calls|cancel|interrupt|kill ...")
+		return errors.New("usage: cohere-hc panel ls|spawn|rename|read|send|handoff|call|wait|calls|cancel|interrupt|kill ...")
 	}
 	cli, err := mustClient()
 	if err != nil {
@@ -1316,6 +1323,24 @@ func cmdPanel(args []string) error {
 			Cwd:        *cwd,
 			HerdrSpace: *space,
 			HerdrTab:   *tab,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "rename":
+		fs := flag.NewFlagSet("panel rename", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Target host ID")
+		term := fs.String("terminal", "", "Target terminal address or name")
+		name := fs.String("name", "", "New display name (empty string clears custom override)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *term == "" {
+			return errors.New("--terminal is required")
+		}
+		resp, err := cli.Command(ctx, "", "panel.rename", map[string]any{
+			"host_id": *hostID, "terminal": *term, "name": *name,
 		})
 		if err != nil {
 			return err

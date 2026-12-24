@@ -493,6 +493,16 @@ func (s *SSHDirectTransport) SendTerminal(ctx context.Context, target HostTarget
 	return res, nil
 }
 
+func (s *SSHDirectTransport) LabelTerminal(ctx context.Context, target HostTarget, addr string, labels map[string]string) error {
+	if strings.TrimSpace(addr) == "" {
+		return errors.New("LabelTerminal requires terminal address")
+	}
+	return s.callRPC(ctx, target, "terminal.label", map[string]any{
+		"terminal": addr,
+		"labels":   labels,
+	}, nil)
+}
+
 func (s *SSHDirectTransport) InterruptTerminal(ctx context.Context, target HostTarget, addr string) error {
 	return s.callRPC(ctx, target, "terminal.interrupt", map[string]any{
 		"terminal": addr,

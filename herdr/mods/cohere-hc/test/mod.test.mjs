@@ -273,3 +273,50 @@ test("cluster mode banner and degraded no-quorum read-only lockout", async () =>
   assert.equal(res.ok, false);
   assert.equal(res.blockedNoQuorum, true);
 });
+
+test("renameHost and renamePanel invoke host.configure and panel.rename and update selectedSource", async () => {
+  const actions = [];
+  const ctrl = createModController({
+    checking: () => false,
+    exec: async (_bin, args) => {
+      if (args[1] === "snapshot") return { code: 0, stdout: JSON.stringify(SAMPLE_SNAPSHOT), stderr: "" };
+      if (args[1] === "panels") return { code: 0, stdout: JSON.stringify(SAMPLE_PANELS), stderr: "" };
+      if (args[1] === "action") {
+        const actionIdx = args.indexOf("--action");
+        const payloadIdx = args.indexOf("--payload");
+        actions.push({
+          action: args[actionIdx + 1],
+          payload: JSON.parse(args[payloadIdx + 1]),
+        });
+        return { code: 0, stdout: JSON.stringify({ ok: true, result: { ok: true } }), stderr: "" };
+      }
+      throw new Error("unexpected args");
+    },
+  });
+
+  await ctrl.refresh();
+  ctrl.setSourcePanel({ host_id: "core-a", host_name: "desktop-a", address: "t1", name: "lead" });
+
+  // Empty host name rejected locally before exec.
+  const emptyHost = await ctrl.renameHost("core-a", "   ");
+  assert.equal(emptyHost.ok, false);
+  assert.equal(actions.length, 0);
+
+  // Valid host rename dispatches host.configure and updates selectedSource.host_name.
+  const hostRes = await ctrl.renameHost("core-a", "mac-studio");
+  assert.equal(hostRes.ok, true);
+  assert.deepEqual(actions[0], { action: "host.configure", payload: { host_id: "core-a", name: "mac-studio" } });
+  assert.equal(ctrl.getViewModel().selectedSource.host_name, "mac-studio");
+
+  // Live panel rename dispatches panel.rename and updates selectedSource.name.
+  const panelRes = await ctrl.renamePanel("core-a", "t1", "lead-v2");
+  assert.equal(panelRes.ok, true);
+  assert.deepEqual(actions[1], { action: "panel.rename", payload: { host_id: "core-a", terminal: "t1", name: "lead-v2" } });
+  assert.equal(ctrl.getViewModel().selectedSource.name, "lead-v2");
+
+  // Empty panel name clears custom label override.
+  const clearRes = await ctrl.renamePanel("core-a", "t1", "");
+  assert.equal(clearRes.ok, true);
+  assert.deepEqual(actions[2], { action: "panel.rename", payload: { host_id: "core-a", terminal: "t1", name: "" } });
+  assert.equal(ctrl.getViewModel().selectedSource.name, "");
+});

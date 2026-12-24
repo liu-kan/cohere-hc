@@ -409,6 +409,16 @@ func (h *HCTargetTransport) SendTerminal(ctx context.Context, target HostTarget,
 	return res, nil
 }
 
+func (h *HCTargetTransport) LabelTerminal(ctx context.Context, target HostTarget, addr string, labels map[string]string) error {
+	if strings.TrimSpace(addr) == "" {
+		return errors.New("LabelTerminal requires terminal address")
+	}
+	return h.callRPC(ctx, "terminal.label", map[string]any{
+		"terminal": h.qualifyAddr(target, addr),
+		"labels":   labels,
+	}, nil)
+}
+
 func (h *HCTargetTransport) InterruptTerminal(ctx context.Context, target HostTarget, addr string) error {
 	return h.callRPC(ctx, "terminal.interrupt", map[string]any{
 		"terminal": h.qualifyAddr(target, addr),

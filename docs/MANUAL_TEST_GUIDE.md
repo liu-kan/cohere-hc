@@ -454,6 +454,43 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
    EOF
    chmod 0600 ~/.config/cohere-hc/client.json
    ```
+   - **各角色服务器是否需要 `client.json` 与 `actor_name` 命名建议**：
+     - **`cohere-hc coord serve` 服务端本身不读 `client.json`**（只读 `state-dir` 下的 `tokens.json`）。只有需要主动发起 `cohere-hc <子命令>` 或运行 Herdr Mod 的机器才需要 `client.json`（或通过 `COHERE_HC_CLIENT_CONFIG` 指定配置文件路径）：
+
+     | 服务器 / 节点角色 | `tokens.json` | `client.json` | 推荐 `role` 与 `actor_name` |
+     | :--- | :--- | :--- | :--- |
+     | **桌面操作端（macOS `herdr-app`）** | 不需要 | **必须** | `role: "human"`，`actor_name: "mac-operator"`（或操作者姓名），填 `human_token` + `cluster_secret` |
+     | **跑自主 Agent 的 `herdr-core` 节点**（里面的 Agent 需要自己执行 `cohere-hc panel ...` 调度子 Agent） | 不需要 | **需要**（或 `agent.json` + `COHERE_HC_CLIENT_CONFIG`） | `role: "agent"`，推荐 **`actor_name: "agent-<节点名>"`**（如 `agent-gpu`、`agent-hz1`，与 `Hosts` 面板自定义名一致），只填 `agent_token`（**不要填 `cluster_secret`**） |
+     | **协调端节点（Leader / Hot-Standby Voter）** | **必须**（集群一致） | **可选**（仅当需要在该机本机敲管理 CLI 时生成） | `role: "human"`，`actor_name: "coord-<node-id>"`（可用 `--write-client-config` 自动写出） |
+     | **纯 Witness 见证节点（NAS / 小 VPS）** | **必须**（集群一致） | **不需要** | — |
+     | **纯被动计算节点**（只跑 `herdr-core` 被协调端经 SSH 调度，不主动调 `cohere-hc` CLI） | **不需要** | **不需要** | — |
+
+     - **为什么推荐 `agent-<节点名>`？** `actor_name` 不参与鉴权或路由（鉴权看 `token`，路由看永久 `core.id`），它随请求头 `X-Cohere-Actor` 写入子面板标签 `cohere.created_by`（Mod 卡片显示 `t12 · by agent-gpu`）、`跨面板调用记录`（`t3 -> t8 (agent-hz1)`）及审计日志。按 `agent-<节点名>` 命名可以一眼分清是哪台机器上的自主 Agent 发起的操作，不会多台机器全撞成默认的 `herdr-agent`。
+     - **跑自主 Agent 的 `herdr-core` 节点 `client.json` 配置示例**（权限 `0600`，`token` 填协调端 `tokens.json` 里的 `agent_token`，即 `chc_a_...` 开头，**不要写 `cluster_secret`**）：
+       ```bash
+       mkdir -p ~/.config/cohere-hc
+       cat > ~/.config/cohere-hc/client.json <<'EOF'
+       {
+         "coordinator_urls": [
+           "http://100.64.0.1:7420",
+           "http://100.64.0.2:7420",
+           "http://100.64.0.3:7420"
+         ],
+         "token": "chc_a_REPLACE_WITH_AGENT_TOKEN",
+         "role": "agent",
+         "actor_name": "agent-gpu"
+       }
+       EOF
+       chmod 0600 ~/.config/cohere-hc/client.json
+       ```
+       也可以直接在协调端一键生成再拷过去：
+       ```bash
+       cohere-hc coord write-agent-config \
+         --urls http://100.64.0.1:7420,http://100.64.0.2:7420,http://100.64.0.3:7420 \
+         --actor agent-gpu \
+         --dest /tmp/agent-gpu.json
+       # 复制到目标节点 ~/.config/cohere-hc/client.json（或 agent.json 并设 COHERE_HC_CLIENT_CONFIG），chmod 0600
+       ```
 2. 验证 Mod 底层调用的薄客户端命令全部畅通：
    ```bash
    cohere-hc doctor
@@ -503,10 +540,15 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
 | **`调用/回传`** | 向目标面板派发子任务；勾选 **`☑ 自动回传源面板`**（并可选填目标机结果文件路径）后，由 Raft Leader 后台持续监听其 OSC 7501 状态：遇 `blocked` 自动在 `Inbox` 生成高亮卡片提醒处理，完成后自动读取结果并回注到「源面板」（桌面关闭或 Raft 切主均不丢失）。 |
 | **`转交上下文`** | 选定「源面板」后出现在其他目标面板卡片上：自动抽取源面板最近 60 行输出并附带你的补充说明，一键打包 `[cohere-handoff]` 发送给目标面板。 |
 | **`设为源` / `★ 当前源`** | 将该卡片设为/取消当前源面板。 |
+| **`改名`** | 仅对运行中（未结束）的面板显示：随时修改其显示名称（写入 `herdr-core` 的 `cohere.name` 标签；留空保存可恢复默认终端编号如 `t22`）。 |
 | **`中断`** | 中断目标面板当前这一轮执行（`hc interrupt`），不杀进程。 |
 | **`结束`** | 强制终止目标面板进程（`hc kill`）。 |
 
-#### 3. 典型 3 步联动示例（面板 A 调面板 B 干活并自动回收结果）
+#### 3. `Hosts` 标签页主机改名（按永久 `core.id` 持久化）
+- 很多节点默认上报的 `hostname` 都是 `localhost`。切到 **`Hosts`** 标签页后，每张主机卡片右下角都会显示该节点永久 `core.id` 前缀（如 `id:fed5bab1`），点右上角 **`改名`** 即可直接改成易区分的名称（如 `gpu-node`、`hz1`）。
+- 改名通过 Raft 持久写入 `hosts` 表并永久绑定该 `core.id`：后续 `host sync`、重启或重新接入同 `core.id` 节点时，都会自动保留你设置的名称，不会被 `localhost` 覆盖。
+
+#### 4. 典型 3 步联动示例（面板 A 调面板 B 干活并自动回收结果）
 1. 在源面板 A 卡片上点 **`设为源`**（变为 `★ 当前源`），或点顶部 **`用当前聚焦面板为源`**；
 2. 在同节点或另一节点的目标面板 B 卡片上点 **`调用/回传`** → 填写子任务 → 保持勾选 **`☑ 自动回传源面板`** → 点 **`派发调用`**；
 3. 无需盯屏，底部 `跨面板调用记录` 实时追踪 `waiting` / `blocked` / `replied` 状态，B 完成后结果自动注入回面板 A。

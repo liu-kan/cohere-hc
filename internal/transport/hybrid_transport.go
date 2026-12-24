@@ -88,6 +88,14 @@ func (h *HybridTransport) SendTerminal(ctx context.Context, target HostTarget, r
 	return tr.SendTerminal(ctx, target, req)
 }
 
+func (h *HybridTransport) LabelTerminal(ctx context.Context, target HostTarget, addr string, labels map[string]string) error {
+	tr, err := h.pick(target)
+	if err != nil {
+		return err
+	}
+	return tr.LabelTerminal(ctx, target, addr, labels)
+}
+
 func (h *HybridTransport) SubscribeEvents(ctx context.Context, labelFilter map[string]string) (<-chan TerminalEvent, error) {
 	merged := make(chan TerminalEvent, 128)
 	var wg sync.WaitGroup

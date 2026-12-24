@@ -86,6 +86,47 @@ export function createModController(env = {}) {
     state.lastNotice = text ? { level, text } : null;
   }
 
+  async function renameHost(hostId, name) {
+    if (isChecking) return { ok: true, checking: true };
+    const trimmed = String(name || "").trim();
+    if (!trimmed) {
+      setNotice("error", "主机名称不能为空");
+      return { ok: false, error: "host name is required" };
+    }
+    const res = await client.sendAction("host.configure", { host_id: hostId, name: trimmed });
+    if (res.ok) {
+      if (state.selectedSource && state.selectedSource.host_id === hostId) {
+        state.selectedSource = { ...state.selectedSource, host_name: trimmed };
+      }
+      setNotice("success", `主机已改名为 ${trimmed}（已持久化绑定 core.id）`);
+      await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "修改主机名称失败");
+    }
+    return res;
+  }
+
+  async function renamePanel(hostId, terminal, name) {
+    if (isChecking) return { ok: true, checking: true };
+    const trimmed = String(name || "").trim();
+    const res = await client.sendAction("panel.rename", { host_id: hostId, terminal, name: trimmed });
+    if (res.ok) {
+      if (
+        state.selectedSource &&
+        state.selectedSource.host_id === hostId &&
+        state.selectedSource.address === terminal
+      ) {
+        state.selectedSource = { ...state.selectedSource, name: trimmed };
+      }
+      setNotice("success", trimmed ? `面板 ${terminal} 已改名为 ${trimmed}` : `面板 ${terminal} 已恢复默认名称`);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "修改面板名称失败");
+    }
+    return res;
+  }
+
   async function spawnPanel(req) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("panel.spawn", req);
@@ -318,6 +359,8 @@ export function createModController(env = {}) {
     bindHostAlias,
     setSourcePanel,
     setNotice,
+    renameHost,
+    renamePanel,
     spawnPanel,
     readPanel,
     sendPanel,

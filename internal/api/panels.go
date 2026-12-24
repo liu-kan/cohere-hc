@@ -176,12 +176,16 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 					oscState = ti.Status.State
 					oscMsg = ti.Status.Msg
 				}
+				displayName := strings.TrimSpace(ti.Labels["cohere.name"])
+				if displayName == "" {
+					displayName = ti.Name
+				}
 				panels = append(panels, domain.PanelInfo{
 					HostID:        host.ID,
 					HostName:      host.Name,
 					HCMachineName: host.HCMachineName,
 					Address:       ti.Address,
-					Name:          ti.Name,
+					Name:          displayName,
 					Title:         ti.Title,
 					State:         ti.State,
 					OSCState:      oscState,
@@ -282,6 +286,42 @@ func (c *Coordinator) SpawnPanel(ctx context.Context, req SpawnPanelRequest) (do
 		Argv:          argv,
 		Labels:        handle.Labels,
 		Online:        host.Online,
+	}, nil
+}
+
+// RenamePanel updates the display name of a live (unfinished) panel via herdr-core terminal.label ("cohere.name").
+func (c *Coordinator) RenamePanel(ctx context.Context, hostID, terminal, name string) (map[string]any, error) {
+	terminal = strings.TrimSpace(terminal)
+	if terminal == "" {
+		return nil, errors.New("terminal is required")
+	}
+	host, err := c.resolveHost(ctx, hostID)
+	if err != nil {
+		return nil, err
+	}
+	target := transport.TargetFromHost(host)
+	ti, err := c.Transport.GetTerminal(ctx, target, terminal)
+	if err != nil {
+		return nil, err
+	}
+	if ti.State == "finished" {
+		return nil, fmt.Errorf("panel %s is already finished and cannot be renamed", terminal)
+	}
+	trimmed := strings.TrimSpace(name)
+	if err := c.Transport.LabelTerminal(ctx, target, terminal, map[string]string{
+		"cohere.name": trimmed,
+	}); err != nil {
+		return nil, err
+	}
+	effectiveName := trimmed
+	if effectiveName == "" {
+		effectiveName = ti.Name
+	}
+	return map[string]any{
+		"host_id":   host.ID,
+		"host_name": host.Name,
+		"terminal":  ti.Address,
+		"name":      effectiveName,
 	}, nil
 }
 

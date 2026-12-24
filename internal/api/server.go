@@ -507,6 +507,7 @@ var agentAllowedActions = map[string]bool{
 	"goal.create":       true,
 	"plan.create":       true,
 	"panel.spawn":       true,
+	"panel.rename":      true,
 	"panel.read":        true,
 	"panel.send":        true,
 	"panel.handoff":     true,
@@ -590,7 +591,12 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("probe ssh host %s failed: %v", p.SSHTarget, err)})
 			return
 		}
-		name := p.Name
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			if existing, gErr := s.Coord.Store.GetHost(ctx, id.CoreID); gErr == nil && strings.TrimSpace(existing.Name) != "" {
+				name = existing.Name
+			}
+		}
 		if name == "" {
 			name = id.CoreName
 		}
@@ -653,8 +659,8 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		if p.Name != "" {
-			h.Name = p.Name
+		if trimmedName := strings.TrimSpace(p.Name); trimmedName != "" {
+			h.Name = trimmedName
 		}
 		if p.HCMachineName != "" {
 			h.HCMachineName = p.HCMachineName
@@ -701,7 +707,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		res := s.Coord.ApplyCmd(ctx, "host.upsert", req.CommandID, auth.Actor, h)
 		s.writeApply(w, req, res)
 		if res.Err == nil {
-			log.Printf("[host] added ssh host: id=%s name=%s target=%s ssh_port=%d", h.ID, h.Name, h.SSHTarget, h.SSHPort)
+			log.Printf("[host] configured host: id=%s name=%s transport=%s target=%s ssh_port=%d", h.ID, h.Name, h.TransportMode, h.SSHTarget, h.SSHPort)
 			s.Coord.Wake()
 		}
 		return
@@ -1103,6 +1109,44 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b, _ := json.Marshal(info)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.rename":
+		var p struct {
+			HostID   string `json:"host_id"`
+			Terminal string `json:"terminal"`
+			Name     string `json:"name"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.Terminal) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "terminal is required"})
+			return
+		}
+		if auth.Role == domain.RoleAgent {
+			host, hErr := s.Coord.resolveHost(ctx, p.HostID)
+			if hErr != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": hErr.Error()})
+				return
+			}
+			if ti, gErr := s.Coord.Transport.GetTerminal(ctx, transport.TargetFromHost(host), p.Terminal); gErr != nil || ti.Labels["cohere.panel"] != "1" {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error":  "agent_panel_scope_forbidden",
+					"detail": "agents may only rename cohere-managed sub-agent panels (label cohere.panel=1)",
+				})
+				return
+			}
+		}
+		out, err := s.Coord.RenamePanel(ctx, p.HostID, p.Terminal, p.Name)
+		if err != nil {
+			code := http.StatusBadGateway
+			if strings.Contains(err.Error(), "already finished") {
+				code = http.StatusConflict
+			}
+			writeJSON(w, code, map[string]any{"error": err.Error()})
+			return
+		}
+		log.Printf("[panel] renamed host=%v terminal=%v name=%q by=%s", out["host_id"], out["terminal"], out["name"], auth.Actor)
+		b, _ := json.Marshal(out)
 		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
 		return
 

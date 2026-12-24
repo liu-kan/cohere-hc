@@ -377,3 +377,149 @@ func TestClusterPanelCallFailoverAutoReply(t *testing.T) {
 		t.Fatalf("expected b2 to auto-reply after failover, got %+v", got)
 	}
 }
+
+func TestHostRenamePersistenceAndPanelRename(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "cohere.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	mt := transport.NewMockTransport()
+	// Both hosts report "localhost" as their raw hc core name.
+	localID := transport.HostIdentity{CoreID: "core-local", CoreName: "localhost", Online: true}
+	remoteID := transport.HostIdentity{CoreID: "core-remote", CoreName: "localhost", Online: true}
+	mt.AddHost(localID, "")
+	mt.Hosts[""] = localID
+	mt.AddHost(remoteID, "ssh-remote")
+	mt.Hosts["u@100.64.0.99"] = remoteID
+
+	coord := api.NewCoordinator(st, mt, dir)
+	tokens := api.ServerTokens{HumanToken: "h-tok", AgentToken: "a-tok", ClusterSecret: "c-sec"}
+	srv := httptest.NewServer(api.NewServer(coord, tokens).Handler())
+	defer srv.Close()
+
+	human := api.NewClient(api.ClientConfig{CoordinatorURL: srv.URL, Token: "h-tok", Role: domain.RoleHuman, ActorName: "alice"})
+	agent := api.NewClient(api.ClientConfig{CoordinatorURL: srv.URL, Token: "a-tok", Role: domain.RoleAgent, ActorName: "bot"})
+
+	// 1. Initial sync & SSH host add both default to "localhost".
+	if _, err := coord.SyncHosts(ctx); err != nil {
+		t.Fatalf("initial SyncHosts: %v", err)
+	}
+	if _, err := human.Command(ctx, "add-remote-1", "host.add_ssh", map[string]any{
+		"ssh_target": "u@100.64.0.99",
+	}); err != nil {
+		t.Fatalf("initial host.add_ssh: %v", err)
+	}
+
+	// 2. Rename both hosts via host.configure.
+	if _, err := human.Command(ctx, "ren-local", "host.configure", map[string]any{
+		"host_id": "core-local", "name": "gpu-node",
+	}); err != nil {
+		t.Fatalf("rename local host: %v", err)
+	}
+	if _, err := human.Command(ctx, "ren-remote", "host.configure", map[string]any{
+		"host_id": "core-remote", "name": "hz1-worker",
+	}); err != nil {
+		t.Fatalf("rename remote host: %v", err)
+	}
+
+	// 3. Re-sync and re-add SSH host without explicit name -> custom names MUST persist!
+	if _, err := coord.SyncHosts(ctx); err != nil {
+		t.Fatalf("second SyncHosts: %v", err)
+	}
+	if _, err := human.Command(ctx, "add-remote-2", "host.add_ssh", map[string]any{
+		"ssh_target": "u@100.64.0.99",
+	}); err != nil {
+		t.Fatalf("re-add ssh host: %v", err)
+	}
+
+	hLocal, err := st.GetHost(ctx, "core-local")
+	if err != nil || hLocal.Name != "gpu-node" {
+		t.Fatalf("expected core-local name to persist as gpu-node, got %+v err=%v", hLocal, err)
+	}
+	hRemote, err := st.GetHost(ctx, "core-remote")
+	if err != nil || hRemote.Name != "hz1-worker" {
+		t.Fatalf("expected core-remote name to persist as hz1-worker, got %+v err=%v", hRemote, err)
+	}
+
+	// 4. Spawn an unnamed panel on core-local -> rename at runtime -> clear -> reject finished.
+	spResp, err := human.Command(ctx, "sp-unnamed", "panel.spawn", api.SpawnPanelRequest{
+		HostID: "core-local", Argv: []string{"claude"},
+	})
+	if err != nil {
+		t.Fatalf("spawn unnamed panel: %v", err)
+	}
+	var sp domain.PanelInfo
+	_ = json.Unmarshal(spResp.Result, &sp)
+	if sp.HostName != "gpu-node" || sp.Name != "" {
+		t.Fatalf("unexpected initial unnamed panel: %+v", sp)
+	}
+
+	// Non-cohere user terminal cannot be renamed by agent role.
+	userShell, err := mt.RunTerminal(ctx, transport.HostTarget{HostID: "core-local"}, transport.RunTerminalReq{
+		Argv: []string{"zsh"},
+	})
+	if err != nil {
+		t.Fatalf("run user shell: %v", err)
+	}
+	if _, err := agent.Command(ctx, "agent-ren-user", "panel.rename", map[string]any{
+		"host_id": "core-local", "terminal": userShell.Address, "name": "hijacked",
+	}); err == nil || !strings.Contains(err.Error(), "agent_panel_scope_forbidden") {
+		t.Fatalf("expected agent_panel_scope_forbidden, got: %v", err)
+	}
+
+	// Human (and agent for cohere.panel=1) can rename live panel.
+	if _, err := human.Command(ctx, "ren-panel-1", "panel.rename", map[string]any{
+		"host_id": "core-local", "terminal": sp.Address, "name": "bench-reviewer",
+	}); err != nil {
+		t.Fatalf("panel.rename: %v", err)
+	}
+	listed, err := human.Panels(ctx, "core-local", false)
+	if err != nil {
+		t.Fatalf("list panels: %v", err)
+	}
+	var found *domain.PanelInfo
+	for i := range listed.Panels {
+		if listed.Panels[i].Address == sp.Address {
+			found = &listed.Panels[i]
+			break
+		}
+	}
+	if found == nil || found.Name != "bench-reviewer" || found.HostName != "gpu-node" {
+		t.Fatalf("expected renamed panel bench-reviewer on gpu-node, got %+v", found)
+	}
+
+	// Agent can rename cohere.panel=1 panel.
+	if _, err := agent.Command(ctx, "agent-ren-sub", "panel.rename", map[string]any{
+		"host_id": "core-local", "terminal": sp.Address, "name": "sub-renamed",
+	}); err != nil {
+		t.Fatalf("agent rename cohere.panel=1 failed: %v", err)
+	}
+
+	// Clearing name reverts override.
+	if _, err := human.Command(ctx, "ren-panel-clear", "panel.rename", map[string]any{
+		"host_id": "core-local", "terminal": sp.Address, "name": "",
+	}); err != nil {
+		t.Fatalf("panel.rename clear: %v", err)
+	}
+	listed2, err := human.Panels(ctx, "core-local", false)
+	if err != nil {
+		t.Fatalf("list panels after clear: %v", err)
+	}
+	for _, p := range listed2.Panels {
+		if p.Address == sp.Address && p.Name != "" {
+			t.Fatalf("expected cleared panel name, got %q", p.Name)
+		}
+	}
+
+	// Finished panel cannot be renamed.
+	mt.FinishTerminal("core-local", sp.Address, 0, "exited")
+	if _, err := human.Command(ctx, "ren-panel-finished", "panel.rename", map[string]any{
+		"host_id": "core-local", "terminal": sp.Address, "name": "too-late",
+	}); err == nil || !strings.Contains(err.Error(), "already finished") {
+		t.Fatalf("expected error renaming finished panel, got: %v", err)
+	}
+}

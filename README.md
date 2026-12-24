@@ -157,8 +157,9 @@ cohere-hc panel ls
 # Spawn an interactive agent panel on a remote node (optional --space surfaces it in herdr-app)
 cohere-hc panel spawn --host "$CORE_B" --name trainer --cwd /srv/exp -- claude
 
-# Read recent output, send a message (only when idle), or hand off context between panels
+# Read recent output, rename a live panel, send a message (only when idle), or hand off context between panels
 cohere-hc panel read --host "$CORE_B" --terminal t1 --lines 80
+cohere-hc panel rename --host "$CORE_B" --terminal t1 --name "gpu-benchmark"
 cohere-hc panel send --host "$CORE_B" --terminal t1 --if idle --text "Check GPU memory"
 cohere-hc panel handoff --from-host "$CORE_A" --from t1 --to-host "$CORE_B" --to t1 --note "Profile this bottleneck"
 
@@ -184,8 +185,23 @@ cohere-hc skill install --target all
 # 3. Optional: generate a scoped role="agent" client config (0600) for autonomous agent panels
 #    (permits panel spawn/read/send/handoff/call, forbids --force bypass, forbids killing non-cohere shells,
 #    and strictly preserves 403 agent_role_forbidden on human approval gates!)
-cohere-hc coord write-agent-config --dest ~/.config/cohere-hc/agent.json
+#    Use --actor agent-<host-name> (e.g. agent-gpu, agent-hz1) so Mod cards and audit logs identify the origin host.
+cohere-hc coord write-agent-config --actor agent-gpu --dest ~/.config/cohere-hc/agent.json
 ```
+
+#### Which Nodes Need `tokens.json` vs `client.json`?
+
+`cohere-hc coord serve` itself **never reads `client.json`** (it only reads `~/.local/state/cohere-hc/tokens.json`). Only machines that actively run CLI / Herdr Mod / autonomous agent subcommands need `client.json` (or `COHERE_HC_CLIENT_CONFIG`):
+
+| Role | `tokens.json` | `~/.config/cohere-hc/client.json` | Recommended `role` & `actor_name` |
+| --- | --- | --- | --- |
+| Desktop (`herdr-app` / operator CLI) | Not needed | **Required** | `role: "human"`, `actor_name: "mac-operator"` (or your name), with `human_token` + `cluster_secret` |
+| Autonomous-agent `herdr-core` node (agents call `cohere-hc panel ...`) | Not needed | **Required** (or `agent.json` via `COHERE_HC_CLIENT_CONFIG`) | `role: "agent"`, `actor_name: "agent-<host-name>"` (e.g. `agent-gpu`, `agent-hz1`), with `agent_token` only (**omit `cluster_secret`**) |
+| Coordinator node (Leader / Voter) | **Required** (shared across cluster) | Optional (only if running admin CLI locally on that server) | `role: "human"`, `actor_name: "coord-<node-id>"` (via `--write-client-config`) |
+| Pure Witness node (NAS / small VPS) | **Required** (shared across cluster) | **Not needed** | — |
+| Passive `herdr-core` worker node (SSH-driven only) | **Not needed** | **Not needed** | — |
+
+> **Why `agent-<host-name>`?** `actor_name` is sent via `X-Cohere-Actor` and recorded as `cohere.created_by` on spawned panels (`t5 · by agent-gpu`), in `panel_calls.created_by`, and in SQLite audit events. Matching each node's custom host name makes cross-node provenance immediately readable without affecting routing (`core.id`) or auth (`token`).
 
 Configure desktop/CLI clients (`~/.config/cohere-hc/client.json`, mode `0600`) with all coordinator endpoints for automatic Leader discovery & failover:
 
@@ -200,6 +216,21 @@ Configure desktop/CLI clients (`~/.config/cohere-hc/client.json`, mode `0600`) w
   "cluster_secret": "chc_c_...",
   "role": "human",
   "actor_name": "alice"
+}
+```
+
+Example scoped config for an autonomous-agent `herdr-core` node (`~/.config/cohere-hc/client.json`, mode `0600`, using `agent_token` and omitting `cluster_secret`):
+
+```json
+{
+  "coordinator_urls": [
+    "http://100.64.0.1:7420",
+    "http://100.64.0.2:7420",
+    "http://100.64.0.3:7420"
+  ],
+  "token": "chc_a_REPLACE_WITH_AGENT_TOKEN",
+  "role": "agent",
+  "actor_name": "agent-gpu"
 }
 ```
 

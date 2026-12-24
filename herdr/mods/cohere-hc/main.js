@@ -69,6 +69,12 @@ export default class CohereHCMod extends View {
     this.composerTextState = TextareaState.new({ placeholder: "Type instruction or sub-task prompt...", rows: 3 });
     this.composerResultFileState = InputState.new({ placeholder: "optional result file on target host" });
 
+    // Inline rename states for Hosts & live Panels (created once in init, released in close).
+    this.renamingHostId = null;
+    this.renameHostState = InputState.new({ placeholder: "输入新主机名称 (如 gpu-node)" });
+    this.renamingPanelKey = null;
+    this.renamePanelState = InputState.new({ placeholder: "输入面板名称 (留空恢复默认)" });
+
     // Expanded screen previews: Set of `${host_id}:${address}`
     this.expandedPreviews = new Set();
 
@@ -123,6 +129,8 @@ export default class CohereHCMod extends View {
     this.spawnPromptState?.release();
     this.composerTextState?.release();
     this.composerResultFileState?.release();
+    this.renameHostState?.release();
+    this.renamePanelState?.release();
   }
 
   syncLocalHostBindings(cx) {
@@ -828,6 +836,7 @@ export default class CohereHCMod extends View {
     for (const p of vm.panels) {
       const key = `${p.host_id}:${p.address}`;
       const isSrc = vm.selectedSource && vm.selectedSource.host_id === p.host_id && vm.selectedSource.address === p.address;
+      const isRenamingPanel = this.renamingPanelKey === key && p.state !== "finished";
       const preview = vm.panelPreviews[key];
       const showPreview = this.expandedPreviews.has(key);
       const stWord = p.osc_state || p.state || "live";
@@ -938,7 +947,55 @@ export default class CohereHCMod extends View {
                 `p-read-${key}`,
                 showPreview ? "收起预览" : "预览",
                 (_e, cx) => {
-                  if (showPreview) {
+                  if (isRenamingPanel) {
+        card.child(
+          h_flex()
+            .w_full()
+            .gap(4)
+            .items_center()
+            .child(
+              Input.new(this.renamePanelState)
+                .flex_1()
+                .min_w_0()
+                .px(8)
+                .py(4)
+                .rounded(5)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.input)
+                .text_size(12)
+                .text_color(t.foreground)
+            )
+            .child(
+              this.pillButton(
+                t,
+                `p-rename-save-${key}`,
+                "保存",
+                (_e, cx) => {
+                  const nextName = this.renamePanelState.value().trim();
+                  this.renamePanelState.blur();
+                  cx.spawn(async (cx) => {
+                    const res = await this.ctrl.renamePanel(p.host_id, p.address, nextName);
+                    if (res?.ok) {
+                      this.renamingPanelKey = null;
+                    }
+                    cx.notify();
+                  });
+                },
+                { primary: true, disabled: !vm.writesEnabled }
+              )
+            )
+            .child(
+              this.pillButton(t, `p-rename-cancel-${key}`, "取消", (_e, cx) => {
+                this.renamePanelState.blur();
+                this.renamingPanelKey = null;
+                cx.notify();
+              })
+            )
+        );
+      }
+
+      if (showPreview) {
                     this.expandedPreviews.delete(key);
                     cx.notify();
                     return;
@@ -990,6 +1047,27 @@ export default class CohereHCMod extends View {
                 )
               )
             )
+            .when(p.state !== "finished", (row) =>
+              row.child(
+                this.pillButton(
+                  t,
+                  `p-rename-${key}`,
+                  isRenamingPanel ? "收起改名" : "改名",
+                  (_e, cx) => {
+                    if (isRenamingPanel) {
+                      this.renamePanelState.blur();
+                      this.renamingPanelKey = null;
+                    } else {
+                      this.renamingPanelKey = key;
+                      this.renamePanelState.set_value(p.name || "");
+                      this.renamePanelState.focus();
+                    }
+                    cx.notify();
+                  },
+                  { active: isRenamingPanel, disabled: !vm.writesEnabled }
+                )
+              )
+            )
             .child(
               this.pillButton(
                 t,
@@ -1031,6 +1109,54 @@ export default class CohereHCMod extends View {
               )
             )
         );
+
+      if (isRenamingPanel) {
+        card.child(
+          h_flex()
+            .w_full()
+            .gap(4)
+            .items_center()
+            .child(
+              Input.new(this.renamePanelState)
+                .flex_1()
+                .min_w_0()
+                .px(8)
+                .py(4)
+                .rounded(5)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.input)
+                .text_size(12)
+                .text_color(t.foreground)
+            )
+            .child(
+              this.pillButton(
+                t,
+                `p-rename-save-${key}`,
+                "保存",
+                (_e, cx) => {
+                  const nextName = this.renamePanelState.value().trim();
+                  this.renamePanelState.blur();
+                  cx.spawn(async (cx) => {
+                    const res = await this.ctrl.renamePanel(p.host_id, p.address, nextName);
+                    if (res?.ok) {
+                      this.renamingPanelKey = null;
+                    }
+                    cx.notify();
+                  });
+                },
+                { primary: true, disabled: !vm.writesEnabled }
+              )
+            )
+            .child(
+              this.pillButton(t, `p-rename-cancel-${key}`, "取消", (_e, cx) => {
+                this.renamePanelState.blur();
+                this.renamingPanelKey = null;
+                cx.notify();
+              })
+            )
+        );
+      }
 
       if (showPreview) {
         const text = preview?.text ? preview.text.slice(-1600) : "(加载中或屏幕为空...)";
@@ -1227,30 +1353,118 @@ export default class CohereHCMod extends View {
     if (vm.hosts.length === 0) {
       return [div().p(10).text_size(12).text_color(t.muted).child("暂无已注册节点。")];
     }
-    return vm.hosts.map((h) =>
-      v_flex()
+    return vm.hosts.map((h) => {
+      const isRenaming = this.renamingHostId === h.id;
+      const shortId = (h.id || "").slice(0, 8);
+      const sshDetail = h.ssh_target
+        ? ` · ${h.ssh_target}${h.ssh_port ? `:${h.ssh_port}` : ""}`
+        : "";
+      return v_flex()
         .w_full()
         .p(8)
-        .gap(4)
+        .gap(6)
         .rounded(6)
         .bg(t.surface)
         .border_1()
-        .border_color(t.border)
+        .border_color(isRenaming ? t.accent : t.border)
         .child(
           h_flex()
             .w_full()
+            .items_center()
             .justify_between()
-            .child(div().text_size(12).font_semibold().text_color(t.foreground).child(h.name || h.id))
-            .child(div().text_size(10).text_color(h.online ? t.done : t.blocked).child(h.online ? "online" : "offline"))
+            .gap(6)
+            .child(
+              div()
+                .flex_1()
+                .min_w_0()
+                .text_size(12)
+                .font_semibold()
+                .text_color(t.foreground)
+                .truncate()
+                .child(h.name || h.id)
+            )
+            .child(
+              h_flex()
+                .items_center()
+                .gap(6)
+                .flex_shrink_0()
+                .child(div().text_size(10).text_color(h.online ? t.done : t.blocked).child(h.online ? "online" : "offline"))
+                .child(
+                  this.pillButton(
+                    t,
+                    `host-rename-btn-${h.id}`,
+                    isRenaming ? "收起" : "改名",
+                    (_e, cx) => {
+                      if (isRenaming) {
+                        this.renameHostState.blur();
+                        this.renamingHostId = null;
+                      } else {
+                        this.renamingHostId = h.id;
+                        this.renameHostState.set_value(h.name || "");
+                        this.renameHostState.focus();
+                      }
+                      cx.notify();
+                    },
+                    { active: isRenaming, disabled: !vm.writesEnabled }
+                  )
+                )
+            )
         )
         .child(
           div()
             .text_size(11)
             .text_color(t.muted)
             .truncate()
-            .child(`${h.transport_mode || "local_hc"} · slots ${h.used_resources?.slots || 0}/${h.total_resources?.slots || 0}${h.ssh_target ? ` · ${h.ssh_target}` : ""}`)
+            .child(`${h.transport_mode || "local_hc"} · slots ${h.used_resources?.slots || 0}/${h.total_resources?.slots || 0}${sshDetail}${shortId ? ` · id:${shortId}` : ""}`)
         )
-    );
+        .when(isRenaming, (card) =>
+          card.child(
+            h_flex()
+              .w_full()
+              .gap(4)
+              .items_center()
+              .child(
+                Input.new(this.renameHostState)
+                  .flex_1()
+                  .min_w_0()
+                  .px(8)
+                  .py(4)
+                  .rounded(5)
+                  .bg(t.background)
+                  .border_1()
+                  .border_color(t.input)
+                  .text_size(12)
+                  .text_color(t.foreground)
+              )
+              .child(
+                this.pillButton(
+                  t,
+                  `host-rename-save-${h.id}`,
+                  "保存",
+                  (_e, cx) => {
+                    const nextName = this.renameHostState.value().trim();
+                    this.renameHostState.blur();
+                    cx.spawn(async (cx) => {
+                      const res = await this.ctrl.renameHost(h.id, nextName);
+                      if (res?.ok) {
+                        this.renamingHostId = null;
+                      }
+                      cx.notify();
+                    });
+                  },
+                  { primary: true, disabled: !vm.writesEnabled }
+                )
+              )
+              .child(
+                this.pillButton(t, `host-rename-cancel-${h.id}`, "取消", (_e, cx) => {
+                  this.renameHostState.blur();
+                  this.renamingHostId = null;
+                  cx.notify();
+                })
+              )
+          )
+        );
+    });
   }
 
   renderArtifactsTab(t, vm) {

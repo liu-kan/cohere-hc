@@ -107,9 +107,14 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 	if id, err := c.Transport.ProbeHost(ctx, transport.HostTarget{TransportMode: "local_hc"}); err == nil && id.CoreID != "" {
 		c.LocalCoreID = id.CoreID
 		existing, gErr := c.Store.GetHost(ctx, id.CoreID)
+		cst := c.Applier.Status()
+		hostName := id.CoreName
+		if (hostName == "" || hostName == "localhost") && cst.NodeID != "" && cst.NodeID != "local" {
+			hostName = cst.NodeID
+		}
 		h := domain.Host{
 			ID:                      id.CoreID,
-			Name:                    id.CoreName,
+			Name:                    hostName,
 			HCMachineName:           "",
 			TransportMode:           "local_hc",
 			Generation:              id.Generation,
@@ -123,6 +128,9 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 			LastSeenAt:              time.Now().UTC(),
 		}
 		if gErr == nil {
+			if existing.Name != "" {
+				h.Name = existing.Name
+			}
 			h.TotalResources = existing.TotalResources
 			h.UsedResources = existing.UsedResources
 			h.AvailableTools = existing.AvailableTools
@@ -130,7 +138,6 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 			h.SSHPort = existing.SSHPort
 		}
 		// Inherit this coordinator's announced SSH port if set in cluster_peers / status.
-		cst := c.Applier.Status()
 		for _, p := range cst.Peers {
 			if p.NodeID == cst.NodeID && p.SSHPort > 0 {
 				h.SSHPort = p.SSHPort
@@ -165,11 +172,15 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 				h.Name = m.Name
 			}
 			if gErr == nil {
+				if existing.Name != "" {
+					h.Name = existing.Name
+				}
 				h.TotalResources = existing.TotalResources
 				h.UsedResources = existing.UsedResources
 				h.AvailableTools = existing.AvailableTools
 				h.AllowedModels = existing.AllowedModels
 				h.Generation = existing.Generation
+				h.SSHPort = existing.SSHPort
 			}
 			_ = c.ApplyCmd(ctx, "host.upsert", "", "system", h)
 		}

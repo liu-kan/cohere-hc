@@ -193,6 +193,7 @@ type NodeTransport interface {
 	GetTerminal(ctx context.Context, target HostTarget, addr string) (TerminalInfo, error)
 	ReadTerminal(ctx context.Context, target HostTarget, addr string, lines int) (ReadTerminalResult, error)
 	SendTerminal(ctx context.Context, target HostTarget, req SendTerminalReq) (SendTerminalResult, error)
+	LabelTerminal(ctx context.Context, target HostTarget, addr string, labels map[string]string) error
 	SubscribeEvents(ctx context.Context, labelFilter map[string]string) (<-chan TerminalEvent, error)
 	InterruptTerminal(ctx context.Context, target HostTarget, addr string) error
 	KillTerminal(ctx context.Context, target HostTarget, addr string) error

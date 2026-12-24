@@ -93,12 +93,16 @@ func (m *MockTransport) SetOffline(hostID string, offline bool) {
 func (m *MockTransport) ProbeHost(_ context.Context, target HostTarget) (HostIdentity, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.Offline[target.HostID] {
-		return HostIdentity{}, fmt.Errorf("host %s unreachable", target.HostID)
+	key := target.HostID
+	if key == "" && target.SSHTarget != "" {
+		key = target.SSHTarget
 	}
-	h, ok := m.Hosts[target.HostID]
+	if m.Offline[key] {
+		return HostIdentity{}, fmt.Errorf("host %s unreachable", key)
+	}
+	h, ok := m.Hosts[key]
 	if !ok {
-		return HostIdentity{}, fmt.Errorf("host %s not found", target.HostID)
+		return HostIdentity{}, fmt.Errorf("host %s not found", key)
 	}
 	return h, nil
 }
@@ -323,6 +327,29 @@ func (m *MockTransport) SendTerminal(_ context.Context, target HostTarget, req S
 		Status:  curStatus,
 		Turn:    ti.Turn,
 	}, nil
+}
+
+func (m *MockTransport) LabelTerminal(_ context.Context, target HostTarget, addr string, labels map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Offline[target.HostID] {
+		return fmt.Errorf("host %s offline", target.HostID)
+	}
+	if m.Terminals[target.HostID] == nil || m.Terminals[target.HostID][addr] == nil {
+		return fmt.Errorf("terminal %s not found on %s", addr, target.HostID)
+	}
+	ti := m.Terminals[target.HostID][addr]
+	if ti.Labels == nil {
+		ti.Labels = make(map[string]string)
+	}
+	for k, v := range labels {
+		if v == "" {
+			delete(ti.Labels, k)
+		} else {
+			ti.Labels[k] = v
+		}
+	}
+	return nil
 }
 
 func labelsMatch(have, want map[string]string) bool {
