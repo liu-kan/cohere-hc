@@ -646,3 +646,40 @@ func TestClientEndpointCacheFailoverAndGracefulLeaderExit(t *testing.T) {
 		t.Fatalf("expected fresh single-seed client to fail over cleanly to leader b2, got status=%+v err=%v", lastEv.ClusterStatus, lastErr)
 	}
 }
+
+func TestListPanelsPrefersForegroundLiveCwd(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "cohere.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	mt := transport.NewMockTransport()
+	mt.AddHost(transport.HostIdentity{CoreID: "core-a", CoreName: "gpu.pve", Online: true}, "")
+	coord := api.NewCoordinator(st, mt, dir)
+	if err := st.UpsertHost(ctx, domain.Host{ID: "core-a", Name: "gpu.pve", TransportMode: "local_hc", Online: true, TotalResources: domain.ResourceSpec{Slots: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	h, err := mt.RunTerminal(ctx, transport.HostTarget{HostID: "core-a"}, transport.RunTerminalReq{
+		Argv: []string{"bash"}, Cwd: "/mnt/leil-ec/data/workspace/src/loomr",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate user running `cd /mnt/leil-ec/data/workspace/src/cohere-hc && agy` inside the shell.
+	mt.Terminals["core-a"][h.Address].Foreground = &transport.TerminalForeground{
+		Name: "agy",
+		PID:  4242,
+		Cwd:  "/mnt/leil-ec/data/workspace/src/cohere-hc",
+	}
+
+	listed, err := coord.ListPanels(ctx, "core-a", false)
+	if err != nil {
+		t.Fatalf("ListPanels: %v", err)
+	}
+	if len(listed.Panels) != 1 || listed.Panels[0].Cwd != "/mnt/leil-ec/data/workspace/src/cohere-hc" {
+		t.Fatalf("expected live foreground cwd, got %+v", listed.Panels)
+	}
+}

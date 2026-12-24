@@ -92,23 +92,41 @@ type OSCStatus struct {
 	Progress *int   `json:"progress,omitempty"`
 }
 
+// TerminalForeground mirrors hc's foreground process snapshot (including live cwd after `cd`).
+type TerminalForeground struct {
+	Name string   `json:"name,omitempty"`
+	PID  int      `json:"pid,omitempty"`
+	Cwd  string   `json:"cwd,omitempty"`
+	Argv []string `json:"argv,omitempty"`
+}
+
 // TerminalInfo represents full terminal state from hc terminal.list / terminal.get.
 type TerminalInfo struct {
-	Address    string            `json:"address"`
-	Name       string            `json:"name,omitempty"`
-	Title      string            `json:"title,omitempty"`
-	Template   string            `json:"template,omitempty"`
-	Parent     string            `json:"parent,omitempty"`
-	Labels     map[string]string `json:"labels"`
-	State      string            `json:"state"` // live, finished
-	ExitCode   *int              `json:"exit_code,omitempty"`
-	Reason     string            `json:"reason,omitempty"`
-	Status     *OSCStatus        `json:"status,omitempty"`
-	Turn       uint64            `json:"turn,omitempty"`
-	PID        *int              `json:"pid,omitempty"`
-	Cwd        string            `json:"cwd"`
-	Argv       []string          `json:"argv"`
-	FinishedMS *uint64           `json:"finished_ms,omitempty"`
+	Address    string              `json:"address"`
+	Name       string              `json:"name,omitempty"`
+	Title      string              `json:"title,omitempty"`
+	Template   string              `json:"template,omitempty"`
+	Parent     string              `json:"parent,omitempty"`
+	Labels     map[string]string   `json:"labels"`
+	State      string              `json:"state"` // live, finished
+	ExitCode   *int                `json:"exit_code,omitempty"`
+	Reason     string              `json:"reason,omitempty"`
+	Status     *OSCStatus          `json:"status,omitempty"`
+	Turn       uint64              `json:"turn,omitempty"`
+	PID        *int                `json:"pid,omitempty"`
+	Cwd        string              `json:"cwd"`
+	Foreground *TerminalForeground `json:"foreground,omitempty"`
+	Argv       []string            `json:"argv"`
+	FinishedMS *uint64             `json:"finished_ms,omitempty"`
+}
+
+// LiveCwd returns the foreground process's current working directory when available,
+// falling back to the terminal's initial launch cwd.
+func (t TerminalInfo) LiveCwd() string {
+	if t.Foreground != nil && t.Foreground.Cwd != "" {
+		return t.Foreground.Cwd
+	}
+	return t.Cwd
 }
 
 // ReadTerminalResult holds text returned by hc terminal.read.

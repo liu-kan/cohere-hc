@@ -191,7 +191,7 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 					OSCState:      oscState,
 					OSCMessage:    oscMsg,
 					Turn:          ti.Turn,
-					Cwd:           ti.Cwd,
+					Cwd:           ti.LiveCwd(),
 					Argv:          ti.Argv,
 					Labels:        ti.Labels,
 					Parent:        ti.Parent,
@@ -354,6 +354,7 @@ func (c *Coordinator) ReadPanel(ctx context.Context, hostID, terminal string, li
 	if ti, gErr := c.Transport.GetTerminal(ctx, target, terminal); gErr == nil {
 		out["state"] = ti.State
 		out["turn"] = ti.Turn
+		out["cwd"] = ti.LiveCwd()
 		if ti.Status != nil {
 			out["osc_state"] = ti.Status.State
 			out["osc_message"] = ti.Status.Msg

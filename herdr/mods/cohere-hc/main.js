@@ -870,6 +870,13 @@ export default class CohereHCMod extends View {
       );
     }
 
+    const livePaneCwd = new Map();
+    for (const pane of panes() || []) {
+      if (pane.terminal && pane.cwd) {
+        livePaneCwd.set(pane.terminal, pane.cwd);
+      }
+    }
+
     for (const group of vm.panelGroups || []) {
       const isCollapsed = this.collapsedPanelGroups.has(group.id);
       const isUrgent = group.id === "needs_attention";
@@ -935,7 +942,7 @@ export default class CohereHCMod extends View {
       if (isCollapsed) continue;
 
       for (const p of group.panels) {
-        items.push(this.renderPanelCard(t, vm, p));
+        items.push(this.renderPanelCard(t, vm, p, livePaneCwd));
       }
     }
 
@@ -1029,7 +1036,7 @@ export default class CohereHCMod extends View {
     return items;
   }
 
-  renderPanelCard(t, vm, p) {
+  renderPanelCard(t, vm, p, livePaneCwd = null) {
     const key = `${p.host_id}:${p.address}`;
     const isSrc = vm.selectedSource && vm.selectedSource.host_id === p.host_id && vm.selectedSource.address === p.address;
     const isRenamingPanel = this.renamingPanelKey === key && p.state !== "finished";
@@ -1037,6 +1044,16 @@ export default class CohereHCMod extends View {
     const showPreview = this.expandedPreviews.has(key);
     const stWord = p.osc_state || p.state || "live";
     const isUrgent = p.osc_state === "blocked" || p.osc_state === "error";
+    let displayCwd = p.cwd || "";
+    if (livePaneCwd && livePaneCwd.size > 0) {
+      const alias = this.ctrl.state.hostBindings[p.host_id];
+      if (alias !== undefined) {
+        const qualified = alias ? `${alias}/${p.address}` : p.address;
+        if (livePaneCwd.has(qualified)) {
+          displayCwd = livePaneCwd.get(qualified);
+        }
+      }
+    }
 
     const card = v_flex()
       .w_full()
@@ -1100,7 +1117,7 @@ export default class CohereHCMod extends View {
                     : p.address
               )
           )
-          .when(p.cwd, (row) =>
+          .when(displayCwd, (row) =>
             row.child(
               div()
                 .flex_1()
@@ -1111,7 +1128,7 @@ export default class CohereHCMod extends View {
                 .text_right()
                 .text_size(11)
                 .text_color(t.muted)
-                .child(p.cwd)
+                .child(displayCwd)
             )
           )
       )
