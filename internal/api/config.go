@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/liu-kan/cohere-hc/internal/domain"
 )
@@ -49,16 +50,38 @@ type ServerTokens struct {
 }
 
 // CoordConfig holds optional file-based coordinator settings (<state-dir>/coord.json).
-// CLI flags take precedence over CoordConfig; within a Raft cluster, a later-started node overrides
-// ONLY the matching named parameters it explicitly configures.
+// CLI flags take precedence over matching file settings. Raft timeouts apply
+// to this process. RTT policy overrides are shared with the cluster.
 type CoordConfig struct {
-	LTTorrMS    *int64 `json:"lt_torr,omitempty"`       // ms (default 50)
-	LTTimes     *int   `json:"lt_times,omitempty"`      // consecutive rounds (default 2)
-	LTTimeout   string `json:"lt_timeout,omitempty"`    // duration string e.g. "60s"
-	LTTimeoutMS *int64 `json:"lt_timeout_ms,omitempty"` // optional ms form
-	SSHBinary   string `json:"ssh_bin,omitempty"`
-	SSHPort     *int   `json:"ssh_port,omitempty"` // announced local SSH port (1..65535)
-	Transport   string `json:"transport,omitempty"`
+	LTTorrMS            *int64            `json:"lt_torr,omitempty"`       // ms (default 50)
+	LTTimes             *int              `json:"lt_times,omitempty"`      // consecutive rounds (default 2)
+	LTTimeout           string            `json:"lt_timeout,omitempty"`    // duration string e.g. "60s"
+	LTTimeoutMS         *int64            `json:"lt_timeout_ms,omitempty"` // optional ms form
+	SSHBinary           string            `json:"ssh_bin,omitempty"`
+	SSHPort             *int              `json:"ssh_port,omitempty"` // announced local SSH port (1..65535)
+	Transport           string            `json:"transport,omitempty"`
+	RaftCommitTimeout   coordRaftDuration `json:"raft_commit_timeout"`
+	RaftElectionTimeout coordRaftDuration `json:"raft_election_timeout"`
+}
+
+type coordRaftDuration struct {
+	time.Duration
+}
+
+func (d *coordRaftDuration) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return err
+	}
+	if duration <= 0 {
+		return fmt.Errorf("Raft duration must be positive, got %q", value)
+	}
+	d.Duration = duration
+	return nil
 }
 
 // LoadCoordConfig reads a coordinator JSON config file if present.

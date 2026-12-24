@@ -446,6 +446,8 @@ func cmdCoord(args []string) error {
 				StateDir:       *stateDir,
 				Bootstrap:      *bootstrap,
 				Witness:        *witness,
+				CommitTimeout:  coordCfg.RaftCommitTimeout.Duration,
+				ElectionTimout: coordCfg.RaftElectionTimeout.Duration,
 				RTTPolicyPatch: patchPtr,
 			})
 			if err != nil {

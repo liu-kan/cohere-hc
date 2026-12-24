@@ -104,6 +104,11 @@ func (s *SingleApplier) Status() domain.ClusterStatus {
 	}
 }
 
+const (
+	defaultRaftCommitTimeout   = time.Second
+	defaultRaftElectionTimeout = 1500 * time.Millisecond
+)
+
 // RaftConfig configures an embedded Raft coordinator node.
 type RaftConfig struct {
 	NodeID            string
@@ -115,7 +120,8 @@ type RaftConfig struct {
 	Bootstrap         bool
 	Witness           bool
 	ApplyTimeout      time.Duration
-	ElectionTimout    time.Duration
+	CommitTimeout     time.Duration                 // idle interval for sending the commit index to followers
+	ElectionTimout    time.Duration                 // base for heartbeat, election and leader lease timeouts
 	RTTPolicyPatch    *domain.ClusterRTTPolicyPatch // only explicitly set fields override existing cluster policy
 	TargetProbe       TargetProbeFunc
 	PeerReportFetcher func(ctx context.Context, peer domain.ClusterPeer) (domain.PeerRTTReport, error)
@@ -148,22 +154,30 @@ func StartRaftNode(st *store.Store, cfg RaftConfig) (*RaftNode, error) {
 	if cfg.ApplyTimeout <= 0 {
 		cfg.ApplyTimeout = 10 * time.Second
 	}
-	raftDir := filepath.Join(cfg.StateDir, "raft")
-	if err := os.MkdirAll(raftDir, 0o700); err != nil {
-		return nil, err
+	if cfg.CommitTimeout == 0 {
+		cfg.CommitTimeout = defaultRaftCommitTimeout
 	}
-
+	if cfg.ElectionTimout <= 0 {
+		cfg.ElectionTimout = defaultRaftElectionTimeout
+	}
 	rcfg := raft.DefaultConfig()
 	rcfg.LocalID = raft.ServerID(cfg.NodeID)
 	rcfg.Logger = hclog.New(&hclog.LoggerOptions{Name: "cohere-raft", Output: io.Discard, Level: hclog.Error})
-	if cfg.ElectionTimout > 0 {
-		rcfg.HeartbeatTimeout = cfg.ElectionTimout
-		rcfg.ElectionTimeout = cfg.ElectionTimout
-		rcfg.LeaderLeaseTimeout = cfg.ElectionTimout / 2
-	}
+	rcfg.CommitTimeout = cfg.CommitTimeout
+	rcfg.HeartbeatTimeout = cfg.ElectionTimout
+	rcfg.ElectionTimeout = cfg.ElectionTimout
+	rcfg.LeaderLeaseTimeout = cfg.ElectionTimout / 2
 	if cfg.Witness {
 		// Make witness slightly slower to call elections so full coordinators win naturally.
 		rcfg.ElectionTimeout = rcfg.ElectionTimeout * 2
+	}
+
+	if err := raft.ValidateConfig(rcfg); err != nil {
+		return nil, fmt.Errorf("invalid Raft configuration: %w", err)
+	}
+	raftDir := filepath.Join(cfg.StateDir, "raft")
+	if err := os.MkdirAll(raftDir, 0o700); err != nil {
+		return nil, err
 	}
 
 	boltPath := filepath.Join(raftDir, "raft.db")
@@ -265,7 +279,9 @@ func (n *RaftNode) maintainRole() {
 		case <-n.stopCh:
 			return
 		case <-ticker.C:
-			st := n.Status()
+			// Role maintenance uses the local Raft view. Verifying quorum here would
+			// send an immediate heartbeat on every tick.
+			st := n.status(false)
 			if st.Role != lastRole || st.LeaderID != lastLeader || len(st.Peers) != lastPeerCount {
 				log.Printf("[cluster] node=%s role=%s term=%d leader=%s (%s) peers=%d",
 					n.cfg.NodeID, st.Role, st.Term, st.LeaderID, st.LeaderHTTPURL, len(st.Peers))
@@ -595,10 +611,15 @@ func (n *RaftNode) RemovePeer(ctx context.Context, nodeID string) error {
 }
 
 func (n *RaftNode) Status() domain.ClusterStatus {
+	return n.status(true)
+}
+
+func (n *RaftNode) status(verifyQuorum bool) domain.ClusterStatus {
 	leaderAddr, leaderID := n.raft.LeaderWithID()
-	stateStr := strings.ToLower(n.raft.State().String())
+	state := n.raft.State()
+	stateStr := strings.ToLower(state.String())
 	hasQuorum := leaderID != ""
-	if n.raft.State() == raft.Leader {
+	if verifyQuorum && state == raft.Leader {
 		if err := n.raft.VerifyLeader().Error(); err != nil {
 			hasQuorum = false
 		}
