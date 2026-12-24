@@ -22,6 +22,9 @@ import {
   nextCommand,
   setBadge,
   home,
+  appHome,
+  readTextFile,
+  writeTextFile,
   shared,
   setShared,
   openOverlay,
@@ -45,7 +48,8 @@ import {
   isLightTheme,
   shouldShowAppSettingsButton,
   parseCommandArgv,
-  patchCohereBlockWindowDrag,
+  needsCohereBlockWindowDrag,
+  syncPersonalLayoutWindowDragFile,
   hostDotColor,
   classifyAgentBrand,
   classifyHostKind,
@@ -215,17 +219,28 @@ export default class CohereHCMod extends View {
     });
   }
 
-  ensurePersonalLayoutWindowDrag(cx) {
-    cx.timer.after(80, () => {
-      try {
-        const activeName = String(shared("layout") || "").trim();
-        const patched = patchCohereBlockWindowDrag(layout(), activeName);
-        if (patched) {
-          run("layout.set", { layout: patched });
+  ensurePersonalLayoutWindowDrag(cx, delayMs = 120) {
+    if (checking() || props()?.overlay || props()?.pane || this.windowDragSyncInFlight) return;
+    this.windowDragSyncInFlight = true;
+    this.lastWindowDragSyncAt = Date.now();
+    cx.timer.after(delayMs, () => {
+      cx.spawn(async () => {
+        try {
+          const activeName = String(shared("layout") || "").trim();
+          await syncPersonalLayoutWindowDragFile({
+            activeLayoutName: activeName,
+            appHomeDir: appHome(),
+            readTextFile: (p) => readTextFile(p),
+            writeTextFile: (p, next, prev) => writeTextFile(p, next, prev),
+            getLiveLayout: () => layout(),
+            runCommand: (cmd, args) => run(cmd, args),
+          });
+        } catch {
+          // Ignore if layout file or layout tree is temporarily unavailable
+        } finally {
+          this.windowDragSyncInFlight = false;
         }
-      } catch {
-        // Ignore if layout is temporarily unavailable
-      }
+      });
     });
   }
 
@@ -271,6 +286,8 @@ export default class CohereHCMod extends View {
     this.focusHandle = cx.focus_handle();
     this.pollTask = null;
     this.pollInFlight = false;
+    this.windowDragSyncInFlight = false;
+    this.lastWindowDragSyncAt = 0;
     this.lastBadge = null;
     this.detectedSysLang = normalizeLocaleToLang(shared(SHARED_SYS_LANG_KEY)) || normalizeLocaleToLang(detectRuntimeIntlLocale()) || "en";
     this.isLanguageDialog = _props?.view === "language_picker";
@@ -771,11 +788,12 @@ export default class CohereHCMod extends View {
     return v_flex()
       .w_full()
       .px(10)
-      .pt(needsMacTrafficLightPad ? 38 : 8)
+      .pt(needsMacTrafficLightPad ? 0 : 8)
       .gap(6)
       .bg(p.chrome)
       .border_b_1()
       .border_color(p.borderCard)
+      .when(needsMacTrafficLightPad, (el) => el.child(div().w_full().h(32).flex_shrink_0()))
       .child(
         // Row 1: Brand icon + title + live cluster pill + clean icon actions
         h_flex()
@@ -3585,6 +3603,18 @@ export default class CohereHCMod extends View {
       this.startPolling(cx);
     }
 
+    if (!checking() && !props()?.overlay && !props()?.pane) {
+      const activeLayoutName = String(shared("layout") || "").trim();
+      if (
+        activeLayoutName &&
+        !this.windowDragSyncInFlight &&
+        Date.now() - (this.lastWindowDragSyncAt || 0) > 2000 &&
+        needsCohereBlockWindowDrag(layout(), activeLayoutName)
+      ) {
+        this.ensurePersonalLayoutWindowDrag(cx, 80);
+      }
+    }
+
     const lang = this.currentLang();
     this.ctrl.setLang(lang);
 
@@ -3610,8 +3640,6 @@ export default class CohereHCMod extends View {
     }
 
     return v_flex()
-      .id("cohere-hc-root")
-      .track_focus(this.focusHandle)
       .size_full()
       .bg(p.canvas)
       .text_color(p.fg)
@@ -3620,6 +3648,7 @@ export default class CohereHCMod extends View {
       .child(
         v_flex()
           .id("cohere-hc-body")
+          .track_focus(this.focusHandle)
           .flex_1()
           .w_full()
           .min_h_0()

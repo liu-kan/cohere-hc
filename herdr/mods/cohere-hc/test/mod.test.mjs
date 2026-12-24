@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createModController, groupPanelsByAttention } from "../controller.js";
 import { navigateToAttempt, navigateToPanel } from "../nav.js";
 import { buildApprovalCards } from "../cards.js";
@@ -18,6 +21,8 @@ import {
   shouldShowAppSettingsButton,
   parseCommandArgv,
   patchCohereBlockWindowDrag,
+  needsCohereBlockWindowDrag,
+  syncPersonalLayoutWindowDragFile,
   hostDotColor,
   classifyAgentBrand,
   classifyHostKind,
@@ -804,4 +809,235 @@ test("multi-agent brand detection, parseCommandArgv, and patchCohereBlockWindowD
   assert.equal(patchCohereBlockWindowDrag(t3Layout, "terminals"), null);
   assert.equal(patchCohereBlockWindowDrag(t3Layout, "win98"), null);
   assert.equal(patchCohereBlockWindowDrag(t3Layout, ""), null);
+});
+
+test("needsCohereBlockWindowDrag and syncPersonalLayoutWindowDragFile patch herdr-t3.json safely with optimistic retry and fallback", async () => {
+  const realisticT3 = {
+    id: "root",
+    cloned_from: { name: "main", version: "0.1.10" },
+    type: "row",
+    preview: "layouts/herdr-t3.svg",
+    options: {
+      after_away: {
+        kind: "choice",
+        label: "After putting away",
+        default: "home",
+        choices: [
+          { value: "home", label: "Home" },
+          { value: "next", label: "Next card" },
+        ],
+      },
+    },
+    titlebar: "none",
+    traffic_lights: [16, 12],
+    floating: [{ id: "float-chc", content: { mod: "cohere-hc" } }],
+    children: [
+      { id: "cohere-hc", type: "block", size: { px: 340 }, content: { mod: "cohere-hc" } },
+      {
+        id: "sidebar",
+        type: "column",
+        min: 208,
+        children: [{ id: "brand", type: "block", size: { px: 40 }, window_drag: true, content: { mod: "t3-chrome" } }],
+      },
+    ],
+  };
+
+  assert.equal(needsCohereBlockWindowDrag(realisticT3, "herdr-t3"), true);
+  assert.equal(needsCohereBlockWindowDrag(realisticT3, "main"), false);
+  assert.equal(needsCohereBlockWindowDrag(realisticT3, ""), false);
+
+  // 1. Patches disk file and preserves cloned_from, options, traffic_lights, sidebar.min, and floating.
+  const files = new Map([["/mock-home/.config/herdr-app/layouts/herdr-t3.json", JSON.stringify(realisticT3, null, 2)]]);
+  const writes = [];
+  const commands = [];
+  const res1 = await syncPersonalLayoutWindowDragFile({
+    activeLayoutName: "herdr-t3",
+    appHomeDir: "/mock-home/.config/herdr-app/",
+    readTextFile: async (p) => files.get(p) ?? null,
+    writeTextFile: async (p, text, expected) => {
+      assert.equal(files.get(p), expected);
+      files.set(p, text);
+      writes.push({ p, text });
+    },
+    getLiveLayout: () => realisticT3,
+    runCommand: (cmd, args) => commands.push({ cmd, args }),
+  });
+  assert.deepEqual(res1, {
+    patched: true,
+    method: "file",
+    filePath: "/mock-home/.config/herdr-app/layouts/herdr-t3.json",
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(commands.length, 0);
+
+  const writtenText = writes[0].text;
+  const parsed = JSON.parse(writtenText);
+  assert.equal(parsed.children[0].window_drag, true);
+  assert.equal(parsed.floating[0].window_drag, undefined);
+  assert.deepEqual(parsed.cloned_from, realisticT3.cloned_from);
+  assert.deepEqual(parsed.options, realisticT3.options);
+  assert.deepEqual(parsed.traffic_lights, [16, 12]);
+  assert.equal(needsCohereBlockWindowDrag(parsed, "herdr-t3"), false);
+
+  // Verify t3-chrome's exact regex replacements still round-trip cleanly on our serialized output.
+  const expectedLights = JSON.parse(writtenText);
+  expectedLights.traffic_lights = [16, 14.5];
+  const afterLights = writtenText.replace(
+    /("traffic_lights"\s*:\s*)\[[^\]]*\]/,
+    (_match, key) => key + JSON.stringify(expectedLights.traffic_lights)
+  );
+  assert.equal(JSON.stringify(JSON.parse(afterLights)), JSON.stringify(expectedLights));
+
+  const expectedMin = JSON.parse(afterLights);
+  expectedMin.children[1].min = 232;
+  const wantMinJson = JSON.stringify(expectedMin);
+  let matchedMin = null;
+  for (const m of afterLights.matchAll(/("min"\s*:\s*)-?\d+(?:\.\d+)?/g)) {
+    const tried = afterLights.slice(0, m.index) + m[1] + 232 + afterLights.slice(m.index + m[0].length);
+    if (JSON.stringify(JSON.parse(tried)) === wantMinJson) {
+      matchedMin = tried;
+      break;
+    }
+  }
+  assert.ok(matchedMin, "t3-chrome min regex replacement must match cleanly");
+
+  // 2. Second call is idempotent (no-op write).
+  const res2 = await syncPersonalLayoutWindowDragFile({
+    activeLayoutName: "herdr-t3",
+    appHomeDir: "/mock-home/.config/herdr-app",
+    readTextFile: async (p) => files.get(p) ?? null,
+    writeTextFile: async (p, text) => {
+      writes.push({ p, text });
+    },
+    getLiveLayout: () => parsed,
+    runCommand: (cmd, args) => commands.push({ cmd, args }),
+  });
+  assert.equal(res2.patched, false);
+  assert.equal(res2.method, "already_set");
+  assert.equal(writes.length, 1);
+
+  // 3. Optimistic-lock retry on concurrent write conflict (e.g. t3-chrome alignLayout).
+  let conflictOnce = true;
+  let diskText = JSON.stringify(realisticT3, null, 2);
+  let writeAttempts = 0;
+  const resRetry = await syncPersonalLayoutWindowDragFile({
+    activeLayoutName: "herdr-t3",
+    appHomeDir: "/mock-home/.config/herdr-app",
+    readTextFile: async () => diskText,
+    writeTextFile: async (_p, text, expected) => {
+      writeAttempts++;
+      if (conflictOnce) {
+        conflictOnce = false;
+        const concurrent = JSON.parse(diskText);
+        concurrent.traffic_lights = [16, 15];
+        diskText = JSON.stringify(concurrent, null, 2);
+        throw new Error("stale snapshot");
+      }
+      assert.equal(diskText, expected);
+      diskText = text;
+    },
+  });
+  assert.equal(resRetry.patched, true);
+  assert.equal(resRetry.method, "file");
+  assert.equal(writeAttempts, 2);
+  const afterRetry = JSON.parse(diskText);
+  assert.deepEqual(afterRetry.traffic_lights, [16, 15]);
+  assert.equal(afterRetry.children[0].window_drag, true);
+
+  // 4. Falls back to layout.set when file lacks cohere-hc block (only in live click state).
+  const diskWithoutMod = { id: "root", type: "row", children: [{ id: "work", type: "block", content: { tab: "active" } }] };
+  const fallbackCmds = [];
+  const resFallback1 = await syncPersonalLayoutWindowDragFile({
+    activeLayoutName: "herdr-t3",
+    appHomeDir: "/mock-home/.config/herdr-app",
+    readTextFile: async () => JSON.stringify(diskWithoutMod),
+    writeTextFile: async () => {
+      throw new Error("should not write disk when block is absent");
+    },
+    getLiveLayout: () => realisticT3,
+    runCommand: (cmd, args) => fallbackCmds.push({ cmd, args }),
+  });
+  assert.equal(resFallback1.patched, true);
+  assert.equal(resFallback1.method, "layout_set");
+  assert.equal(fallbackCmds.length, 1);
+  assert.equal(fallbackCmds[0].cmd, "layout.set");
+  assert.equal(fallbackCmds[0].args.layout.children[0].window_drag, true);
+
+  // 5. Falls back to layout.set when disk already has window_drag: true but live layout() is stale.
+  const staleLiveCmds = [];
+  const resFallback2 = await syncPersonalLayoutWindowDragFile({
+    activeLayoutName: "herdr-t3",
+    appHomeDir: "/mock-home/.config/herdr-app",
+    readTextFile: async () => JSON.stringify(parsed),
+    writeTextFile: async () => {
+      throw new Error("should not rewrite disk when already set");
+    },
+    getLiveLayout: () => realisticT3,
+    runCommand: (cmd, args) => staleLiveCmds.push({ cmd, args }),
+  });
+  assert.equal(resFallback2.patched, true);
+  assert.equal(resFallback2.method, "layout_set");
+  assert.equal(staleLiveCmds.length, 1);
+
+  // 6. Skips shipped read-only layouts with zero I/O.
+  for (const shipped of ["main", "terminals", "win98", ""]) {
+    let ioCount = 0;
+    const resSkip = await syncPersonalLayoutWindowDragFile({
+      activeLayoutName: shipped,
+      appHomeDir: "/mock-home/.config/herdr-app",
+      readTextFile: async () => {
+        ioCount++;
+        return null;
+      },
+      writeTextFile: async () => {
+        ioCount++;
+      },
+      getLiveLayout: () => {
+        ioCount++;
+        return realisticT3;
+      },
+      runCommand: () => {
+        ioCount++;
+      },
+    });
+    assert.equal(resSkip.patched, false);
+    assert.equal(resSkip.method, "skipped_shipped");
+    assert.equal(ioCount, 0);
+  }
+});
+
+test("main.js keeps root free of track_focus hitbox and avoids setTimeout/setInterval across mod JS files", () => {
+  const modDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const mainSrc = fs.readFileSync(path.join(modDir, "main.js"), "utf8");
+
+  const renderStart = mainSrc.indexOf("  render(cx) {");
+  assert.ok(renderStart >= 0, "render(cx) must exist");
+  const renderSrc = mainSrc.slice(renderStart);
+  const headerCallIdx = renderSrc.indexOf(".child(this.renderHeader(");
+  assert.ok(headerCallIdx > 0, "render(cx) must render header");
+
+  const beforeHeader = renderSrc.slice(0, headerCallIdx);
+  assert.equal(beforeHeader.includes(".track_focus("), false, "root v_flex must not call .track_focus() above header");
+  assert.equal(beforeHeader.includes('.id("cohere-hc-root")'), false, "root v_flex must not hold a stateful root id above header");
+
+  const bodyIdx = renderSrc.indexOf('.id("cohere-hc-body")');
+  assert.ok(bodyIdx > headerCallIdx, "cohere-hc-body must appear below header");
+  const bodySnippet = renderSrc.slice(bodyIdx, bodyIdx + 120);
+  assert.ok(bodySnippet.includes(".track_focus(this.focusHandle)"), "cohere-hc-body must hold track_focus(this.focusHandle)");
+
+  const headerStart = mainSrc.indexOf("  renderHeader(t, vm, lang) {");
+  assert.ok(headerStart >= 0);
+  const headerSrc = mainSrc.slice(headerStart, mainSrc.indexOf("  renderNotice(", headerStart));
+  assert.ok(
+    headerSrc.includes("div().w_full().h(32).flex_shrink_0()"),
+    "renderHeader must include plain stateless macOS top drag strip"
+  );
+
+  // Verify no setTimeout / setInterval anywhere in mod JS files (Herdr gpui-shell forbids them).
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!entry.endsWith(".js")) continue;
+    const content = fs.readFileSync(path.join(modDir, entry), "utf8");
+    assert.equal(/\bsetTimeout\s*\(/.test(content), false, `${entry} must not use setTimeout`);
+    assert.equal(/\bsetInterval\s*\(/.test(content), false, `${entry} must not use setInterval`);
+  }
 });

@@ -193,6 +193,43 @@ export function shouldShowAppSettingsButton(activeLayoutName, layoutTree = null,
 
 const SHIPPED_HERDR_LAYOUTS = new Set(["main", "terminals", "win98"]);
 
+export function hasCohereModBlock(layoutTree) {
+  if (!layoutTree || typeof layoutTree !== "object") return false;
+  if (layoutTree.content && typeof layoutTree.content === "object" && layoutTree.content.mod === "cohere-hc") {
+    return true;
+  }
+  if (Array.isArray(layoutTree.children)) {
+    for (const child of layoutTree.children) {
+      if (hasCohereModBlock(child)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Zero-allocation read-only check returning true when any non-floating `cohere-hc` block
+ * in a personal layout tree lacks `"window_drag": true`.
+ */
+export function needsCohereBlockWindowDrag(layoutTree, activeLayoutName) {
+  const name = String(activeLayoutName || "").trim();
+  if (!name || SHIPPED_HERDR_LAYOUTS.has(name) || !layoutTree || typeof layoutTree !== "object") {
+    return false;
+  }
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return false;
+    if (node.content && typeof node.content === "object" && node.content.mod === "cohere-hc") {
+      if (node.window_drag !== true) return true;
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (walk(child)) return true;
+      }
+    }
+    return false;
+  };
+  return walk(layoutTree);
+}
+
 /**
  * Ensures the `cohere-hc` sidebar block in personal borderless layouts (e.g. `herdr-t3`, `cohere-hc`,
  * clones) carries `"window_drag": true` so holding and dragging the blank top header strip moves
@@ -222,6 +259,75 @@ export function patchCohereBlockWindowDrag(layoutTree, activeLayoutName) {
   };
   walk(cloned);
   return changed ? cloned : null;
+}
+
+/**
+ * Persists `"window_drag": true` on the `cohere-hc` block inside a personal layout file
+ * (`${appHome}/layouts/${activeLayoutName}.json`) using optimistic-locked `readTextFile` /
+ * `writeTextFile` (matching `herdr-t3`'s `t3-chrome` pattern), falling back to `layout.set`
+ * when the file is unavailable or the block only exists in live click state.
+ */
+export async function syncPersonalLayoutWindowDragFile({
+  activeLayoutName,
+  appHomeDir = "",
+  readTextFile = null,
+  writeTextFile = null,
+  getLiveLayout = null,
+  runCommand = null,
+  maxAttempts = 4,
+} = {}) {
+  const name = String(activeLayoutName || "").trim();
+  if (!name || SHIPPED_HERDR_LAYOUTS.has(name)) {
+    return { patched: false, method: "skipped_shipped" };
+  }
+  const homeDir = String(appHomeDir || "").replace(/\/+$/, "");
+  const filePath = homeDir ? `${homeDir}/layouts/${name}.json` : "";
+  const attempts = Math.max(1, Number(maxAttempts) || 4);
+
+  if (filePath && typeof readTextFile === "function" && typeof writeTextFile === "function") {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      let before = null;
+      try {
+        before = await readTextFile(filePath);
+      } catch {
+        before = null;
+      }
+      if (before === null) break;
+
+      let saved;
+      try {
+        saved = JSON.parse(before);
+      } catch {
+        break;
+      }
+      if (!hasCohereModBlock(saved)) break;
+
+      const patchedDisk = patchCohereBlockWindowDrag(saved, name);
+      if (!patchedDisk) {
+        const patchedLive = patchCohereBlockWindowDrag(getLiveLayout?.(), name);
+        if (patchedLive && typeof runCommand === "function") {
+          runCommand("layout.set", { layout: patchedLive });
+          return { patched: true, method: "layout_set", filePath };
+        }
+        return { patched: false, method: "already_set", filePath };
+      }
+
+      const after = `${JSON.stringify(patchedDisk, null, 2)}\n`;
+      try {
+        await writeTextFile(filePath, after, before);
+        return { patched: true, method: "file", filePath };
+      } catch {
+        // Optimistic-lock conflict (e.g. concurrent t3-chrome alignLayout write); retry with fresh read.
+      }
+    }
+  }
+
+  const patchedLive = patchCohereBlockWindowDrag(getLiveLayout?.(), name);
+  if (patchedLive && typeof runCommand === "function") {
+    runCommand("layout.set", { layout: patchedLive });
+    return { patched: true, method: "layout_set", filePath };
+  }
+  return { patched: false, method: "noop", filePath };
 }
 
 /**
