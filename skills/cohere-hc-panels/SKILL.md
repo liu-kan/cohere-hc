@@ -1,145 +1,164 @@
 ---
 name: cohere-hc-panels
-description: Spawn, query, message, hand off context to, and coordinate sub-agent panels on the same node or across different herdr-core nodes via cohere-hc, hc, and herdr-app. Use whenever an agent inside herdr-app or herdr-core needs to launch a helper agent, inspect another panel's progress/output, delegate work across machines, or receive automatic replies when a remote sub-agent finishes.
+description: Spawn, execute, query, message, hand off context to, and coordinate sub-agents on the same node (in-node) or across different herdr-core nodes (cross-node) in both Panel (interactive/visible) and NoPanel (headless background or one-shot exec) modes via cohere-hc, hc, and herdr-app. Use whenever an existing coding agent needs to delegate work, inspect another panel's output, run remote commands, or receive replies across machines.
 ---
 
-# cohere-hc: Multi-Node Agent Panel Coordination Manual
+# cohere-hc: In-Node & Cross-Node Agent Orchestration (Panel & NoPanel)
 
-You are running inside a persistent `herdr-core` (`hc`) terminal (address `$HC_TERMINAL_ID`, host `$COHERE_HOST_ID`).
-Use `cohere-hc` + `hc` to spawn, inspect, message, hand off context to, and coordinate sub-agent panels on **this node or any other `herdr-core` node** managed by the `cohere-hc` cluster—even when nodes do not have direct SSH between each other and even if the operator closes `herdr-app`.
+Use `cohere-hc` + `hc` to orchestrate helper agents and headless commands across the **2×2 matrix** of **in-node / cross-node** × **Panel / NoPanel**—even when nodes lack direct SSH between each other, even when a laptop sits behind NAT (`reverse_hc`), and even if `herdr-app` is closed.
 
-## 1. Choose the Right Tool (Decision Tree)
+## 1. Choose the Right Mode (2×2 Decision Tree)
 
-| Situation | Use | Why |
+| Scope | **Panel** (interactive terminal; optional window pane) | **NoPanel** (headless background / one-shot RPC) |
 | :--- | :--- | :--- |
-| Cross-node sub-agent on another `herdr-core` host (no direct `hc machine` link, or you want Raft auto-reply + `herdr-app` sidebar tracking) | **`cohere-hc panel ...`** | Routed through the active Raft Leader over SSH/`hc connect`; persists auto-reply calls across failover and desktop offline periods. |
-| Same-node quick helper when `cohere-hc` coordinator is not running | **`hc run --bg` / `hc send` / `hc wait --children`** | Zero coordinator dependency; read `hc --skill` for details. |
-| Change what the human operator sees in the desktop window (only when asked) | **`herdr-app do ...`** or **`--space <id>`** on `panel spawn` | `hc` / `cohere-hc` run terminals; `herdr-app` drives spaces/tabs/panes (read `herdr-app --skill`). |
-| Multi-task DAG with restricted storage domains or human sign-off gates | **`cohere-hc plan create`** | Enforces mount anti-escape, zero-copy shared domains, and explicit transfer approvals. |
+| **In-Node** (omit `--host`/`--to-host` or pass `self`) | `cohere-hc panel spawn --space <id> ...` or `panel call --to <addr> --auto-reply=true` (or `hc run --bg` when no coordinator runs) | `cohere-hc panel call --no-panel --auto-clean --wait --spawn-argv '["claude"]' --prompt "..."` or `cohere-hc panel exec [--raw] -- <argv...>` |
+| **Cross-Node** (pass `--host <name\|core.id>`) | `cohere-hc panel spawn --host "$HOST" ...` or `panel call --to-host "$HOST" --to <addr> --auto-reply=true` | `cohere-hc panel call --to-host "$HOST" --no-panel --auto-clean --wait --spawn-argv '["claude"]' --prompt "..."` or `cohere-hc panel exec --host "$HOST" [--raw] -- <argv...>` |
 
-## 2. Inspect Before Acting
+Also use:
+- **`herdr-app do ...`** only when asked to change what the human sees in the desktop window (read `herdr-app --skill`).
+- **`cohere-hc plan create`** for multi-task DAGs with restricted storage domains or explicit human approval gates.
+
+## 2. Config Auto-Discovery & Inspect Before Acting
+
+`cohere-hc` automatically resolves `COHERE_HC_CLIENT_CONFIG`, then `COHERE_HC_CONFIG`, then `~/.config/cohere-hc/client.json`, falling back cleanly to `~/.config/cohere-hc/agent.json` (`role: "agent"`).
 
 Always inspect online hosts and existing panels before spawning duplicates:
 
 ```sh
-cohere-hc host ls              # online herdr-core nodes (permanent core.id, slots, GPU, tools)
-cohere-hc panel ls             # all live panels across all online nodes + tracked panel_calls
-cohere-hc panel ls --host <id> # panels on one specific host
+cohere-hc host ls                  # online herdr-core nodes (name, permanent core.id, slots, GPU, tools)
+cohere-hc panel ls                 # all live panels across all online nodes + tracked panel_calls
+cohere-hc panel ls --host gpu.pve  # accepts host name, core.id prefix (>=6 chars), full core.id, or self
 ```
 
 Each panel entry includes `host_id`, `host_name`, `address` (e.g. `t3`), `name`, `state` (`live`/`finished`), `osc_state` (`idle`/`working`/`done`/`blocked`/`error`), `osc_message`, `turn`, and `cwd`.
 
-## 3. Spawn a Sub-Agent Panel (Same Node or Remote Node)
+## 3. Panel Mode: Spawn & Manage Interactive Sub-Agents
 
-- **Always launch agents interactively** (`claude`, `codex --no-daemon`, `gemini`, `pi`, or a `herdr-core` template)—NEVER use one-shot print flags like `claude -p` or `pi -p`. Sub-agents must stay watchable, steerable, and inspectable by the human operator.
-- **Codex rule**: always pass `--no-daemon` (`codex --no-daemon`).
+- **Always launch agents interactively**—never one-shot print flags like `claude -p`, `grok -p`, `copilot -p`, or `pi -p`.
+- **Supported Agent CLIs (not limited to)**:
+  - `claude` (Claude Code)
+  - `codex --no-daemon` (OpenAI Codex CLI; always include `--no-daemon`)
+  - `grok` (xAI Grok Build CLI)
+  - `copilot` (GitHub Copilot CLI; `cohere-hc` automatically passes `-i <prompt>` when `--prompt` is set)
+  - `gemini` (Gemini CLI; `-i <prompt>` added automatically when `--prompt` is set)
+  - `opencode` (OpenCode; `--prompt <prompt>` added automatically when `--prompt` is set)
+  - `aider` (`--message <prompt>` added automatically when `--prompt` is set)
+  - `pi`, `agy` (Antigravity CLI), `cursor-agent`, `amp`, or **any custom agent CLI** (`-- <custom-cli ...>`)
 - Give every sub-agent a clear `--name`, explicit `--cwd`, and a tightly scoped `--prompt`.
-- Only pass `--space <space_id>` if the operator asked to see the new panel in `herdr-app`; otherwise keep helpers in the background.
+- Only pass `--space <space_id>` when the operator wants the panel shown in `herdr-app`; omit `--space` or pass `--no-panel` to keep helpers strictly headless.
 
 ```sh
-# Spawn an interactive Claude sub-agent on another node (e.g., GPU node)
+# In-node interactive sub-agent (omitting --host targets this node via local hc / $COHERE_HOST_ID)
 cohere-hc panel spawn \
-  --host "$TARGET_HOST_ID" \
+  --name local-reviewer \
+  --cwd /path/to/repo \
+  --prompt "Review pkg/foo.go only. Do not spawn more agents." \
+  -- claude
+
+# Cross-node interactive sub-agent (accepts host name or core.id)
+cohere-hc panel spawn \
+  --host gpu.pve \
   --name gpu-bench \
   --cwd /srv/exp \
   --prompt "Run benchmark A only. Write summary to /srv/exp/summary.md. Do not spawn more agents." \
   -- claude
-
-# Spawn a Codex sub-agent (must include --no-daemon)
-cohere-hc panel spawn \
-  --host "$TARGET_HOST_ID" \
-  --name fix-tests \
-  --cwd /srv/repo \
-  --prompt "Fix failing unit test in pkg/foo_test.go only." \
-  -- codex --no-daemon
 ```
 
-Every panel spawned via `cohere-hc` automatically receives `COHERE_HOST_ID`, `COHERE_HOST_NAME`, and label `cohere.panel=1`, and appears live in the `herdr-app` Cohere HC sidebar (`Panels` tab).
+Every spawned panel receives `COHERE_HOST_ID`, `COHERE_HOST_NAME`, and label `cohere.panel=1`.
 
-## 4. Query Status & Read Output
+## 4. NoPanel Mode: Headless Sub-Agents & One-Shot `panel exec`
+
+Use **NoPanel** mode when you want zero UI clutter, when you are calling from outside `hc` (`$HC_TERMINAL_ID` is empty), or when you want a synchronous RPC return value:
 
 ```sh
-# Check status across nodes (do NOT guess status from screen text; use osc_state)
-cohere-hc panel ls --host "$TARGET_HOST_ID"
+# A. Headless background sub-agent with automatic cleanup after reply capture (synchronous --wait)
+#    (--wait defaults --auto-reply=false so it returns final JSON to stdout cleanly for Panel & NoPanel callers)
+cohere-hc panel call \
+  --to-host gpu.pve \
+  --no-panel \
+  --auto-clean \
+  --wait \
+  --timeout 180s \
+  --spawn-argv '["claude"]' \
+  --name temp-check \
+  --cwd /srv/repo \
+  --prompt "Check test failures in internal/api and summarize. Do not spawn more agents."
+
+# B. Headless one-shot command on this node or any remote node (including zero-sshd reverse_hc laptops)
+cohere-hc panel exec --host gpu.pve --cwd /srv/repo --raw -- pytest -q tests/smoke.py
+cohere-hc panel exec --host self --timeout 60s -- uname -a
+```
+
+`--no-panel` sets label `cohere.nopanel=1` and never attaches `herdr.space` / `herdr.tab`. `--auto-clean` is allowed **only** on newly spawned temporary panels (`--spawn-argv`) and terminates the terminal after capturing the reply (or `--result-file`).
+
+## 5. Query Status, Read Output, Message & Hand Off Context
+
+```sh
+# Check status via osc_state (do not guess from screen text)
+cohere-hc panel ls --host gpu.pve
 
 # Read screen + scrollback history from any local or remote panel
-cohere-hc panel read --host "$TARGET_HOST_ID" --terminal "$TARGET_ADDR" --lines 80
-```
+cohere-hc panel read --host gpu.pve --terminal "$TARGET_ADDR" --lines 80
 
-## 5. Message or Hand Off Context to Another Panel
-
-```sh
 # Send a follow-up instruction (prefer --if idle so you don't interrupt an active turn)
-cohere-hc panel send \
-  --host "$TARGET_HOST_ID" \
-  --terminal "$TARGET_ADDR" \
-  --if idle \
-  --text "Focus on the p99 latency regression in batch_loader.py"
+cohere-hc panel send --host gpu.pve --terminal "$TARGET_ADDR" --if idle --text "Focus on p99 latency"
 
 # Hand off recent screen context from your current panel to another panel
-# (--from-host and --from auto-detect from $COHERE_HOST_ID / local hc and $HC_TERMINAL_ID!)
+# (--from-host and --from auto-detect from $COHERE_HOST_ID / local hc and $HC_TERMINAL_ID)
 cohere-hc panel handoff \
-  --to-host "$TARGET_HOST_ID" \
+  --to-host gpu.pve \
   --to "$TARGET_ADDR" \
   --note "Please reproduce and profile this failure on GPU" \
   --lines 60
 ```
 
-## 6. Call a Sub-Agent Panel & Receive Automatic Reply (`panel call` + `panel wait`)
+## 6. Async `panel call` with Raft-Backed Auto-Reply (Panel Callers)
 
-`cohere-hc panel call` is the primary primitive for delegating work to another panel (existing OR freshly spawned) with **Raft-persisted automatic reply**:
+When you are running inside an `hc` panel (`$HC_TERMINAL_ID` is set) and want to keep working while a sub-agent runs:
 
 ```sh
-# Option A: Call an existing idle sub-agent panel on another node
+# Existing panel (async auto-reply back into your terminal)
 cohere-hc panel call \
-  --to-host "$TARGET_HOST_ID" \
+  --to-host gpu.pve \
   --to "$TARGET_ADDR" \
   --auto-reply=true \
   --result-file /srv/exp/summary.md \
   --prompt "Run suite B, write findings to /srv/exp/summary.md, and stop when done."
 
-# Option B: Spawn a fresh helper panel AND track auto-reply in one atomic call
+# Fresh sub-agent (async auto-reply back into your terminal)
 cohere-hc panel call \
-  --to-host "$TARGET_HOST_ID" \
+  --to-host gpu.pve \
   --spawn-argv '["claude"]' \
   --name reviewer-b \
   --cwd /srv/repo \
   --auto-reply=true \
   --prompt "Review internal/api/panels.go for race conditions. Read-only; no sub-agents."
-```
 
-How auto-reply works:
-1. `--from-host` and `--from` are auto-filled from `$COHERE_HOST_ID` (or local `hc`) and `$HC_TERMINAL_ID`.
-2. The `cohere-hc` Raft Leader watches the target's OSC 7501 status and turn counter.
-3. When the target finishes (`done`, `idle` on a newer turn, or clean exit `0`), the Leader automatically reads `--result-file` (if set) or the target's terminal output and injects `[cohere-call id=<id> from=<host>/<term>]\n<summary>` directly into your terminal!
-4. Keep doing useful work, or wait cleanly without shell `sleep`:
-
-```sh
-# Wait synchronously for a specific call without polling sleep loops
+# Wait synchronously without shell sleep loops, or list all calls
 cohere-hc panel wait "$CALL_ID" --timeout 180s
-
-# Inspect all active/recent calls
 cohere-hc panel calls
 ```
+
+When the target finishes (`done`, `idle` on a newer turn, or clean exit `0`), the Raft Leader captures `--result-file` (if set) or the terminal output and injects `[cohere-call id=<id> from=<host>/<term>]\n<summary>` back into your panel—queuing as `pending_reply` automatically if your host temporarily sleeps.
 
 ## 7. Safety Rules & Guardrails (Strictly Enforced)
 
 1. **Never bypass `blocked` prompts**: If `panel ls` or `panel wait` reports `status: "blocked"`, the target sub-agent is waiting for a human permission decision or question.
    - Agents are **forbidden** from using `--force` (`HTTP 403 agent_force_forbidden`).
-   - Run `cohere-hc panel read` to see what it is asking, and report it to your human user (the operator also sees a high-priority `Panel Call Blocked` card in `herdr-app` Inbox with 1-click jump).
+   - Run `cohere-hc panel read` to see what it is asking, and report it to your human user.
 2. **Never approve human gates**: With an agent token (`role: "agent"`), `plan.approve`, `transfer.approve`, `busy_exception.approve`, and `artifact.review` are strictly blocked (`403 agent_role_forbidden`).
 3. **Never exfiltrate restricted data**: Do not copy restricted file contents into prompts sent to hosts outside the project's allowed host list.
 4. **Only clean up sub-agents you spawned**:
    ```sh
-   cohere-hc panel interrupt --host "$TARGET_HOST_ID" --terminal "$TARGET_ADDR"
-   cohere-hc panel kill --host "$TARGET_HOST_ID" --terminal "$TARGET_ADDR"
+   cohere-hc panel interrupt --host gpu.pve --terminal "$TARGET_ADDR"
+   cohere-hc panel kill --host gpu.pve --terminal "$TARGET_ADDR"
    ```
-   Agents can only interrupt/kill `cohere.panel=1` terminals (never arbitrary user shells).
+   Agents can only interrupt/kill/rename `cohere.panel=1` terminals (never arbitrary user shells).
 5. **Prevent runaway recursion**: Instruct child sub-agents `"Do not spawn additional sub-agents unless explicitly requested."`
 
 ## 8. Same-Node Fallback (Direct `hc` Commands)
 
-If you only need a fast helper on the **same** `herdr-core` host and do not need cross-node routing or `herdr-app` Cohere HC tracking:
+If no `cohere-hc` coordinator is running and you only need a fast helper on the **same** `herdr-core` host:
 
 ```sh
 hc run --bg --name helper --cwd /path/to/repo claude "Inspect x.rs only. Report with hc send $HC_TERMINAL_ID when done or stuck."

@@ -203,21 +203,39 @@ cohere-hc panel calls
 
 ### 让 `herdr-app` 与 `herdr-core` 中的 Agent 自主协调子 Agent
 
-`cohere-hc` 内置了 Agent 技能手册（`cohere-hc --skill`）以及即用型 `herdr-core` 模板（`cohere-lead`、`cohere-worker`），让运行在 `herdr-app` / `herdr-core` 面板内的编程 Agent 能够安全地在本机或其他节点启动与协调子 Agent：
+`cohere-hc` 内置了 Agent 技能手册（`cohere-hc --skill`）以及即用型 `herdr-core` 模板（`cohere-lead`、`cohere-worker`），让已有编程 Agent（**Claude Code**、**Codex**、**Grok Build CLI**、**GitHub Copilot CLI**、**Gemini CLI**、**Antigravity CLI**、**Pi**、**OpenCode**、**Cursor**、`.agents` 及任意自定义 CLI）自动发现并安全执行 **2×2 本机 / 跨节点 × Panel / NoPanel** 协同调度：
 
 ```bash
 # 1. 打印内置 Agent 技能手册（与 `hc --skill`、`herdr-app --skill` 一致）
 cohere-hc --skill
 
-# 2. 安装 SKILL.md（Claude / Codex / Gemini / .agents）、herdr-core 模板与 herdr-app AGENTS.local.md
+# 2. 在本机安装 SKILL.md（覆盖全部 10 大 Agent 目录：
+#    Claude / Codex / Grok / Copilot / Gemini CLI / Antigravity / Pi / OpenCode / Cursor / .agents）、
+#    herdr-core 模板与 herdr-app AGENTS.local.md
 cohere-hc skill install --target all
 
-# 3. 可选：生成受限 role="agent" 客户端配置（0600）供自主 Agent 面板使用
-#    （允许 panel spawn/read/send/handoff/call，禁止 --force 绕过阻塞、禁止结束非 cohere 普通 shell，
+# 3. 一键推送 SKILL.md + 模板 + 受限 agent.json（0600）到所有在线远端节点
+cohere-hc skill install --host all --target all
+
+# 4. 可选：手工生成受限 role="agent" 客户端配置
+#    （非 Witness 协调端启动时会自动维护 ~/.config/cohere-hc/agent.json，
+#    且无 client.json 时 CLI 会自动回退读取 agent.json；
+#    允许 panel spawn/exec/read/send/handoff/call，禁止 --force 绕过阻塞及结束非 cohere 普通 shell，
 #    并对人类审批闸门严格返回 403 agent_role_forbidden）
-#    建议使用 --actor agent-<节点名>（如 agent-gpu、agent-hz1），便于在 Mod 卡片与审计日志中识别来源节点。
 cohere-hc coord write-agent-config --actor agent-gpu --dest ~/.config/cohere-hc/agent.json
 ```
+
+**2×2 本机 / 跨节点 × Panel / NoPanel 速查**：
+- **省略 `--host` / `--to-host`（或传 `self`）**：自动经本机 `hc` / `$COHERE_HOST_ID` 路由到当前 Agent 所在节点；传入**主机名**（如 `gpu.pve`）、**`core.id` 前缀**（≥ 6 位）或完整 `core.id` 可路由到其他节点。
+- **Panel 模式**（交互式终端，可选 `--space <id>`）：`cohere-hc panel spawn` 或 `cohere-hc panel call --to <addr> --auto-reply=true`。
+- **NoPanel 模式**（无界面后台或一次性 RPC，即使在 `hc` 外部 `$HC_TERMINAL_ID` 为空也同样可用）：
+  ```bash
+  # 无界面子 Agent，完成后自动清理并同步打印 JSON 结果（--wait 默认 --auto-reply=false）
+  cohere-hc panel call --to-host gpu.pve --no-panel --auto-clean --wait --spawn-argv '["claude"]' --prompt "Summarize failing tests"
+
+  # 在本机或任意远端节点执行无界面一次性命令（含免开 sshd 的 reverse_hc 笔记本）
+  cohere-hc panel exec --host gpu.pve --raw -- pytest -q tests/smoke.py
+  ```
 
 #### 各节点角色是否需要 `tokens.json` 与 `client.json`？
 

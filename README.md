@@ -203,21 +203,39 @@ cohere-hc panel calls
 
 ### Teaching Agents in `herdr-app` & `herdr-core` to Coordinate Sub-Agents Autonomously
 
-`cohere-hc` embeds an agent skill manual (`cohere-hc --skill`) and ready-made `herdr-core` templates (`cohere-lead`, `cohere-worker`) so coding agents running inside `herdr-app` / `herdr-core` panels can spawn and coordinate sub-agents on the same node or other nodes safely:
+`cohere-hc` embeds an agent skill manual (`cohere-hc --skill`) and ready-made `herdr-core` templates (`cohere-lead`, `cohere-worker`) so existing coding agents (**Claude Code**, **Codex**, **Grok Build CLI**, **GitHub Copilot CLI**, **Gemini CLI**, **Antigravity CLI**, **Pi**, **OpenCode**, **Cursor**, `.agents`, and any custom CLI) can automatically discover and run **2×2 in-node / cross-node × Panel / NoPanel** orchestration safely:
 
 ```bash
 # 1. Print the built-in agent skill manual (like `hc --skill` and `herdr-app --skill`)
 cohere-hc --skill
 
-# 2. Install SKILL.md (Claude / Codex / Gemini / .agents), herdr-core templates, and herdr-app AGENTS.local.md
+# 2. Install SKILL.md locally across all 10 agent ecosystems
+#    (Claude / Codex / Grok / Copilot / Gemini CLI / Antigravity / Pi / OpenCode / Cursor / .agents),
+#    plus herdr-core templates and herdr-app AGENTS.local.md
 cohere-hc skill install --target all
 
-# 3. Optional: generate a scoped role="agent" client config (0600) for autonomous agent panels
-#    (permits panel spawn/read/send/handoff/call, forbids --force bypass, forbids killing non-cohere shells,
+# 3. Push SKILL.md + templates + scoped agent.json (0600) to all online remote nodes in one shot
+cohere-hc skill install --host all --target all
+
+# 4. Optional: generate a scoped role="agent" client config manually
+#    (coord serve already auto-maintains ~/.config/cohere-hc/agent.json on non-witness coordinators,
+#    and the CLI automatically falls back to agent.json when client.json is absent;
+#    permits panel spawn/exec/read/send/handoff/call, forbids --force bypass and killing non-cohere shells,
 #    and strictly preserves 403 agent_role_forbidden on human approval gates!)
-#    Use --actor agent-<host-name> (e.g. agent-gpu, agent-hz1) so Mod cards and audit logs identify the origin host.
 cohere-hc coord write-agent-config --actor agent-gpu --dest ~/.config/cohere-hc/agent.json
 ```
+
+**2×2 In-Node / Cross-Node × Panel / NoPanel Quick Reference**:
+- **Omit `--host` / `--to-host` (or pass `self`)** to target the caller agent's own node automatically via local `hc` / `$COHERE_HOST_ID`; pass a **host name** (e.g. `gpu.pve`), **`core.id` prefix** (`>= 6` chars), or full `core.id` to target another node.
+- **Panel mode** (interactive terminal, optional `--space <id>`): `cohere-hc panel spawn` or `cohere-hc panel call --to <addr> --auto-reply=true`.
+- **NoPanel mode** (headless background or one-shot RPC, works even outside `hc` when `$HC_TERMINAL_ID` is empty):
+  ```bash
+  # Headless sub-agent with automatic cleanup and synchronous JSON reply (--wait defaults --auto-reply=false)
+  cohere-hc panel call --to-host gpu.pve --no-panel --auto-clean --wait --spawn-argv '["claude"]' --prompt "Summarize failing tests"
+
+  # Headless one-shot command on this node or any remote node (including zero-sshd reverse_hc laptops)
+  cohere-hc panel exec --host gpu.pve --raw -- pytest -q tests/smoke.py
+  ```
 
 #### Which Nodes Need `tokens.json` vs `client.json`?
 

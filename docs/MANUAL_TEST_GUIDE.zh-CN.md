@@ -527,7 +527,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
 ### 7.5 侧边栏 `Cohere HC` 界面使用说明
 
 #### 1. 顶部栏与开关面板
-- **精简品牌栏**：左侧显示项目图标、角标健康点与实时集群状态摘要（如 `Leader hz1 · 3 节点` / `单机在线` / `无多数派 · 只读` / `离线`）；右侧为 **`+`**（新建跨节点 Agent 会话）、**`↻`**（手动刷新）、**`×`**（隐藏侧边栏/关闭浮层）。
+- **精简品牌栏**：左侧显示项目图标、角标健康点与实时集群状态摘要（如 `Leader hz1 · 3 节点` / `单机在线` / `无多数派 · 只读` / `离线`）；右侧为 **`+`**（新建跨节点 Agent 会话）、**`↻`**（手动刷新）、**`×`**（隐藏侧边栏/关闭浮层）。在无系统标题栏（`titlebar: "none"`）的个人布局（如 **`herdr-t3`** 与 **`cohere-hc`**）中，Mod 会自动为侧栏块补写 `"window_drag": true`，按住顶部空白区或品牌标题即可拖动窗口（双击最大化/还原），所有按钮、标签页与滚动列表均不会误触拖动。
 - 隐藏侧边栏后，可在命令面板（`Cmd+Shift+P` / `app.palette`）搜索 **`Cohere HC: Open / Toggle Overlay`** 打开浮层，再点顶部 **`恢复侧栏`** 即可无损恢复原停靠栏（或选 **`Cohere HC: Switch to Cohere Layout`** 切换到独立布局）。
 - **4 个下划线主标签页**：**`会话`**（跨节点实时 Agent 会话编排）、**`主机`**（双区主机卡片与节点详情监控看板）、**`审批`**（审批与阻塞告警收件箱，联动 macOS Dock 角标）、**`任务`**（内置 `调度任务` | `验证产物` 两段切换）。**仅当当前活跃布局为 `Cohere HC`（`cohere-hc` 或其克隆布局）时**，标签栏最右侧会自动显示 **`⚙`** 设置图标直达 Herdr App 设置；在其他布局（如 `Herdr` / `main`、`Terminals` 等）或作为浮层/面板显示时自动隐藏。
 - **中英文界面切换**：默认自动跟随系统语言（macOS 读取首选 `AppleLanguages`，Linux/Windows 读取系统 locale）；如需手动覆盖，按 **`Cmd+Shift+P`** 打开命令面板，选择 **`Cohere HC: Language / 界面语言...`**，在弹窗中切换 `跟随系统` / `简体中文` / `English`（持久化保存在 `~/.config/herdr-app/shared.json`）。
@@ -537,7 +537,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
   - 筛选胶囊：`全部`、`待处理`、`运行中`、`已完成`（若从主机详情点击 `会话 N` 跳转，还会显示可关闭的 `节点: <名> ×` 过滤标签）。
   - 源面板胶囊：未选定时显示 **`取当前聚焦为源`**，选定后变为暖色 **`源: host · name ×`**，且对应会话的 Agent 图标左上角会出现橙色图钉角标。
 - **分组圆角列表**：自动按紧急程度分组（`待处理` → `已完成` → `运行中` → `空闲` → `终端` → `已结束`），点击分组标题可折叠/展开。每行仅展示：
-  - 左侧 `34×34` Agent 品牌彩色圆角图标（自动识别 Antigravity / Claude / Codex / Gemini / Pi / Cohere / 终端）；
+  - 左侧 `34×34` Agent 品牌彩色圆角图标（自动识别 Antigravity / Claude / Codex / Grok Build / Copilot CLI / Gemini / Pi / OpenCode / Cursor / Aider / Amp / Cohere，以及任意报告 OSC 7501 或在 `programs.json` 中配置的自定义 Agent）；
   - 中间两行信息：`● 主机名 · 会话标题` 与 `状态 · 编号 · ~/实时目录`（目录左侧自动省略，优先显示最深层目录）；
   - 右侧可选 **`↗`** 快捷跳转/聚焦按钮（本地或已配对 `hc machine` 主机可直接一键跳转）与动态状态图标（`运行中` 旋转环 / `已完成` 绿勾 / `待处理` 红色感叹号）。
 - **点击任意会话行**：高亮选中并就地展开操作抽屉（**同一时刻仅展开一行**，保持列表清爽）：
@@ -565,7 +565,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
 ### 7.6 macOS Herdr UI 点击交互核验清单（含跨节点 Agent Panel 联动）
 在 `cohere-hc` 布局成功加载后逐项点选复核：
 - [ ] **`会话` 标签页 · 点选新建 Agent 会话**：
-  - 点击右上角 **`+`** 打开 **`新建跨节点 Agent 会话`** 抽屉，选择本机或任意远端在线 `herdr-core` 节点、Agent 预设（如 `Claude` / `Codex`）、名称、工作目录（可点 **`当前目录`** 一键填入）和首条任务提示词；保持 **`在当前 Space 显示`** 选中后点击 **`启动 Agent`**，确认目标节点成功启动并出现在对应分组与右侧终端中。
+  - 点击右上角 **`+`** 打开 **`新建跨节点 Agent 会话`** 抽屉，选择本机或任意远端在线 `herdr-core` 节点、Agent 预设（如 `Claude` / `Codex` / `Grok` / `Copilot` / `Gemini` / `OpenCode`、`programs.json` 自动发现的扩展 Agent，或 **`自定义...`** 输入任意命令）、名称、工作目录（可点 **`当前目录`** 一键填入）和首条任务提示词（后端自动按 CLI 适配 `-i` / `--prompt` / `--message` 参数）；保持 **`在当前 Space 显示`** 选中后点击 **`启动 Agent`**，确认目标节点成功启动并出现在对应分组与右侧终端中。
 - [ ] **`会话` 标签页 · 分组展示、实时查询与预览**：
   - 确认会话按 `待处理` / `已完成` / `运行中` / `空闲` / `终端` / `已结束` 分组排列，并展示实时 OSC 7501 状态；展开目标会话后点击 **`预览`** 折叠展开远端屏幕输出，点击 **`聚焦`**（或行右侧 **`↗`** 快捷跳转图标）跳转到对应终端面板。
 - [ ] **`会话` 标签页 · 发消息与跨面板上下文转交**：
@@ -578,11 +578,11 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
 - [ ] **动态 `⚙` 设置按钮与中英文切换**：
   - 切换到 **`Cohere HC`** 布局时，确认标签栏最右侧显示 **`⚙`** 设置图标并可直达 Herdr App 设置；切回 **`Herdr`**（`main`）等其他布局或以浮层打开时自动隐藏。
   - 按 **`Cmd+Shift+P`** 选择 **`Cohere HC: Language / 界面语言...`**，切换 `跟随系统` / `简体中文` / `English`，确认界面文案与弹窗实时更新且持久化生效。
-- [ ] **Agent 自主启动与协调子 Agent 复核（Skill + 模板 + 安全护栏）**：
-  - 执行 `cohere-hc skill install --target all`（或通过 `./scripts/install.sh --role desktop` 自动安装），确认已写入 `~/.claude/skills/cohere-hc-panels/SKILL.md`、`~/.codex/skills/cohere-hc-panels/SKILL.md`、`~/.gemini/config/skills/cohere-hc-panels/SKILL.md`、`~/.config/herdr-core/templates/cohere-lead.md`、`cohere-worker.md` 与 `~/.config/herdr-app/AGENTS.local.md`。
-  - 执行 `cohere-hc coord write-agent-config` 生成受限 `agent.json`（`role: "agent"`）；在 `herdr-app` 中启动 `Lead Agent`（`cohere-lead` 模板）并让它跨节点调用子 Agent，确认：
+- [ ] **Agent 自主启动与协调子 Agent 复核（Skill + 模板 + 安全护栏 · Panel 与 NoPanel）**：
+  - 执行 `cohere-hc skill install --target all`（或通过 `./scripts/install.sh --role desktop|worker|coordinator` 自动安装，或用 `cohere-hc skill install --host all --target all` 远端批量下发），确认 `SKILL.md` 已写入全部 10 个 Agent 目录（`~/.claude/skills/`、`~/.codex/skills/`、`~/.grok/skills/`、`~/.copilot/skills/`、`~/.gemini/skills/`、`~/.gemini/config/skills/`、`~/.pi/agent/skills/`、`~/.config/opencode/skills/`、`~/.cursor/skills/` 与 `~/.agents/skills/cohere-hc-panels/SKILL.md`），以及 `~/.config/herdr-core/templates/cohere-lead.md`、`cohere-worker.md` 与 `~/.config/herdr-app/AGENTS.local.md`。
+  - 确认非 Witness 协调端已自动维护 `agent.json`（`role: "agent"`，无 `client.json` 时自动回退读取，也支持 `COHERE_HC_CLIENT_CONFIG`）；在 `herdr-app` 中启动 `Lead Agent`（`cohere-lead` 模板）并复核：
     1. 子 Agent 卡片在 Mod 中标注 `by <actor>` / `from <source>`；
-    2. Agent 可正常 `panel spawn / read / send / handoff / call / wait` 及清理自己创建的 `cohere.panel=1` 子面板；
+    2. **Panel 与 NoPanel 流程**在本机（省略 `--host` 或传 `self`）与跨节点（`--host <节点名|core.id>`）下均正常：`panel spawn / read / send / handoff / call / wait`、无界面 `panel call --no-panel --auto-clean --wait` 及一次性 `panel exec [--raw]`；
     3. Agent 尝试 `--force` 绕过 `blocked` 提示返回 `403 agent_force_forbidden`，尝试 `panel kill` 普通用户 shell 返回 `403 agent_panel_scope_forbidden`，尝试 `approve plan` 仍返回 `403 agent_role_forbidden`。
 - [ ] **全局池与 4 类审批卡完整展示与操作**：
   - 切换 **`审批`** 标签页，复核计划审批、忙碌豁免、传输审批（入站/回传）、问答/产物签收/`unknown` 安全锁卡片及 Dock 未读角标（`setBadge`）。

@@ -12,6 +12,7 @@ import {
   panes,
   agents,
   focused,
+  knownAgents,
   layout,
   props,
   closeOverlay,
@@ -43,6 +44,8 @@ import {
   isLightHexColor,
   isLightTheme,
   shouldShowAppSettingsButton,
+  parseCommandArgv,
+  patchCohereBlockWindowDrag,
   hostDotColor,
   classifyAgentBrand,
   classifyHostKind,
@@ -58,8 +61,12 @@ import {
 const AGENT_PRESETS = [
   { id: "claude", label: "Claude", argv: ["claude"] },
   { id: "codex", label: "Codex", argv: ["codex", "--no-daemon"] },
+  { id: "grok", label: "Grok", argv: ["grok"] },
+  { id: "copilot", label: "Copilot", argv: ["copilot"] },
   { id: "gemini", label: "Gemini", argv: ["gemini"] },
+  { id: "antigravity", label: "Antigravity", argv: ["agy"] },
   { id: "pi", label: "Pi", argv: ["pi"] },
+  { id: "opencode", label: "OpenCode", argv: ["opencode"] },
   { id: "cohere-lead", label: "Lead", argv: ["cohere-lead"] },
   { id: "cohere-worker", label: "Worker", argv: ["cohere-worker"] },
   { id: "shell", label: "Shell", argv: ["sh"] },
@@ -126,6 +133,7 @@ export default class CohereHCMod extends View {
   createTextStates(lang, values = null) {
     this.textStatesLang = lang;
     this.spawnNameState = InputState.new({ placeholder: tr(lang, "spawn_ph_name"), value: values?.spawnName || "" });
+    this.spawnCustomCmdState = InputState.new({ placeholder: tr(lang, "spawn_ph_custom_cmd"), value: values?.spawnCustomCmd || "" });
     this.spawnCwdState = InputState.new({ placeholder: tr(lang, "spawn_ph_cwd"), value: values?.spawnCwd || "" });
     this.spawnPromptState = TextareaState.new({ placeholder: tr(lang, "spawn_ph_prompt"), value: values?.spawnPrompt || "", rows: 2 });
     this.composerTextState = TextareaState.new({ placeholder: tr(lang, "comp_ph_text"), value: values?.composerText || "", rows: 3 });
@@ -136,6 +144,7 @@ export default class CohereHCMod extends View {
 
   releaseTextStates() {
     this.spawnNameState?.release();
+    this.spawnCustomCmdState?.release();
     this.spawnCwdState?.release();
     this.spawnPromptState?.release();
     this.composerTextState?.release();
@@ -143,6 +152,7 @@ export default class CohereHCMod extends View {
     this.renameHostState?.release();
     this.renamePanelState?.release();
     this.spawnNameState = null;
+    this.spawnCustomCmdState = null;
     this.spawnCwdState = null;
     this.spawnPromptState = null;
     this.composerTextState = null;
@@ -155,6 +165,7 @@ export default class CohereHCMod extends View {
     if (this.isLanguageDialog || this.textStatesLang === lang) return;
     const values = {
       spawnName: this.spawnNameState?.value?.() || "",
+      spawnCustomCmd: this.spawnCustomCmdState?.value?.() || "",
       spawnCwd: this.spawnCwdState?.value?.() || "",
       spawnPrompt: this.spawnPromptState?.value?.() || "",
       composerText: this.composerTextState?.value?.() || "",
@@ -164,6 +175,58 @@ export default class CohereHCMod extends View {
     };
     this.releaseTextStates();
     this.createTextStates(lang, values);
+  }
+
+  allSpawnPresets(lang) {
+    return [
+      ...AGENT_PRESETS,
+      ...(this.extraAgentPresets || []),
+      { id: "custom", label: tr(lang, "preset_custom"), isCustom: true, argv: [] },
+    ];
+  }
+
+  loadKnownAgentsAsync(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const list = await knownAgents().catch(() => []);
+        if (!Array.isArray(list) || list.length === 0) return;
+        const knownBins = new Set(
+          AGENT_PRESETS.map((p) => String(p.argv?.[0] || "").trim().split("/").pop().toLowerCase()).filter(Boolean)
+        );
+        const extras = [];
+        for (const ag of list) {
+          if (!Array.isArray(ag?.run) || ag.run.length === 0) continue;
+          const bin = String(ag.run[0] || "").trim().split("/").pop().toLowerCase();
+          if (!bin || knownBins.has(bin)) continue;
+          knownBins.add(bin);
+          extras.push({
+            id: `prog-${ag.key || bin}`,
+            label: ag.name || ag.key || bin,
+            argv: ag.run,
+          });
+        }
+        if (extras.length > 0) {
+          this.extraAgentPresets = extras;
+          cx.notify();
+        }
+      } catch {
+        // Ignore if host runtime lacks knownAgents
+      }
+    });
+  }
+
+  ensurePersonalLayoutWindowDrag(cx) {
+    cx.timer.after(80, () => {
+      try {
+        const activeName = String(shared("layout") || "").trim();
+        const patched = patchCohereBlockWindowDrag(layout(), activeName);
+        if (patched) {
+          run("layout.set", { layout: patched });
+        }
+      } catch {
+        // Ignore if layout is temporarily unavailable
+      }
+    });
   }
 
   detectSystemLanguageAsync(cx) {
@@ -234,6 +297,7 @@ export default class CohereHCMod extends View {
     this.spawnHostId = "";
     this.spawnPreset = "claude";
     this.spawnInSpace = true;
+    this.extraAgentPresets = [];
 
     // Per-panel active composer: null | { mode: "send" | "call" | "handoff", hostId, address, hostName }
     this.activeComposer = null;
@@ -267,6 +331,10 @@ export default class CohereHCMod extends View {
     if (checking()) return;
 
     this.detectSystemLanguageAsync(cx);
+    this.loadKnownAgentsAsync(cx);
+    if (!_props?.overlay && !_props?.pane) {
+      this.ensurePersonalLayoutWindowDrag(cx);
+    }
     this.syncLocalHostBindings(cx);
     this.startPolling(cx);
 
@@ -531,6 +599,7 @@ export default class CohereHCMod extends View {
       .bg(bg)
       .border_1()
       .border_color(borderCol)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .when(!disabled, (el) =>
         el
           .cursor_pointer()
@@ -569,6 +638,7 @@ export default class CohereHCMod extends View {
       .text_color(fg)
       .whitespace_nowrap()
       .cursor_pointer()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .hover((s) => s.bg(active ? bg : p.hover).text_color(active ? fg : p.fg))
       .on_click(onClick)
       .child(label);
@@ -622,6 +692,7 @@ export default class CohereHCMod extends View {
       .font_medium()
       .text_color(fg)
       .whitespace_nowrap()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .when(Boolean(opts.flex1), (el) => el.flex_1().min_w_0())
       .when(!disabled, (el) =>
         el
@@ -772,6 +843,7 @@ export default class CohereHCMod extends View {
               .items_center()
               .gap(5)
               .flex_shrink_0()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .when(Boolean(dockedBlock?.id), (row) =>
                 row.child(
                   this.actionButton(
@@ -827,6 +899,7 @@ export default class CohereHCMod extends View {
             .border_color(withAlpha(p.coral, "44"))
             .items_center()
             .gap(6)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .child(svg("mods/cohere-hc/icons/ic-alert.svg").w(12).h(12).flex_shrink_0().text_color(p.coral))
             .child(div().flex_1().min_w_0().text_size(10).text_color(p.coral).truncate().child(vm.lastError))
         )
@@ -837,6 +910,7 @@ export default class CohereHCMod extends View {
           .w_full()
           .items_center()
           .gap(4)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .children(
             PRIMARY_TABS.map((tab) => {
               const active = vm.activeTab === tab.id || (tab.id === "tasks" && vm.activeTab === "artifacts");
@@ -948,6 +1022,7 @@ export default class CohereHCMod extends View {
       .bg(withAlpha(accent, "16"))
       .border_b_1()
       .border_color(withAlpha(accent, "44"))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .child(div().flex_1().min_w_0().text_size(11).text_color(p.fg).child(vm.lastNotice.text))
       .child(
         div()
@@ -1047,7 +1122,7 @@ export default class CohereHCMod extends View {
               .gap(4)
               .flex_wrap()
               .children(
-                AGENT_PRESETS.map((preset) =>
+                this.allSpawnPresets(lang).map((preset) =>
                   this.filterPill(
                     t,
                     `spawn-preset-${preset.id}`,
@@ -1062,6 +1137,20 @@ export default class CohereHCMod extends View {
                 )
               )
           )
+      )
+      .when(this.spawnPreset === "custom", (el) =>
+        el.child(
+          Input.new(this.spawnCustomCmdState)
+            .w_full()
+            .px(9)
+            .py(5)
+            .rounded(5)
+            .bg(p.canvas)
+            .border_1()
+            .border_color(withAlpha(p.warm, "66"))
+            .text_size(12)
+            .text_color(p.fg)
+        )
       )
       .child(
         v_flex()
@@ -1150,12 +1239,22 @@ export default class CohereHCMod extends View {
               "btn-confirm-spawn",
               tr(lang, "btn_launch_agent"),
               (_e, cx) => {
-                const preset = AGENT_PRESETS.find((pr) => pr.id === this.spawnPreset) || AGENT_PRESETS[0];
+                const presets = this.allSpawnPresets(lang);
+                const preset = presets.find((pr) => pr.id === this.spawnPreset) || presets[0];
+                let launchArgv = preset.argv;
+                if (preset.isCustom) {
+                  launchArgv = parseCommandArgv(this.spawnCustomCmdState.value());
+                  if (launchArgv.length === 0) {
+                    this.ctrl.setNotice("error", tr(lang, "notice_custom_cmd_empty"));
+                    cx.notify();
+                    return;
+                  }
+                }
                 const f = focused();
                 const req = {
                   host_id: chosenHost,
                   name: this.spawnNameState.value().trim(),
-                  argv: preset.argv,
+                  argv: launchArgv,
                   cwd: this.spawnCwdState.value().trim(),
                   prompt: this.spawnPromptState.value().trim(),
                   herdr_space: this.spawnInSpace && f?.space ? f.space : "",
@@ -1166,9 +1265,10 @@ export default class CohereHCMod extends View {
                     this.showSpawnForm = false;
                     this.spawnNameState.set_value("");
                     this.spawnPromptState.set_value("");
+                    if (preset.isCustom) this.spawnCustomCmdState.set_value("");
                     notify({
                       title: tr(lang, "toast_spawn_ok_title"),
-                      body: tr(lang, "toast_spawn_ok_body", { name: req.name || preset.label, host: chosenHost }),
+                      body: tr(lang, "toast_spawn_ok_body", { name: req.name || launchArgv[0] || preset.label, host: chosenHost }),
                       level: "success",
                     });
                   }
@@ -3519,13 +3619,21 @@ export default class CohereHCMod extends View {
       .when(Boolean(notice), (el) => el.child(notice))
       .child(
         v_flex()
-          .id("cohere-hc-scroll")
+          .id("cohere-hc-body")
           .flex_1()
           .w_full()
-          .p(8)
-          .gap(7)
-          .overflow_y_scrollbar()
-          .children(bodyItems)
+          .min_h_0()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(
+            v_flex()
+              .id("cohere-hc-scroll")
+              .size_full()
+              .p(8)
+              .gap(7)
+              .overflow_y_scrollbar()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .children(bodyItems)
+          )
       );
   }
 }

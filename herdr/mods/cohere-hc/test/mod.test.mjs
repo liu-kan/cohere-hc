@@ -16,6 +16,8 @@ import {
   isLightTheme,
   isCohereHCLayout,
   shouldShowAppSettingsButton,
+  parseCommandArgv,
+  patchCohereBlockWindowDrag,
   hostDotColor,
   classifyAgentBrand,
   classifyHostKind,
@@ -749,4 +751,57 @@ test("i18n detects system locale accurately, supports explicit override, and loc
   assert.match(enCards.find((c) => c.category === "plan_approval").title, /Approve Plan/);
   assert.equal(zhCards.find((c) => c.category === "question").actions[0].label, "跳转到终端");
   assert.equal(enCards.find((c) => c.category === "question").actions[0].label, "Jump to Terminal (Focus/Peek)");
+});
+
+test("multi-agent brand detection, parseCommandArgv, and patchCohereBlockWindowDrag", () => {
+  // Known new CLIs
+  assert.equal(classifyAgentBrand({ argv: ["grok"] }).id, "grok");
+  assert.equal(classifyAgentBrand({ argv: ["copilot"] }).id, "copilot");
+  assert.equal(classifyAgentBrand({ argv: ["opencode"] }).id, "opencode");
+  assert.equal(classifyAgentBrand({ argv: ["cursor-agent"] }).id, "cursor");
+  assert.equal(classifyAgentBrand({ argv: ["aider"] }).id, "aider");
+  assert.equal(classifyAgentBrand({ argv: ["amp"] }).id, "amp");
+
+  // Unknown custom agent reporting OSC 7501 status -> custom agent tile (not plain terminal)
+  const customBrand = classifyAgentBrand({ argv: ["/opt/bin/qwen-code"], osc_state: "working" }, null, "en");
+  assert.equal(customBrand.id, "custom");
+  assert.equal(customBrand.label, "qwen-code");
+
+  // Plain zsh shell without OSC status -> terminal
+  assert.equal(classifyAgentBrand({ argv: ["zsh"] }, null, "en").id, "terminal");
+
+  // Quote-aware custom command parser
+  assert.deepEqual(parseCommandArgv(`grok -m "grok-4 latest" --dir '/tmp/my dir'`), [
+    "grok",
+    "-m",
+    "grok-4 latest",
+    "--dir",
+    "/tmp/my dir",
+  ]);
+  assert.deepEqual(parseCommandArgv(`my\\ agent --flag`), ["my agent", "--flag"]);
+  assert.deepEqual(parseCommandArgv("   "), []);
+
+  // Personal borderless layout patching (herdr-t3)
+  const t3Layout = {
+    id: "root",
+    titlebar: "none",
+    type: "row",
+    children: [
+      { id: "cohere-hc", type: "block", content: { mod: "cohere-hc" } },
+      { id: "work", type: "block", content: { tab: "active" } },
+    ],
+    floating: [{ id: "float-chc", content: { mod: "cohere-hc" } }],
+  };
+  const patched = patchCohereBlockWindowDrag(t3Layout, "herdr-t3");
+  assert.ok(patched);
+  assert.equal(patched.children[0].window_drag, true);
+  assert.equal(patched.floating[0].window_drag, undefined);
+  assert.equal(t3Layout.children[0].window_drag, undefined); // original not mutated
+  assert.equal(patchCohereBlockWindowDrag(patched, "herdr-t3"), null); // idempotent
+
+  // Shipped read-only layouts & empty names are untouched
+  assert.equal(patchCohereBlockWindowDrag(t3Layout, "main"), null);
+  assert.equal(patchCohereBlockWindowDrag(t3Layout, "terminals"), null);
+  assert.equal(patchCohereBlockWindowDrag(t3Layout, "win98"), null);
+  assert.equal(patchCohereBlockWindowDrag(t3Layout, ""), null);
 });

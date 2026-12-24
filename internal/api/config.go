@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -112,15 +113,33 @@ func DefaultStateDir() string {
 	return filepath.Join(home, ".local", "state", "cohere-hc")
 }
 
+func DefaultConfigDir() string {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return filepath.Join(xdg, "cohere-hc")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "cohere-hc")
+}
+
+func DefaultAgentConfigPath() string {
+	return filepath.Join(DefaultConfigDir(), "agent.json")
+}
+
 func DefaultClientConfigPath() string {
+	if v := os.Getenv("COHERE_HC_CLIENT_CONFIG"); v != "" {
+		return v
+	}
 	if v := os.Getenv("COHERE_HC_CONFIG"); v != "" {
 		return v
 	}
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "cohere-hc", "client.json")
+	clientPath := filepath.Join(DefaultConfigDir(), "client.json")
+	if _, err := os.Stat(clientPath); errors.Is(err, os.ErrNotExist) {
+		agentPath := DefaultAgentConfigPath()
+		if _, aErr := os.Stat(agentPath); aErr == nil {
+			return agentPath
+		}
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "cohere-hc", "client.json")
+	return clientPath
 }
 
 func LoadClientConfig(path string) (ClientConfig, error) {

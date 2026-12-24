@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -37,7 +38,26 @@ type SpawnPanelRequest struct {
 	Labels     map[string]string `json:"labels,omitempty"`
 	HerdrSpace string            `json:"herdr_space,omitempty"` // optional herdr.space=<id> label (prefix stripped automatically)
 	HerdrTab   string            `json:"herdr_tab,omitempty"`   // optional herdr.tab=<id> label (prefix stripped automatically)
+	NoPanel    bool              `json:"no_panel,omitempty"`    // headless background mode: never attach herdr.space/herdr.tab
 	Keep       *bool             `json:"keep,omitempty"`
+}
+
+// ExecPanelRequest executes a headless one-shot command on any managed host via coordinator transport.
+type ExecPanelRequest struct {
+	HostID     string            `json:"host_id"`
+	Argv       []string          `json:"argv"`
+	Cwd        string            `json:"cwd,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+}
+
+// ExecPanelResult holds the output and exit status of ExecPanel.
+type ExecPanelResult struct {
+	HostID   string `json:"host_id"`
+	HostName string `json:"host_name"`
+	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
 }
 
 // SendPanelRequest delivers text to a panel on any managed herdr-core host.
@@ -73,6 +93,8 @@ type CallPanelRequest struct {
 	SpawnCwd       string   `json:"spawn_cwd,omitempty"`
 	HerdrSpace     string   `json:"herdr_space,omitempty"`
 	HerdrTab       string   `json:"herdr_tab,omitempty"`
+	NoPanel        bool     `json:"no_panel,omitempty"`   // headless spawn without attaching herdr.space/herdr.tab
+	AutoClean      bool     `json:"auto_clean,omitempty"` // auto-terminate temporary spawned terminal after capturing reply
 	Prompt         string   `json:"prompt"`
 	AutoReply      bool     `json:"auto_reply"`
 	ResultFile     string   `json:"result_file,omitempty"`
@@ -111,8 +133,63 @@ func trimPanelExcerpt(raw string, maxChars int) string {
 }
 
 func (c *Coordinator) resolveHost(ctx context.Context, hostID string) (domain.Host, error) {
-	if strings.TrimSpace(hostID) != "" {
-		return c.Store.GetHost(ctx, hostID)
+	hostID = strings.TrimSpace(hostID)
+	if strings.EqualFold(hostID, "self") || strings.EqualFold(hostID, "local") {
+		hostID = ""
+	}
+	if hostID != "" {
+		origHost, origErr := c.Store.GetHost(ctx, hostID)
+		if origErr == nil {
+			return origHost, nil
+		}
+		if hosts, lErr := c.Store.ListHosts(ctx); lErr == nil {
+			var nameMatches []domain.Host
+			for _, h := range hosts {
+				if strings.EqualFold(h.Name, hostID) {
+					nameMatches = append(nameMatches, h)
+				}
+			}
+			if len(nameMatches) == 1 {
+				return nameMatches[0], nil
+			}
+			if len(nameMatches) > 1 {
+				var onlineMatches []domain.Host
+				for _, h := range nameMatches {
+					if h.Online {
+						onlineMatches = append(onlineMatches, h)
+					}
+				}
+				if len(onlineMatches) == 1 {
+					return onlineMatches[0], nil
+				}
+				return domain.Host{}, fmt.Errorf("ambiguous host name %q; specify core.id", hostID)
+			}
+			if len(hostID) >= 6 {
+				lowerPrefix := strings.ToLower(hostID)
+				var prefixMatches []domain.Host
+				for _, h := range hosts {
+					if strings.HasPrefix(strings.ToLower(h.ID), lowerPrefix) {
+						prefixMatches = append(prefixMatches, h)
+					}
+				}
+				if len(prefixMatches) == 1 {
+					return prefixMatches[0], nil
+				}
+				if len(prefixMatches) > 1 {
+					var onlineMatches []domain.Host
+					for _, h := range prefixMatches {
+						if h.Online {
+							onlineMatches = append(onlineMatches, h)
+						}
+					}
+					if len(onlineMatches) == 1 {
+						return onlineMatches[0], nil
+					}
+					return domain.Host{}, fmt.Errorf("ambiguous host id prefix %q; specify full core.id", hostID)
+				}
+			}
+		}
+		return domain.Host{}, origErr
 	}
 	if c.LocalCoreID != "" {
 		if h, err := c.Store.GetHost(ctx, c.LocalCoreID); err == nil {
@@ -133,6 +210,11 @@ func (c *Coordinator) resolveHost(ctx context.Context, hostID string) (domain.Ho
 
 // ListPanels aggregates live (or all) terminals across all online hosts plus active/recent panel calls.
 func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, includeFinished bool) (PanelListResult, error) {
+	if hostIDFilter != "" {
+		if rh, rErr := c.resolveHost(ctx, hostIDFilter); rErr == nil {
+			hostIDFilter = rh.ID
+		}
+	}
 	hosts, err := c.Store.ListHosts(ctx)
 	if err != nil {
 		return PanelListResult{}, err
@@ -265,29 +347,74 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 	return res, nil
 }
 
+func hasAnyFlag(args []string, flags ...string) bool {
+	for _, a := range args[1:] {
+		for _, f := range flags {
+			if a == f || strings.HasPrefix(a, f+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// BuildAgentSpawnArgv adapts interactive initial-prompt flags per coding agent CLI.
+// Unrecognized/custom CLIs receive the prompt as the final positional argument.
+func BuildAgentSpawnArgv(baseArgv []string, prompt string) []string {
+	argv := append([]string(nil), baseArgv...)
+	trimmed := strings.TrimSpace(prompt)
+	if len(argv) == 0 || trimmed == "" {
+		return argv
+	}
+	bin := strings.ToLower(filepath.Base(strings.TrimSpace(argv[0])))
+	switch bin {
+	case "copilot":
+		if !hasAnyFlag(argv, "-i", "--interactive", "-p", "--prompt") {
+			return append(argv, "-i", trimmed)
+		}
+	case "gemini":
+		if !hasAnyFlag(argv, "-i", "--prompt-interactive", "-p", "--prompt") {
+			return append(argv, "-i", trimmed)
+		}
+	case "opencode":
+		if !hasAnyFlag(argv, "--prompt", "-p", "run") {
+			return append(argv, "--prompt", trimmed)
+		}
+	case "aider":
+		if !hasAnyFlag(argv, "--message", "-m") {
+			return append(argv, "--message", trimmed)
+		}
+	default:
+		// claude, codex, grok, pi, agy, cursor-agent, amp, and custom CLIs accept positional prompt
+		return append(argv, trimmed)
+	}
+	return argv
+}
+
 // SpawnPanel launches an interactive agent panel on any managed herdr-core node.
 func (c *Coordinator) SpawnPanel(ctx context.Context, req SpawnPanelRequest) (domain.PanelInfo, error) {
 	if len(req.Argv) == 0 {
-		return domain.PanelInfo{}, errors.New("argv is required (e.g. [\"claude\"] or [\"codex\", \"--no-daemon\"])")
+		return domain.PanelInfo{}, errors.New("argv is required (e.g. [\"claude\"], [\"codex\", \"--no-daemon\"], [\"grok\"], or [\"copilot\"])")
 	}
 	host, err := c.resolveHost(ctx, req.HostID)
 	if err != nil {
 		return domain.PanelInfo{}, err
 	}
-	argv := append([]string(nil), req.Argv...)
-	if strings.TrimSpace(req.Prompt) != "" {
-		argv = append(argv, req.Prompt)
-	}
+	argv := BuildAgentSpawnArgv(req.Argv, req.Prompt)
 	labels := make(map[string]string, len(req.Labels)+3)
 	for k, v := range req.Labels {
 		labels[k] = v
 	}
 	labels["cohere.panel"] = "1"
-	if sp := stripMachinePrefix(req.HerdrSpace); sp != "" {
-		labels["herdr.space"] = sp
-	}
-	if tb := stripMachinePrefix(req.HerdrTab); tb != "" {
-		labels["herdr.tab"] = tb
+	if req.NoPanel {
+		labels["cohere.nopanel"] = "1"
+	} else {
+		if sp := stripMachinePrefix(req.HerdrSpace); sp != "" {
+			labels["herdr.space"] = sp
+		}
+		if tb := stripMachinePrefix(req.HerdrTab); tb != "" {
+			labels["herdr.tab"] = tb
+		}
 	}
 	keep := true
 	if req.Keep != nil {
@@ -328,6 +455,53 @@ func (c *Coordinator) SpawnPanel(ctx context.Context, req SpawnPanelRequest) (do
 		Argv:          argv,
 		Labels:        handle.Labels,
 		Online:        host.Online,
+	}, nil
+}
+
+// ExecPanel runs a headless one-shot command on any managed host without creating a terminal panel.
+func (c *Coordinator) ExecPanel(ctx context.Context, req ExecPanelRequest) (ExecPanelResult, error) {
+	if len(req.Argv) == 0 {
+		return ExecPanelResult{}, errors.New("argv is required")
+	}
+	host, err := c.resolveHost(ctx, req.HostID)
+	if err != nil {
+		return ExecPanelResult{}, err
+	}
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 120
+	} else if timeoutSec > 600 {
+		timeoutSec = 600
+	}
+	env := make(map[string]string, len(req.Env)+2)
+	for k, v := range req.Env {
+		env[k] = v
+	}
+	if _, ok := env["COHERE_HOST_ID"]; !ok {
+		env["COHERE_HOST_ID"] = host.ID
+	}
+	if _, ok := env["COHERE_HOST_NAME"]; !ok {
+		env["COHERE_HOST_NAME"] = host.Name
+	}
+	resp, err := c.Transport.Exec(ctx, transport.TargetFromHost(host), transport.ExecReq{
+		Argv:       req.Argv,
+		Cwd:        req.Cwd,
+		Env:        env,
+		TimeoutSec: float64(timeoutSec),
+	})
+	if err != nil {
+		return ExecPanelResult{}, err
+	}
+	exitCode := 0
+	if resp.Code != nil {
+		exitCode = *resp.Code
+	}
+	return ExecPanelResult{
+		HostID:   host.ID,
+		HostName: host.Name,
+		ExitCode: exitCode,
+		Stdout:   string(resp.Stdout),
+		Stderr:   string(resp.Stderr),
 	}, nil
 }
 
@@ -506,11 +680,24 @@ func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, re
 	}
 
 	targetTerminal := strings.TrimSpace(req.TargetTerminal)
+	if req.AutoClean && targetTerminal != "" {
+		return domain.PanelCall{}, errors.New("auto_clean is only allowed when spawning a new panel with spawn_argv")
+	}
 	var sentTurn uint64
 
 	if targetTerminal == "" {
 		if len(req.SpawnArgv) == 0 {
 			return domain.PanelCall{}, errors.New("either target_terminal or spawn_argv is required")
+		}
+		spawnLabels := map[string]string{
+			"cohere.call_source": srcLabel,
+			"cohere.created_by":  actor,
+		}
+		if req.NoPanel {
+			spawnLabels["cohere.nopanel"] = "1"
+		}
+		if req.AutoClean {
+			spawnLabels["cohere.auto_clean"] = "1"
 		}
 		spawned, sErr := c.SpawnPanel(ctx, SpawnPanelRequest{
 			HostID:     dstHost.ID,
@@ -520,10 +707,8 @@ func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, re
 			Cwd:        req.SpawnCwd,
 			HerdrSpace: req.HerdrSpace,
 			HerdrTab:   req.HerdrTab,
-			Labels: map[string]string{
-				"cohere.call_source": srcLabel,
-				"cohere.created_by":  actor,
-			},
+			NoPanel:    req.NoPanel,
+			Labels:     spawnLabels,
 		})
 		if sErr != nil {
 			return domain.PanelCall{}, sErr
@@ -644,7 +829,7 @@ func (c *Coordinator) ReconcilePanelCalls(ctx context.Context) error {
 				})
 				continue
 			}
-			c.completePanelCall(ctx, pc, targetHost, target)
+			c.completePanelCall(ctx, pc, targetHost, target, &ti)
 			continue
 		}
 
@@ -675,19 +860,23 @@ func (c *Coordinator) ReconcilePanelCalls(ctx context.Context) error {
 			}
 		case "done":
 			if ti.Turn > pc.SentTurn || pc.SentTurn == 0 {
-				c.completePanelCall(ctx, pc, targetHost, target)
+				c.completePanelCall(ctx, pc, targetHost, target, &ti)
 			}
 		case "idle":
 			if ti.Turn > pc.SentTurn {
-				c.completePanelCall(ctx, pc, targetHost, target)
+				c.completePanelCall(ctx, pc, targetHost, target, &ti)
 			}
 		}
 	}
 	return nil
 }
 
-func (c *Coordinator) completePanelCall(ctx context.Context, pc domain.PanelCall, targetHost domain.Host, target transport.HostTarget) {
+func (c *Coordinator) completePanelCall(ctx context.Context, pc domain.PanelCall, targetHost domain.Host, target transport.HostTarget, ti *transport.TerminalInfo) {
 	replyText := c.capturePanelCallOutput(ctx, pc, target)
+	if ti != nil && ti.Labels["cohere.auto_clean"] == "1" && ti.Labels["cohere.panel"] == "1" && ti.State != "finished" {
+		_ = c.Transport.InterruptTerminal(ctx, target, pc.TargetTerminal)
+		_ = c.Transport.KillTerminal(ctx, target, pc.TargetTerminal)
+	}
 	errNote := ""
 
 	if pc.AutoReply && pc.SourceHostID != "" && pc.SourceTerminal != "" {

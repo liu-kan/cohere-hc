@@ -527,7 +527,7 @@ Use either the installer script or manual symlinks:
 ### 7.5 `Cohere HC` Sidebar UI Usage Guide
 
 #### 1. Header Bar & Toggling the Panel
-- **Compact brand header**: Left side shows the project icon, health dot, and live cluster summary (e.g., `Leader hz1 · 3 peers` / `Single Online` / `No Quorum · Read-Only` / `Offline`). Right side provides **`+`** (new cross-node agent session), **`↻`** (manual refresh), and **`×`** (hide sidebar / close overlay).
+- **Compact brand header**: Left side shows the project icon, health dot, and live cluster summary (e.g., `Leader hz1 · 3 peers` / `Single Online` / `No Quorum · Read-Only` / `Offline`). Right side provides **`+`** (new cross-node agent session), **`↻`** (manual refresh), and **`×`** (hide sidebar / close overlay). In borderless (`titlebar: "none"`) personal layouts such as **`herdr-t3`** and **`cohere-hc`**, the Mod automatically ensures `"window_drag": true` on its sidebar block so holding and dragging the blank top strip or brand area moves the window (and double-clicking maximizes/restores), while all buttons, tabs, and scrollable content stop propagation cleanly.
 - After hiding the sidebar, open the Command Palette (`Cmd+Shift+P` / `app.palette`), choose **`Cohere HC: Open / Toggle Overlay`**, and click **`Restore Dock`** to bring back the docked sidebar (or choose **`Cohere HC: Switch to Cohere Layout`**).
 - **4 underlined primary tabs**: **`Sessions`** (live cross-node agent session orchestration), **`Hosts`** (two-zone host cards and detail telemetry dashboard), **`Inbox`** (approvals and blocked alerts, synced to the macOS Dock badge), and **`Tasks`** (`DAG Tasks` | `Artifacts` sub-tab switcher). The **`⚙`** settings icon at the right end of the tab bar appears **only when the active layout is `Cohere HC`** (`cohere-hc` or a clone of it), and hides automatically on all other layouts (`Herdr` / `main`, `Terminals`, etc.) and inside overlays/panes.
 - **Language switching**: Defaults to following the OS language (macOS primary `AppleLanguages`; Linux/Windows system locale). To override manually, press **`Cmd+Shift+P`**, select **`Cohere HC: Language...`**, and choose `Follow System`, `Simplified Chinese`, or `English` (persisted in `~/.config/herdr-app/shared.json`).
@@ -537,7 +537,7 @@ Use either the installer script or manual symlinks:
   - Filter pills: `All`, `Attention`, `Working`, `Done` (plus a dismissible `Host: <name> ×` pill when jumping from a Host Detail view).
   - Source chip: **`Use Focused as Source`** when unset; turns warm **`Source: host · name ×`** once selected, and places an orange pin badge on that session's icon.
 - **Grouped rounded rows**: Automatically grouped by urgency (`Needs Attention` → `Done` → `Working` → `Idle` → `Shell` → `Finished`); click any group header to collapse/expand. Each row displays:
-  - Left `34×34` Agent brand icon (auto-detects Antigravity / Claude / Codex / Gemini / Pi / Cohere / Terminal);
+  - Left `34×34` Agent brand icon (auto-detects Antigravity / Claude / Codex / Grok Build / Copilot CLI / Gemini / Pi / OpenCode / Cursor / Aider / Amp / Cohere, plus a custom-agent fallback for any unknown CLI reporting OSC 7501 status or configured in `programs.json`);
   - Two-line summary: `● host · session title` and `status · address · ~/live-cwd` (long paths truncate from the left to keep the deepest directory visible);
   - Right-side quick **`↗`** focus/jump icon (for local or paired `hc machine` hosts) and live status glyph (`Working` spinner / `Done` check / `Blocked` alert).
 - **Click any session row** to expand its inline action drawer (**one row expanded at a time**):
@@ -565,7 +565,7 @@ Use either the installer script or manual symlinks:
 ### 7.6 macOS Herdr UI Interactive Checklist (Including Cross-Node Agent Panels)
 With the `cohere-hc` layout loaded, verify each item interactively:
 - [ ] **`Sessions` tab · Spawn a new Agent session**:
-  - Click **`+`** in the top-right to open **`New Cross-Node Agent Session`**. Choose a local or remote online `herdr-core` host, preset (e.g., `Claude` / `Codex`), name, working directory (test **`Focused Dir`**), and initial prompt. Keep **`Show in Space`** enabled and click **`Launch Agent`**; confirm it launches on the target host and appears in both the session list and right-hand terminal pane.
+  - Click **`+`** in the top-right to open **`New Cross-Node Agent Session`**. Choose a local or remote online `herdr-core` host, preset (e.g., `Claude` / `Codex` / `Grok` / `Copilot` / `Gemini` / `OpenCode`, any extra agent from `programs.json`, or **`Custom...`** for arbitrary CLI commands), name, working directory (test **`Focused Dir`**), and initial prompt (`cohere-hc` adapts `-i` / `--prompt` / `--message` flags automatically). Keep **`Show in Space`** enabled and click **`Launch Agent`**; confirm it launches on the target host and appears in both the session list and right-hand terminal pane.
 - [ ] **`Sessions` tab · Grouped layout, status & preview**:
   - Confirm sessions group as `Needs Attention` / `Done` / `Working` / `Idle` / `Shell` / `Finished` with live OSC 7501 state. Expand a row and click **`Preview`** to toggle remote screen output, then test **`Focus`** (and the row's quick **`↗`** icon).
 - [ ] **`Sessions` tab · Send message & context handoff**:
@@ -578,11 +578,11 @@ With the `cohere-hc` layout loaded, verify each item interactively:
 - [ ] **Dynamic `⚙` settings button & language switcher**:
   - When switched to the **`Cohere HC`** layout, confirm **`⚙`** appears at the right end of the tab bar and opens Herdr App Settings. Switch back to **`Herdr`** (`main`) or open as an overlay and confirm **`⚙`** disappears.
   - Press **`Cmd+Shift+P`**, run **`Cohere HC: Language...`**, and cycle through `Follow System` / `Simplified Chinese` / `English`; confirm labels and dialogs update live and persist.
-- [ ] **Autonomous sub-agent coordination (Skill + templates + guardrails)**:
-  - Run `cohere-hc skill install --target all` (or `./scripts/install.sh --role desktop`) and confirm `~/.claude/skills/cohere-hc-panels/SKILL.md`, `~/.codex/skills/cohere-hc-panels/SKILL.md`, `~/.gemini/config/skills/cohere-hc-panels/SKILL.md`, `~/.config/herdr-core/templates/cohere-lead.md`, `cohere-worker.md`, and `~/.config/herdr-app/AGENTS.local.md` exist.
-  - Generate a scoped `agent.json` (`role: "agent"`) via `cohere-hc coord write-agent-config`, start `Lead Agent` (`cohere-lead` template) in `herdr-app`, and ask it to call a cross-node sub-agent. Confirm:
+- [ ] **Autonomous sub-agent coordination (Skill + templates + guardrails · Panel & NoPanel)**:
+  - Run `cohere-hc skill install --target all` (or `./scripts/install.sh --role desktop|worker|coordinator`, or push remotely with `cohere-hc skill install --host all --target all`) and confirm `SKILL.md` is installed across all 10 agent ecosystems (`~/.claude/skills/`, `~/.codex/skills/`, `~/.grok/skills/`, `~/.copilot/skills/`, `~/.gemini/skills/`, `~/.gemini/config/skills/`, `~/.pi/agent/skills/`, `~/.config/opencode/skills/`, `~/.cursor/skills/`, and `~/.agents/skills/cohere-hc-panels/SKILL.md`), plus `~/.config/herdr-core/templates/cohere-lead.md`, `cohere-worker.md`, and `~/.config/herdr-app/AGENTS.local.md`.
+  - Confirm `agent.json` (`role: "agent"`) is auto-maintained on non-witness coordinators (and picked up automatically when `client.json` is absent or via `COHERE_HC_CLIENT_CONFIG`), start `Lead Agent` (`cohere-lead` template) in `herdr-app`, and verify:
     1. Child agent cards show `by <actor>` / `from <source>` labels in the Mod.
-    2. The agent can run `panel spawn / read / send / handoff / call / wait` and clean up its own `cohere.panel=1` child panels.
+    2. **Panel & NoPanel flows** work both in-node (omitting `--host` or passing `self`) and cross-node (`--host <name|core.id>`): `panel spawn` / `read` / `send` / `handoff` / `call` / `wait`, headless `panel call --no-panel --auto-clean --wait`, and one-shot `panel exec [--raw]`.
     3. Attempting `--force` on a `blocked` prompt returns `403 agent_force_forbidden`, attempting `panel kill` on an ordinary user shell returns `403 agent_panel_scope_forbidden`, and attempting `approve plan` returns `403 agent_role_forbidden`.
 - [ ] **Global pool & all 4 approval card categories**:
   - Open **`Inbox`** and verify plan approvals, busy exceptions, transfers (inbound/outbound), and question / review / `unknown` safety-lock cards along with the Dock unread badge (`setBadge`).

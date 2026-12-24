@@ -27,7 +27,7 @@ RAFT_ADDR="127.0.0.1:7421"
 ADVERTISE_HTTP=""
 BOOTSTRAP=0
 JOIN_URL=""
-INSTALL_SKILLS=0
+INSTALL_SKILLS=1
 WITH_WORKER=0
 
 while [[ $# -gt 0 ]]; do
@@ -49,11 +49,12 @@ while [[ $# -gt 0 ]]; do
     --bootstrap) BOOTSTRAP=1; shift ;;
     --join) JOIN_URL="$2"; shift 2 ;;
     --install-skills) INSTALL_SKILLS=1; shift ;;
+    --no-install-skills) INSTALL_SKILLS=0; shift ;;
     --with-worker) WITH_WORKER=1; shift ;;
     -h|--help)
       echo "Usage: $0 [--role local|desktop|worker|coordinator|witness] [--with-worker] [--mode single|cluster] [--transport auto|hc|ssh]"
       echo "          [--ssh-bin PATH] [--ssh-port PORT] [--listen ADDR] [--raft-addr ADDR] [--advertise-http URL] [--node-id ID] [--bootstrap | --join URL]"
-      echo "          [--install-skills] [--bin-dir DIR] [--state-dir DIR]"
+      echo "          [--install-skills|--no-install-skills] [--bin-dir DIR] [--state-dir DIR]"
       exit 0
       ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
@@ -78,8 +79,12 @@ if [[ "$ROLE" == "desktop" || "$ROLE" == "local" ]]; then
   INSTALL_SKILLS=1
 fi
 
+if [[ "$ROLE" == "witness" ]]; then
+  INSTALL_SKILLS=0
+fi
+
 if [[ "$INSTALL_SKILLS" -eq 1 ]]; then
-  echo "[2b/3] Installing cohere-hc agent skill, herdr-core templates, and herdr-app AGENTS.local.md..."
+  echo "[2b/3] Installing cohere-hc agent skill (Claude/Codex/Gemini/Antigravity/Pi/.agents), herdr-core templates, and herdr-app AGENTS.local.md..."
   "$PREFIX/cohere-hc" skill install --target all >/dev/null || echo "warning: skill install skipped"
 fi
 

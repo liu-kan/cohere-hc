@@ -817,6 +817,7 @@ var agentAllowedActions = map[string]bool{
 	"goal.create":       true,
 	"plan.create":       true,
 	"panel.spawn":       true,
+	"panel.exec":        true,
 	"panel.rename":      true,
 	"panel.read":        true,
 	"panel.send":        true,
@@ -1458,6 +1459,21 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b, _ := json.Marshal(info)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.exec":
+		var p ExecPanelRequest
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid panel.exec payload: " + err.Error()})
+			return
+		}
+		res, err := s.Coord.ExecPanel(ctx, p)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(res)
 		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
 		return
 

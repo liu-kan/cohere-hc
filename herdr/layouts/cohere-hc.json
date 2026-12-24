@@ -10,6 +10,7 @@
     {
       "id": "cohere-hc",
       "type": "block",
+      "window_drag": true,
       "size": {
         "px": 380
       },

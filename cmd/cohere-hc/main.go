@@ -135,17 +135,19 @@ Projects, Plans, Tasks & Approvals:
   transfer execute <transfer_id>
   artifact ls [--task <id>]
 
-Herdr Mod Thin Client & Cross-Node Agent Panels:
-  panel ls [--host <id>] [--all]
-  panel spawn [--host <id>] [--name NAME] [--cwd DIR] [--space ID] [--tab ID] [--prompt TEXT] -- <argv...>
-  panel rename [--host <id>] --terminal <addr> --name <new-name>
-  panel read [--host <id>] --terminal <addr> [--lines 80]
-  panel send [--host <id>] --terminal <addr> [--if idle|working] [--force] --text <msg>
-  panel handoff [--from-host <id>] [--from <addr>] [--to-host <id>] --to <addr> [--note TEXT] [--lines 60]
-  panel call [--from-host <id>] [--from <addr>] [--to-host <id>] [--to <addr> | --spawn-argv '["claude"]']
-             [--name NAME] [--cwd DIR] [--result-file PATH] [--auto-reply=true] --prompt <msg>
+Herdr Mod Thin Client & Cross-Node Agent Panels / NoPanel:
+  panel ls [--host <id|name|self>] [--all]
+  panel spawn [--host <id|name|self>] [--name NAME] [--cwd DIR] [--no-panel] [--space ID] [--tab ID] [--prompt TEXT] -- <argv...>
+  panel exec [--host <id|name|self>] [--cwd DIR] [--timeout 120s] [--raw] -- <argv...>
+  panel rename [--host <id|name|self>] --terminal <addr> --name <new-name>
+  panel read [--host <id|name|self>] --terminal <addr> [--lines 80]
+  panel send [--host <id|name|self>] --terminal <addr> [--if idle|working] [--force] --text <msg>
+  panel handoff [--from-host <id>] [--from <addr>] [--to-host <id|name|self>] --to <addr> [--note TEXT] [--lines 60]
+  panel call [--from-host <id>] [--from <addr>] [--to-host <id|name|self>] [--to <addr> | --spawn-argv '["claude"]']
+             [--name NAME] [--cwd DIR] [--no-panel] [--auto-clean] [--wait] [--timeout 180s] [--result-file PATH]
+             [--auto-reply=true] --prompt <msg>
   panel wait <call_id> [--timeout 180s] [--interval 1s]
-  panel calls | cancel <call_id> [--kill] | interrupt --host <id> --terminal <addr> | kill --host <id> --terminal <addr>
+  panel calls | cancel <call_id> [--kill] | interrupt --host <id|name|self> --terminal <addr> | kill --host <id|name|self> --terminal <addr>
   mod snapshot [--project <id>] [--limit 100] [--offset 0]
   mod events --since <seq> [--limit 200]
   mod panels [--host <id>] [--all]
@@ -485,6 +487,29 @@ func cmdCoord(args []string) error {
 			}
 		}
 
+		// Auto-maintain a local scoped agent.json (0600, role="agent", never touching client.json)
+		// on non-witness coordinator hosts so existing agents on this node work out of the box.
+		if !*witness {
+			seenURL := map[string]bool{baseURL: true}
+			agentURLs := []string{baseURL}
+			if peers, pErr := st.ListClusterPeers(ctx); pErr == nil {
+				for _, peer := range peers {
+					u := strings.TrimRight(strings.TrimSpace(peer.HTTPURL), "/")
+					if u != "" && !seenURL[u] {
+						seenURL[u] = true
+						agentURLs = append(agentURLs, u)
+					}
+				}
+			}
+			_ = api.SaveClientConfig(api.DefaultAgentConfigPath(), api.ClientConfig{
+				CoordinatorURL:  baseURL,
+				CoordinatorURLs: agentURLs,
+				Token:           tokens.AgentToken,
+				Role:            domain.RoleAgent,
+				ActorName:       "agent-" + *nodeID,
+			})
+		}
+
 		if *mode == "single" {
 			if _, err := coord.SyncHosts(ctx); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: initial host sync failed: %v\n", err)
@@ -726,7 +751,7 @@ func cmdCoord(args []string) error {
 	case "write-agent-config":
 		fs := flag.NewFlagSet("coord write-agent-config", flag.ContinueOnError)
 		stateDir := fs.String("state-dir", api.DefaultStateDir(), "Coordinator state directory containing tokens.json")
-		dest := fs.String("dest", filepath.Join(filepath.Dir(api.DefaultClientConfigPath()), "agent.json"), "Destination path for scoped agent client config (0600)")
+		dest := fs.String("dest", api.DefaultAgentConfigPath(), "Destination path for scoped agent client config (0600)")
 		urls := fs.String("urls", "", "Comma-separated coordinator URLs (default from existing client.json or http://127.0.0.1:7420)")
 		actor := fs.String("actor", "herdr-agent", "Agent actor name recorded in audit events")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -1492,30 +1517,73 @@ func cmdArtifact(args []string) error {
 	return printJSON(filtered)
 }
 
+func detectLocalHostID(ctx context.Context) string {
+	if envID := strings.TrimSpace(os.Getenv("COHERE_HOST_ID")); envID != "" {
+		return envID
+	}
+	hcBin := transport.ResolveHCBinary("hc")
+	available := false
+	if filepath.IsAbs(hcBin) {
+		if _, err := os.Stat(hcBin); err == nil {
+			available = true
+		}
+	} else if _, err := exec.LookPath(hcBin); err == nil {
+		available = true
+	}
+	if !available {
+		return ""
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	if id, err := transport.NewHCTargetTransport(hcBin).ProbeHost(pCtx, transport.HostTarget{TransportMode: "local_hc"}); err == nil && id.CoreID != "" {
+		return id.CoreID
+	}
+	return ""
+}
+
 func detectCallerIdentity(ctx context.Context, explicitHost, explicitTerm string) (string, string) {
 	term := strings.TrimSpace(explicitTerm)
 	if term == "" {
 		term = strings.TrimSpace(os.Getenv("HC_TERMINAL_ID"))
 	}
 	host := strings.TrimSpace(explicitHost)
-	if host == "" {
-		host = strings.TrimSpace(os.Getenv("COHERE_HOST_ID"))
-	}
-	if host == "" && term != "" {
-		if _, err := exec.LookPath("hc"); err == nil {
-			pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			defer cancel()
-			if id, err := transport.NewHCTargetTransport("hc").ProbeHost(pCtx, transport.HostTarget{TransportMode: "local_hc"}); err == nil && id.CoreID != "" {
-				host = id.CoreID
-			}
-		}
+	if host == "" || strings.EqualFold(host, "self") || strings.EqualFold(host, "local") {
+		host = detectLocalHostID(ctx)
 	}
 	return host, term
 }
 
+func resolveTargetHost(ctx context.Context, explicitHost string) string {
+	h := strings.TrimSpace(explicitHost)
+	if h == "" || strings.EqualFold(h, "self") || strings.EqualFold(h, "local") {
+		return detectLocalHostID(ctx)
+	}
+	return h
+}
+
+func waitPanelCall(ctx context.Context, cli *api.Client, callID string, timeout, pollInt time.Duration) (domain.PanelCall, error) {
+	if pollInt < 100*time.Millisecond {
+		pollInt = 100 * time.Millisecond
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		pc, err := cli.GetPanelCall(ctx, callID)
+		if err != nil {
+			return domain.PanelCall{}, err
+		}
+		if pc.Status != domain.PanelCallWaiting {
+			return pc, nil
+		}
+		if time.Now().After(deadline) {
+			return pc, fmt.Errorf("timed out waiting for panel call %s (still waiting)", callID)
+		}
+		time.Sleep(pollInt)
+	}
+}
+
 func cmdPanel(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: cohere-hc panel ls|spawn|rename|read|send|handoff|call|wait|calls|cancel|interrupt|kill ...")
+		return errors.New("usage: cohere-hc panel ls|spawn|exec|rename|read|send|handoff|call|wait|calls|cancel|interrupt|kill ...")
 	}
 	cli, err := mustClient()
 	if err != nil {
@@ -1525,21 +1593,26 @@ func cmdPanel(args []string) error {
 	switch args[0] {
 	case "ls":
 		fs := flag.NewFlagSet("panel ls", flag.ContinueOnError)
-		hostID := fs.String("host", "", "Filter by host ID")
+		hostID := fs.String("host", "", "Filter by host ID, name, or self/local")
 		all := fs.Bool("all", false, "Include finished terminals")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		res, err := cli.Panels(ctx, *hostID, *all)
+		filterHost := strings.TrimSpace(*hostID)
+		if strings.EqualFold(filterHost, "self") || strings.EqualFold(filterHost, "local") {
+			filterHost = resolveTargetHost(ctx, filterHost)
+		}
+		res, err := cli.Panels(ctx, filterHost, *all)
 		if err != nil {
 			return err
 		}
 		return printJSON(res)
 	case "spawn":
 		fs := flag.NewFlagSet("panel spawn", flag.ContinueOnError)
-		hostID := fs.String("host", "", "Target host ID (default local/first online)")
+		hostID := fs.String("host", "", "Target host ID, name, or self/local (default local host)")
 		name := fs.String("name", "", "Optional unique terminal name")
 		cwd := fs.String("cwd", "", "Working directory on target host")
+		noPanel := fs.Bool("no-panel", false, "Headless background mode (never attach herdr.space/herdr.tab)")
 		space := fs.String("space", "", "Optional herdr.space ID to surface in herdr-app")
 		tab := fs.String("tab", "", "Optional herdr.tab ID")
 		prompt := fs.String("prompt", "", "Optional initial prompt passed as final argv")
@@ -1551,11 +1624,12 @@ func cmdPanel(args []string) error {
 			return errors.New("argv required after flags (e.g. -- claude)")
 		}
 		resp, err := cli.Command(ctx, "", "panel.spawn", api.SpawnPanelRequest{
-			HostID:     *hostID,
+			HostID:     resolveTargetHost(ctx, *hostID),
 			Name:       *name,
 			Argv:       argv,
 			Prompt:     *prompt,
 			Cwd:        *cwd,
+			NoPanel:    *noPanel,
 			HerdrSpace: *space,
 			HerdrTab:   *tab,
 		})
@@ -1563,9 +1637,52 @@ func cmdPanel(args []string) error {
 			return err
 		}
 		return printJSON(resp)
+	case "exec":
+		fs := flag.NewFlagSet("panel exec", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Target host ID, name, or self/local (default local host)")
+		cwd := fs.String("cwd", "", "Working directory on target host")
+		timeout := fs.Duration("timeout", 120*time.Second, "Execution timeout (capped at 600s)")
+		raw := fs.Bool("raw", false, "Write stdout/stderr directly and exit with remote exit code")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		argv := fs.Args()
+		if len(argv) == 0 {
+			return errors.New("argv required after flags (e.g. -- uname -a)")
+		}
+		timeoutSec := int(timeout.Seconds())
+		if timeoutSec <= 0 {
+			timeoutSec = 120
+		}
+		resp, err := cli.Command(ctx, "", "panel.exec", api.ExecPanelRequest{
+			HostID:     resolveTargetHost(ctx, *hostID),
+			Argv:       argv,
+			Cwd:        *cwd,
+			TimeoutSec: timeoutSec,
+		})
+		if err != nil {
+			return err
+		}
+		if *raw {
+			var res api.ExecPanelResult
+			if err := json.Unmarshal(resp.Result, &res); err != nil {
+				return err
+			}
+			if res.Stdout != "" {
+				_, _ = os.Stdout.WriteString(res.Stdout)
+			}
+			if res.Stderr != "" {
+				_, _ = os.Stderr.WriteString(res.Stderr)
+			}
+			if res.ExitCode != 0 {
+				os.Exit(res.ExitCode)
+			}
+			return nil
+		}
+		return printJSON(resp)
 	case "rename":
 		fs := flag.NewFlagSet("panel rename", flag.ContinueOnError)
-		hostID := fs.String("host", "", "Target host ID")
+		hostID := fs.String("host", "", "Target host ID, name, or self/local")
 		term := fs.String("terminal", "", "Target terminal address or name")
 		name := fs.String("name", "", "New display name (empty string clears custom override)")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -1575,7 +1692,7 @@ func cmdPanel(args []string) error {
 			return errors.New("--terminal is required")
 		}
 		resp, err := cli.Command(ctx, "", "panel.rename", map[string]any{
-			"host_id": *hostID, "terminal": *term, "name": *name,
+			"host_id": resolveTargetHost(ctx, *hostID), "terminal": *term, "name": *name,
 		})
 		if err != nil {
 			return err
@@ -1583,7 +1700,7 @@ func cmdPanel(args []string) error {
 		return printJSON(resp)
 	case "read":
 		fs := flag.NewFlagSet("panel read", flag.ContinueOnError)
-		hostID := fs.String("host", "", "Target host ID")
+		hostID := fs.String("host", "", "Target host ID, name, or self/local")
 		term := fs.String("terminal", "", "Target terminal address or name")
 		lines := fs.Int("lines", 80, "History lines above visible screen")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -1593,7 +1710,7 @@ func cmdPanel(args []string) error {
 			return errors.New("--terminal is required")
 		}
 		resp, err := cli.Command(ctx, "", "panel.read", map[string]any{
-			"host_id": *hostID, "terminal": *term, "lines": *lines,
+			"host_id": resolveTargetHost(ctx, *hostID), "terminal": *term, "lines": *lines,
 		})
 		if err != nil {
 			return err
@@ -1601,7 +1718,7 @@ func cmdPanel(args []string) error {
 		return printJSON(resp)
 	case "send":
 		fs := flag.NewFlagSet("panel send", flag.ContinueOnError)
-		hostID := fs.String("host", "", "Target host ID")
+		hostID := fs.String("host", "", "Target host ID, name, or self/local")
 		term := fs.String("terminal", "", "Target terminal address or name")
 		text := fs.String("text", "", "Message text to paste and submit")
 		ifStatus := fs.String("if", "", "Only send if target status matches (idle|working)")
@@ -1613,7 +1730,7 @@ func cmdPanel(args []string) error {
 			return errors.New("--terminal and --text are required")
 		}
 		resp, err := cli.Command(ctx, "", "panel.send", api.SendPanelRequest{
-			HostID: *hostID, Terminal: *term, Text: *text, IfStatus: *ifStatus, Force: *force,
+			HostID: resolveTargetHost(ctx, *hostID), Terminal: *term, Text: *text, IfStatus: *ifStatus, Force: *force,
 		})
 		if err != nil {
 			return err
@@ -1623,7 +1740,7 @@ func cmdPanel(args []string) error {
 		fs := flag.NewFlagSet("panel handoff", flag.ContinueOnError)
 		fromHost := fs.String("from-host", "", "Source host ID (auto-detected from $COHERE_HOST_ID or local hc)")
 		fromTerm := fs.String("from", "", "Source terminal address (auto-detected from $HC_TERMINAL_ID)")
-		toHost := fs.String("to-host", "", "Target host ID")
+		toHost := fs.String("to-host", "", "Target host ID, name, or self/local")
 		toTerm := fs.String("to", "", "Target terminal address")
 		note := fs.String("note", "", "Optional operator note")
 		lines := fs.Int("lines", 60, "Lines to excerpt from source panel")
@@ -1634,7 +1751,7 @@ func cmdPanel(args []string) error {
 		srcHost, srcTerm := detectCallerIdentity(ctx, *fromHost, *fromTerm)
 		resp, err := cli.Command(ctx, "", "panel.handoff", api.HandoffPanelRequest{
 			SourceHostID: srcHost, SourceTerminal: srcTerm,
-			TargetHostID: *toHost, TargetTerminal: *toTerm,
+			TargetHostID: resolveTargetHost(ctx, *toHost), TargetTerminal: *toTerm,
 			Note: *note, Lines: *lines, IfStatus: *ifStatus,
 		})
 		if err != nil {
@@ -1645,18 +1762,28 @@ func cmdPanel(args []string) error {
 		fs := flag.NewFlagSet("panel call", flag.ContinueOnError)
 		fromHost := fs.String("from-host", "", "Optional source host ID to receive auto-reply (auto-detected from $COHERE_HOST_ID or local hc)")
 		fromTerm := fs.String("from", "", "Optional source terminal address to receive auto-reply (auto-detected from $HC_TERMINAL_ID)")
-		toHost := fs.String("to-host", "", "Target host ID")
+		toHost := fs.String("to-host", "", "Target host ID, name, or self/local (default local host)")
 		toTerm := fs.String("to", "", "Existing target terminal address (omit with --spawn-argv)")
 		spawnArgvJSON := fs.String("spawn-argv", "", "Optional JSON argv array to spawn a fresh helper panel")
 		spawnName := fs.String("name", "", "Optional name for spawned helper")
 		spawnCwd := fs.String("cwd", "", "Optional cwd for spawned helper")
+		noPanel := fs.Bool("no-panel", false, "Headless spawn without attaching herdr.space/herdr.tab")
+		autoClean := fs.Bool("auto-clean", false, "Auto-terminate temporary spawned sub-agent after capturing reply")
 		space := fs.String("space", "", "Optional herdr.space ID for spawned helper")
 		resultFile := fs.String("result-file", "", "Optional file path on target host to read as reply")
 		autoReply := fs.Bool("auto-reply", true, "Automatically deliver target output back to source panel")
+		waitNow := fs.Bool("wait", false, "Wait synchronously for completion and print final call JSON (defaults --auto-reply=false)")
+		timeout := fs.Duration("timeout", 180*time.Second, "Maximum wait duration when --wait is set")
+		pollInt := fs.Duration("interval", time.Second, "Poll interval when --wait is set")
 		prompt := fs.String("prompt", "", "Sub-task prompt")
 		ifStatus := fs.String("if", "", "Only send if target status matches (idle|working)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+		setFlags := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+		if *waitNow && !setFlags["auto-reply"] {
+			*autoReply = false
 		}
 		var spawnArgv []string
 		if *spawnArgvJSON != "" {
@@ -1667,15 +1794,42 @@ func cmdPanel(args []string) error {
 		srcHost, srcTerm := detectCallerIdentity(ctx, *fromHost, *fromTerm)
 		resp, err := cli.Command(ctx, "", "panel.call", api.CallPanelRequest{
 			SourceHostID: srcHost, SourceTerminal: srcTerm,
-			TargetHostID: *toHost, TargetTerminal: *toTerm,
+			TargetHostID: resolveTargetHost(ctx, *toHost), TargetTerminal: *toTerm,
 			SpawnArgv: spawnArgv, SpawnName: *spawnName, SpawnCwd: *spawnCwd,
+			NoPanel: *noPanel, AutoClean: *autoClean,
 			HerdrSpace: *space, Prompt: *prompt, AutoReply: *autoReply,
 			ResultFile: *resultFile, IfStatus: *ifStatus,
 		})
 		if err != nil {
 			return err
 		}
-		return printJSON(resp)
+		if !*waitNow {
+			return printJSON(resp)
+		}
+		var created domain.PanelCall
+		if err := json.Unmarshal(resp.Result, &created); err != nil {
+			return err
+		}
+		finalCall, waitErr := waitPanelCall(ctx, cli, created.ID, *timeout, *pollInt)
+		if waitErr != nil {
+			_ = printJSON(map[string]any{"timeout": true, "call": finalCall})
+			return waitErr
+		}
+		if err := printJSON(finalCall); err != nil {
+			return err
+		}
+		switch finalCall.Status {
+		case domain.PanelCallFailed, domain.PanelCallCanceled, domain.PanelCallBlocked:
+			msg := finalCall.ErrorMessage
+			if msg == "" {
+				msg = finalCall.BlockedMessage
+			}
+			if msg != "" {
+				return fmt.Errorf("panel call %s ended with status %s: %s", finalCall.ID, finalCall.Status, msg)
+			}
+			return fmt.Errorf("panel call %s ended with status %s", finalCall.ID, finalCall.Status)
+		}
+		return nil
 	case "wait":
 		if len(args) < 2 {
 			return errors.New("call_id required (usage: cohere-hc panel wait <call_id> [--timeout 180s])")
@@ -1687,24 +1841,12 @@ func cmdPanel(args []string) error {
 		if err := fs.Parse(args[2:]); err != nil {
 			return err
 		}
-		if *pollInt < 100*time.Millisecond {
-			*pollInt = 100 * time.Millisecond
+		pc, waitErr := waitPanelCall(ctx, cli, callID, *timeout, *pollInt)
+		if waitErr != nil {
+			_ = printJSON(map[string]any{"timeout": true, "call": pc})
+			return waitErr
 		}
-		deadline := time.Now().Add(*timeout)
-		for {
-			pc, err := cli.GetPanelCall(ctx, callID)
-			if err != nil {
-				return err
-			}
-			if pc.Status != domain.PanelCallWaiting {
-				return printJSON(pc)
-			}
-			if time.Now().After(deadline) {
-				_ = printJSON(map[string]any{"timeout": true, "call": pc})
-				return fmt.Errorf("timed out waiting for panel call %s (still waiting)", callID)
-			}
-			time.Sleep(*pollInt)
-		}
+		return printJSON(pc)
 	case "calls":
 		snap, err := cli.Snapshot(ctx, "", 1, 0)
 		if err != nil {
@@ -1730,7 +1872,7 @@ func cmdPanel(args []string) error {
 		return printJSON(resp)
 	case "interrupt":
 		fs := flag.NewFlagSet("panel interrupt", flag.ContinueOnError)
-		hostID := fs.String("host", "", "Target host ID")
+		hostID := fs.String("host", "", "Target host ID, name, or self/local")
 		term := fs.String("terminal", "", "Target terminal address")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -1739,7 +1881,7 @@ func cmdPanel(args []string) error {
 			return errors.New("--terminal is required")
 		}
 		resp, err := cli.Command(ctx, "", "panel.interrupt", map[string]any{
-			"host_id": *hostID, "terminal": *term,
+			"host_id": resolveTargetHost(ctx, *hostID), "terminal": *term,
 		})
 		if err != nil {
 			return err
@@ -1747,7 +1889,7 @@ func cmdPanel(args []string) error {
 		return printJSON(resp)
 	case "kill":
 		fs := flag.NewFlagSet("panel kill", flag.ContinueOnError)
-		hostID := fs.String("host", "", "Target host ID")
+		hostID := fs.String("host", "", "Target host ID, name, or self/local")
 		term := fs.String("terminal", "", "Target terminal address")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -1756,7 +1898,7 @@ func cmdPanel(args []string) error {
 			return errors.New("--terminal is required")
 		}
 		resp, err := cli.Command(ctx, "", "panel.kill", map[string]any{
-			"host_id": *hostID, "terminal": *term,
+			"host_id": resolveTargetHost(ctx, *hostID), "terminal": *term,
 		})
 		if err != nil {
 			return err

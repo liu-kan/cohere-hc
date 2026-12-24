@@ -101,6 +101,7 @@ export const MESSAGES = {
     transport_hc: "HC 节点",
     transport_local: "本机直连",
     brand_terminal: "终端",
+    brand_agent: "Agent",
 
     // Filters & Source Chip
     filter_all: "全部 {count}",
@@ -127,6 +128,9 @@ export const MESSAGES = {
     spawn_target_host: "目标主机",
     spawn_no_online_hosts: "暂无在线主机，请先到「主机」页接入",
     spawn_agent_type: "Agent 类型",
+    preset_custom: "自定义...",
+    spawn_ph_custom_cmd: "输入任意 Agent 命令 (如 grok -m grok-4 或 cursor-agent)",
+    notice_custom_cmd_empty: "请输入要启动的自定义 Agent 命令",
     spawn_ph_name: "面板名称 (可选，如 reviewer)",
     spawn_ph_cwd: "工作目录 (可选)",
     spawn_ph_prompt: "初始提示词 (可选)",
@@ -350,6 +354,7 @@ export const MESSAGES = {
     transport_hc: "HC Machine",
     transport_local: "Local Core",
     brand_terminal: "Terminal",
+    brand_agent: "Agent",
 
     // Filters & Source Chip
     filter_all: "All {count}",
@@ -376,6 +381,9 @@ export const MESSAGES = {
     spawn_target_host: "Target Host",
     spawn_no_online_hosts: "No online hosts. Connect one in the Hosts tab.",
     spawn_agent_type: "Agent Type",
+    preset_custom: "Custom...",
+    spawn_ph_custom_cmd: "Enter any agent command (e.g. grok -m grok-4 or cursor-agent)",
+    notice_custom_cmd_empty: "Please enter a custom agent command",
     spawn_ph_name: "Panel name (optional, e.g. reviewer)",
     spawn_ph_cwd: "Working directory (optional)",
     spawn_ph_prompt: "Initial prompt (optional)",

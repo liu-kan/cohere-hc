@@ -32,6 +32,18 @@ export const AGENT_BRANDS = {
     iconPath: "mods/cohere-hc/icons/agent-codex.svg",
     accent: "#818CF8",
   },
+  grok: {
+    id: "grok",
+    label: "Grok Build",
+    iconPath: "mods/cohere-hc/icons/agent-grok.svg",
+    accent: "#E2E8F0",
+  },
+  copilot: {
+    id: "copilot",
+    label: "Copilot CLI",
+    iconPath: "mods/cohere-hc/icons/agent-copilot.svg",
+    accent: "#34D399",
+  },
   gemini: {
     id: "gemini",
     label: "Gemini",
@@ -43,6 +55,36 @@ export const AGENT_BRANDS = {
     label: "Pi",
     iconPath: "mods/cohere-hc/icons/agent-pi.svg",
     accent: "#7C93F5",
+  },
+  opencode: {
+    id: "opencode",
+    label: "OpenCode",
+    iconPath: "mods/cohere-hc/icons/agent-opencode.svg",
+    accent: "#60A5FA",
+  },
+  cursor: {
+    id: "cursor",
+    label: "Cursor Agent",
+    iconPath: "mods/cohere-hc/icons/agent-opencode.svg",
+    accent: "#60A5FA",
+  },
+  aider: {
+    id: "aider",
+    label: "Aider",
+    iconPath: "mods/cohere-hc/icons/agent-custom.svg",
+    accent: "#34D399",
+  },
+  amp: {
+    id: "amp",
+    label: "Amp",
+    iconPath: "mods/cohere-hc/icons/agent-custom.svg",
+    accent: "#FB923C",
+  },
+  custom: {
+    id: "custom",
+    label: "Agent",
+    iconPath: "mods/cohere-hc/icons/agent-custom.svg",
+    accent: "#FBBF24",
   },
   cohere: {
     id: "cohere",
@@ -149,6 +191,92 @@ export function shouldShowAppSettingsButton(activeLayoutName, layoutTree = null,
   return isCohereHCLayout(activeLayoutName, layoutTree);
 }
 
+const SHIPPED_HERDR_LAYOUTS = new Set(["main", "terminals", "win98"]);
+
+/**
+ * Ensures the `cohere-hc` sidebar block in personal borderless layouts (e.g. `herdr-t3`, `cohere-hc`,
+ * clones) carries `"window_drag": true` so holding and dragging the blank top header strip moves
+ * the window on macOS/Linux/Windows. Skips shipped read-only layouts and floating blocks.
+ * Returns a deep-cloned patched layout tree when changes are needed, or `null` otherwise.
+ */
+export function patchCohereBlockWindowDrag(layoutTree, activeLayoutName) {
+  const name = String(activeLayoutName || "").trim();
+  if (!name || SHIPPED_HERDR_LAYOUTS.has(name) || !layoutTree || typeof layoutTree !== "object") {
+    return null;
+  }
+  const cloned = JSON.parse(JSON.stringify(layoutTree));
+  let changed = false;
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (node.content && typeof node.content === "object" && node.content.mod === "cohere-hc") {
+      if (node.window_drag !== true) {
+        node.window_drag = true;
+        changed = true;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+      }
+    }
+  };
+  walk(cloned);
+  return changed ? cloned : null;
+}
+
+/**
+ * Quote-aware command tokenizer for custom agent launches (supports `'...'`, `"..."`, and `\ `).
+ */
+export function parseCommandArgv(cmdLine) {
+  const s = String(cmdLine || "").trim();
+  if (!s) return [];
+  const out = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let hasToken = false;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch) && !inSingle && !inDouble) {
+      if (hasToken) {
+        out.push(cur);
+        cur = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) {
+    out.push(cur);
+  }
+  return out;
+}
+
 /**
  * Dynamically resolves panel boundary & divider colors from Herdr's active theme()
  * and live layout() tree so cards/hairlines match Herdr's native pane dividers 1:1.
@@ -191,12 +319,20 @@ export function hostDotColor(hostNameOrId) {
   return HOST_DOT_PALETTE[hash % HOST_DOT_PALETTE.length];
 }
 
+const PLAIN_SHELLS = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "pwsh", "powershell", "cmd", "cmd.exe"]);
+
 function matchBrandToken(text) {
   const s = String(text || "").toLowerCase();
   if (!s) return null;
   if (s.includes("antigravity") || /\bagy\b/.test(s)) return "antigravity";
   if (s.includes("claude")) return "claude";
   if (s.includes("codex") || s.includes("openai")) return "codex";
+  if (/\bgrok\b/.test(s) || s.includes("grok-build")) return "grok";
+  if (s.includes("copilot") || s.includes("gh-copilot")) return "copilot";
+  if (s.includes("opencode")) return "opencode";
+  if (s.includes("cursor-agent") || /\bcursor\b/.test(s)) return "cursor";
+  if (/\baider\b/.test(s)) return "aider";
+  if (/\bamp\b/.test(s)) return "amp";
   if (s.includes("gemini")) return "gemini";
   if (s.includes("cohere-lead") || s.includes("cohere-worker") || s.includes("cohere-hc")) return "cohere";
   if (/(^|[\/\s_-])pi([\/\s_-]|$)/.test(s)) return "pi";
@@ -220,6 +356,22 @@ export function classifyAgentBrand(panel, liveMeta = null, lang = "zh") {
     if (key && AGENT_BRANDS[key]) {
       return AGENT_BRANDS[key];
     }
+  }
+  const primaryBin =
+    Array.isArray(panel?.argv) && panel.argv[0]
+      ? String(panel.argv[0]).trim().split("/").pop().toLowerCase()
+      : "";
+  const isCustomAgent =
+    Boolean(panel?.osc_state) ||
+    liveMeta?.program?.agent === true ||
+    (panel?.labels?.["cohere.panel"] === "1" && Boolean(primaryBin) && !PLAIN_SHELLS.has(primaryBin));
+  if (isCustomAgent) {
+    const label =
+      liveMeta?.program?.name ||
+      panel?.foreground_name ||
+      (Array.isArray(panel?.argv) && panel.argv[0] ? String(panel.argv[0]).split("/").pop() : "") ||
+      tr(lang, "brand_agent");
+    return { ...AGENT_BRANDS.custom, label };
   }
   return { ...AGENT_BRANDS.terminal, label: tr(lang, "brand_terminal") };
 }

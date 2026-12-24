@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1150,5 +1151,211 @@ func TestListPanelsAndWorkerEventsDropCrossMachineMirrors(t *testing.T) {
 	case extra := <-evCh:
 		t.Fatalf("unexpected leaked mirror event: %+v", extra)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestConfigFallbackAndClientEnvPrecedence(t *testing.T) {
+	home := t.TempDir()
+	xdg := filepath.Join(home, ".config")
+	cfgDir := filepath.Join(xdg, "cohere-hc")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COHERE_HC_CLIENT_CONFIG", "")
+	t.Setenv("COHERE_HC_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	clientPath := filepath.Join(cfgDir, "client.json")
+	agentPath := filepath.Join(cfgDir, "agent.json")
+
+	// Neither exists -> defaults to client.json.
+	if got := api.DefaultClientConfigPath(); got != clientPath {
+		t.Fatalf("expected default %s, got %s", clientPath, got)
+	}
+
+	// Only agent.json exists -> automatically falls back to agent.json.
+	if err := os.WriteFile(agentPath, []byte(`{"token":"a","role":"agent"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := api.DefaultClientConfigPath(); got != agentPath {
+		t.Fatalf("expected fallback to %s, got %s", agentPath, got)
+	}
+
+	// Both exist -> client.json wins.
+	if err := os.WriteFile(clientPath, []byte(`{"token":"h","role":"human"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := api.DefaultClientConfigPath(); got != clientPath {
+		t.Fatalf("expected client.json %s when both exist, got %s", clientPath, got)
+	}
+
+	// Explicit COHERE_HC_CLIENT_CONFIG overrides COHERE_HC_CONFIG and files.
+	t.Setenv("COHERE_HC_CONFIG", "/tmp/old.json")
+	t.Setenv("COHERE_HC_CLIENT_CONFIG", "/tmp/override.json")
+	if got := api.DefaultClientConfigPath(); got != "/tmp/override.json" {
+		t.Fatalf("expected COHERE_HC_CLIENT_CONFIG override, got %s", got)
+	}
+}
+
+func TestNoPanelExecHostResolutionAndAutoClean(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "cohere.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mt := transport.NewMockTransport()
+	mt.AddHost(transport.HostIdentity{CoreID: "core-alpha-123456", CoreName: "gpu.pve", Online: true}, "")
+	mt.AddHost(transport.HostIdentity{CoreID: "core-beta-654321", CoreName: "macbook", Online: true}, "")
+
+	coord := api.NewCoordinator(st, mt, dir)
+	coord.SetLocalCoreID("core-alpha-123456")
+	if err := st.UpsertHost(ctx, domain.Host{ID: "core-alpha-123456", Name: "gpu.pve", TransportMode: "local_hc", Online: true, TotalResources: domain.ResourceSpec{Slots: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertHost(ctx, domain.Host{ID: "core-beta-654321", Name: "macbook", TransportMode: "ssh_hc", SSHTarget: "u@macbook", Online: true, TotalResources: domain.ResourceSpec{Slots: 2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	tokens := api.ServerTokens{HumanToken: "h-tok-np", AgentToken: "a-tok-np", ClusterSecret: "c-sec-np"}
+	srv := httptest.NewServer(api.NewServer(coord, tokens).Handler())
+	defer srv.Close()
+
+	agentCli := api.NewClient(api.ClientConfig{
+		CoordinatorURL: srv.URL,
+		Token:          tokens.AgentToken,
+		Role:           domain.RoleAgent,
+		ActorName:      "agent-caller",
+	})
+
+	// 1. panel.exec allowed for agent role; accepts host name, ID prefix, and self.
+	sampleFile := filepath.Join(dir, "probe.txt")
+	if err := os.WriteFile(sampleFile, []byte("nopanel-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"gpu.pve", "core-beta-", "self"} {
+		resp, err := agentCli.Command(ctx, "exec-"+target, "panel.exec", api.ExecPanelRequest{
+			HostID: target,
+			Argv:   []string{"cat", sampleFile},
+		})
+		if err != nil {
+			t.Fatalf("panel.exec target=%q failed: %v", target, err)
+		}
+		var er api.ExecPanelResult
+		if err := json.Unmarshal(resp.Result, &er); err != nil {
+			t.Fatal(err)
+		}
+		if er.ExitCode != 0 || er.Stdout != "nopanel-ok" {
+			t.Fatalf("unexpected panel.exec result for %q: %+v", target, er)
+		}
+		if target == "core-beta-" && er.HostID != "core-beta-654321" {
+			t.Fatalf("expected prefix core-beta- to resolve to core-beta-654321, got %s", er.HostID)
+		}
+		if target == "self" && er.HostID != "core-alpha-123456" {
+			t.Fatalf("expected self to resolve to local core-alpha-123456, got %s", er.HostID)
+		}
+	}
+
+	// Human approval gates remain strictly forbidden for agent role.
+	if _, err := agentCli.Command(ctx, "deny-appr", "plan.approve", map[string]any{"approval_id": "a1"}); err == nil || !strings.Contains(err.Error(), "agent_role_forbidden") {
+		t.Fatalf("expected agent_role_forbidden on plan.approve, got %v", err)
+	}
+
+	// 2. AutoClean on an existing terminal must be rejected.
+	existing, err := mt.RunTerminal(ctx, transport.HostTarget{HostID: "core-beta-654321"}, transport.RunTerminalReq{
+		Argv: []string{"sh"}, Name: "keep-me",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agentCli.Command(ctx, "bad-autoclean", "panel.call", api.CallPanelRequest{
+		TargetHostID:   "macbook",
+		TargetTerminal: existing.Address,
+		AutoClean:      true,
+		Prompt:         "should fail",
+	}); err == nil || !strings.Contains(err.Error(), "auto_clean") {
+		t.Fatalf("expected auto_clean rejection for existing terminal, got %v", err)
+	}
+
+	// 3. Headless NoPanel call with AutoClean=true & empty SourceTerminal (NoPanel caller).
+	callResp, err := agentCli.Command(ctx, "nopanel-call", "panel.call", api.CallPanelRequest{
+		TargetHostID: "macbook",
+		SpawnArgv:    []string{"claude"},
+		SpawnName:    "temp-worker",
+		HerdrSpace:   "sp-should-be-ignored",
+		NoPanel:      true,
+		AutoClean:    true,
+		AutoReply:    false,
+		Prompt:       "Check status",
+	})
+	if err != nil {
+		t.Fatalf("nopanel call failed: %v", err)
+	}
+	var pc domain.PanelCall
+	if err := json.Unmarshal(callResp.Result, &pc); err != nil {
+		t.Fatal(err)
+	}
+	ti, err := mt.GetTerminal(ctx, transport.HostTarget{HostID: "core-beta-654321"}, pc.TargetTerminal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ti.Labels["cohere.nopanel"] != "1" || ti.Labels["cohere.auto_clean"] != "1" || ti.Labels["herdr.space"] != "" {
+		t.Fatalf("expected nopanel+auto_clean labels without herdr.space, got %+v", ti.Labels)
+	}
+
+	// Simulate target finishing with output -> ReconcilePanelCalls captures reply and auto-kills spawned terminal.
+	mt.SetScreen("core-beta-654321", pc.TargetTerminal, "headless summary ready")
+	mt.EmitOSC("core-beta-654321", pc.TargetTerminal, transport.OSCStatus{State: "done", Msg: "complete"})
+	if err := coord.ReconcilePanelCalls(ctx); err != nil {
+		t.Fatalf("ReconcilePanelCalls: %v", err)
+	}
+	finalPC, err := st.GetPanelCall(ctx, pc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalPC.Status != domain.PanelCallReplied || !strings.Contains(finalPC.ReplyText, "headless summary ready") {
+		t.Fatalf("expected replied panel call with captured output, got %+v", finalPC)
+	}
+	tiAfter, err := mt.GetTerminal(ctx, transport.HostTarget{HostID: "core-beta-654321"}, pc.TargetTerminal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tiAfter.State != "finished" {
+		t.Fatalf("expected auto-cleaned temporary terminal to be finished/killed, got state=%s", tiAfter.State)
+	}
+}
+
+func TestBuildAgentSpawnArgvMultiAgentCLIs(t *testing.T) {
+	cases := []struct {
+		name   string
+		argv   []string
+		prompt string
+		want   []string
+	}{
+		{"claude", []string{"claude"}, "Fix bug", []string{"claude", "Fix bug"}},
+		{"codex", []string{"codex", "--no-daemon"}, "Review diff", []string{"codex", "--no-daemon", "Review diff"}},
+		{"grok", []string{"grok"}, "Refactor auth", []string{"grok", "Refactor auth"}},
+		{"copilot interactive", []string{"copilot"}, "Check tests", []string{"copilot", "-i", "Check tests"}},
+		{"copilot explicit -p preserved", []string{"copilot", "-p", "existing"}, "ignored", []string{"copilot", "-p", "existing"}},
+		{"gemini interactive", []string{"gemini"}, "Summarize", []string{"gemini", "-i", "Summarize"}},
+		{"opencode", []string{"opencode"}, "Run checks", []string{"opencode", "--prompt", "Run checks"}},
+		{"aider", []string{"aider"}, "Update docs", []string{"aider", "--message", "Update docs"}},
+		{"custom path binary", []string{"/usr/local/bin/custom-agent", "--fast"}, "Do work", []string{"/usr/local/bin/custom-agent", "--fast", "Do work"}},
+		{"empty prompt", []string{"copilot"}, "   ", []string{"copilot"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := api.BuildAgentSpawnArgv(tc.argv, tc.prompt)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("arg[%d]: got %q, want %q (full %v)", i, got[i], tc.want[i], got)
+				}
+			}
+		})
 	}
 }
