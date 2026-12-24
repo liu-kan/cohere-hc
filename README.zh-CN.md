@@ -293,3 +293,7 @@ cohere-hc coord backup --dest /backups/cohere-$(date +%F).db
 ## 安全边界声明
 
 `cohere-hc` 负责执行主机/模型准入策略、挂载防逃逸检查、角色权限隔离（`human` 与 `agent` Token）、Raft 多数派围栏，以及对协调端托管的跨域传输进行显式清单审批。**它不提供操作系统级沙箱或网络出口封禁**；运行中 Agent 的文件系统权限、模型端点访问与网络边界仍由操作者自行保障。
+
+## 许可证
+
+本项目采用 GNU Affero 通用公共许可证第 3 版（`AGPL-3.0-only`）。[许可证全文](LICENSE)

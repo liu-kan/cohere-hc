@@ -293,3 +293,7 @@ cohere-hc coord backup --dest /backups/cohere-$(date +%F).db
 ## Security Boundary Disclosure
 
 `cohere-hc` enforces host/model admission policies, mount anti-escape checks, role separation (`human` vs `agent` tokens), Raft quorum fencing, and explicit manifest approval for coordinator-managed cross-domain transfers. **It does not provide OS sandboxing or network egress blocking** for running agents; filesystem permissions, model endpoints, and agent network access remain the operator's responsibility.
+
+## License
+
+This project is licensed under the GNU Affero General Public License, version 3 (`AGPL-3.0-only`). [Full license text](LICENSE)
