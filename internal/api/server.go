@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -530,6 +532,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	case "host.add_ssh":
 		var p struct {
 			SSHTarget      string              `json:"ssh_target"`
+			SSHPort        int                 `json:"ssh_port"`
 			Name           string              `json:"name"`
 			HCBinary       string              `json:"hc_binary"`
 			HCSession      string              `json:"hc_session"`
@@ -541,9 +544,18 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ssh_target is required"})
 			return
 		}
+		if p.SSHPort < 0 || p.SSHPort > 65535 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ssh_port must be between 0 and 65535"})
+			return
+		}
+		dest, sshPort := transport.ParseSSHTarget(p.SSHTarget, p.SSHPort)
+		if sshPort == 0 {
+			sshPort = s.lookupPeerSSHPort(ctx, dest)
+		}
 		id, err := s.Coord.Transport.ProbeHost(ctx, transport.HostTarget{
 			TransportMode: "ssh_hc",
-			SSHTarget:     p.SSHTarget,
+			SSHTarget:     dest,
+			SSHPort:       sshPort,
 			HCBinary:      p.HCBinary,
 			HCSession:     p.HCSession,
 		})
@@ -556,7 +568,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			name = id.CoreName
 		}
 		if name == "" {
-			name = p.SSHTarget
+			name = dest
 		}
 		resSpec := p.TotalResources
 		if resSpec.Slots <= 0 {
@@ -566,7 +578,8 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			ID:                      id.CoreID,
 			Name:                    name,
 			TransportMode:           "ssh_hc",
-			SSHTarget:               p.SSHTarget,
+			SSHTarget:               dest,
+			SSHPort:                 sshPort,
 			HCBinary:                p.HCBinary,
 			HCSession:               p.HCSession,
 			Generation:              id.Generation,
@@ -593,6 +606,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			HCMachineName  string              `json:"hc_machine_name"`
 			TransportMode  string              `json:"transport_mode"`
 			SSHTarget      string              `json:"ssh_target"`
+			SSHPort        *int                `json:"ssh_port"`
 			HCBinary       string              `json:"hc_binary"`
 			HCSession      string              `json:"hc_session"`
 			Online         *bool               `json:"online"`
@@ -621,7 +635,22 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			h.TransportMode = p.TransportMode
 		}
 		if p.SSHTarget != "" {
-			h.SSHTarget = p.SSHTarget
+			explicitPort := 0
+			if p.SSHPort != nil {
+				explicitPort = *p.SSHPort
+			}
+			dest, parsedPort := transport.ParseSSHTarget(p.SSHTarget, explicitPort)
+			h.SSHTarget = dest
+			if parsedPort > 0 {
+				h.SSHPort = parsedPort
+			}
+		}
+		if p.SSHPort != nil {
+			if *p.SSHPort < 0 || *p.SSHPort > 65535 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ssh_port must be between 0 and 65535"})
+				return
+			}
+			h.SSHPort = *p.SSHPort
 		}
 		if p.HCBinary != "" {
 			h.HCBinary = p.HCBinary
@@ -1244,6 +1273,40 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unknown action: " + req.Action})
 	}
+}
+
+func (s *Server) lookupPeerSSHPort(ctx context.Context, sshDest string) int {
+	hostOnly := strings.TrimSpace(sshDest)
+	if at := strings.LastIndex(hostOnly, "@"); at >= 0 {
+		hostOnly = hostOnly[at+1:]
+	}
+	hostOnly = strings.Trim(hostOnly, "[]")
+	if hostOnly == "" {
+		return 0
+	}
+	peers, err := s.Coord.Store.ListClusterPeers(ctx)
+	if err != nil {
+		return 0
+	}
+	for _, peer := range peers {
+		if peer.SSHPort <= 0 {
+			continue
+		}
+		if strings.EqualFold(peer.NodeID, hostOnly) {
+			return peer.SSHPort
+		}
+		if peer.HTTPURL != "" {
+			if u, uErr := url.Parse(peer.HTTPURL); uErr == nil && strings.EqualFold(u.Hostname(), hostOnly) {
+				return peer.SSHPort
+			}
+		}
+		if peer.RaftAddr != "" {
+			if rh, _, sErr := net.SplitHostPort(peer.RaftAddr); sErr == nil && strings.EqualFold(rh, hostOnly) {
+				return peer.SSHPort
+			}
+		}
+	}
+	return 0
 }
 
 func (s *Server) writeApply(w http.ResponseWriter, req CommandRequest, res cluster.ApplyResult) {

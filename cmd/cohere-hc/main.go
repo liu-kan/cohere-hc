@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -91,7 +92,7 @@ Usage: cohere-hc <command> [options]
 
 Coordinator & Cluster:
   coord serve [--mode single|cluster] [--listen ADDR] [--state-dir DIR] [--local] [--config FILE]
-              [--transport auto|hc|ssh] [--ssh-bin PATH] [--node-id ID] [--raft-addr ADDR]
+              [--transport auto|hc|ssh] [--ssh-bin PATH] [--ssh-port PORT] [--node-id ID] [--raft-addr ADDR]
               [--advertise-http URL] [--bootstrap] [--join SEED_URL] [--witness]
               [--lt-torr 50] [--lt-times 2] [--lt-timeout 60s]
   coord cluster status | remove --node-id <id> | transfer-leader | rtt-policy [--lt-torr N] [--lt-times N] [--lt-timeout 60s]
@@ -102,7 +103,7 @@ Coordinator & Cluster:
   --skill | skill install [--target all]   Print or install agent coordination skill & herdr templates
 
 Nodes & Storage Domains:
-  host add --ssh <user@ts-host> [--name NAME] [--slots N] [--gpu N] [--tools ...] [--models ...]
+  host add --ssh <user@ts-host[:port]> [--ssh-port PORT] [--name NAME] [--slots N] [--gpu N] [--tools ...] [--models ...]
   host sync | ls | configure ...
   domain create --id <id> [--name NAME] [--restricted]
   mount add --host <id> --domain <d> --root <r> --path <abs> [--rw rw|ro] [--sentinel rel] [--sentinel-sha sha]
@@ -196,6 +197,13 @@ func cmdCoord(args []string) error {
 			defaultSSH = "ssh"
 		}
 		sshBin := fs.String("ssh-bin", defaultSSH, "Path to system ssh binary (or env COHERE_HC_SSH_BIN)")
+		defaultSSHPort := 0
+		if envPort := strings.TrimSpace(os.Getenv("COHERE_HC_SSH_PORT")); envPort != "" {
+			if p, pErr := strconv.Atoi(envPort); pErr == nil {
+				defaultSSHPort = p
+			}
+		}
+		sshPort := fs.Int("ssh-port", defaultSSHPort, "Announced local SSH port for this node (1..65535; persisted in cluster after join; or env COHERE_HC_SSH_PORT)")
 		nodeID := fs.String("node-id", "", "Unique Raft node ID (default hostname)")
 		raftAddr := fs.String("raft-addr", "127.0.0.1:7421", "Raft TCP listen/advertise address (auto-detected from --listen / --join CIDR / Tailscale IP in cluster mode)")
 		advHTTP := fs.String("advertise-http", "", "Advertised HTTP URL for peer forwarding (default http://<listen>)")
@@ -229,6 +237,14 @@ func cmdCoord(args []string) error {
 		}
 		if !setFlags["ssh-bin"] && coordCfg.SSHBinary != "" {
 			*sshBin = coordCfg.SSHBinary
+		}
+		explicitSSHPort := setFlags["ssh-port"] || strings.TrimSpace(os.Getenv("COHERE_HC_SSH_PORT")) != ""
+		if !explicitSSHPort && coordCfg.SSHPort != nil {
+			*sshPort = *coordCfg.SSHPort
+			explicitSSHPort = true
+		}
+		if *sshPort < 0 || *sshPort > 65535 {
+			return fmt.Errorf("invalid --ssh-port %d (must be 0..65535)", *sshPort)
 		}
 
 		// Build partial named-parameter patch: ONLY explicitly configured parameters (CLI > coord.json)
@@ -330,6 +346,18 @@ func cmdCoord(args []string) error {
 		}
 		defer st.Close()
 
+		// Restore persisted SSH port for this node if not explicitly specified on restart.
+		if !explicitSSHPort && *sshPort == 0 {
+			if storedPeers, pErr := st.ListClusterPeers(context.Background()); pErr == nil {
+				for _, sp := range storedPeers {
+					if sp.NodeID == *nodeID && sp.SSHPort > 0 {
+						*sshPort = sp.SSHPort
+						break
+					}
+				}
+			}
+		}
+
 		tokens, err := api.LoadOrCreateServerTokens(*stateDir)
 		if err != nil {
 			return err
@@ -372,6 +400,7 @@ func cmdCoord(args []string) error {
 				NodeID:         *nodeID,
 				RaftAddr:       *raftAddr,
 				HTTPURL:        baseURL,
+				SSHPort:        *sshPort,
 				StateDir:       *stateDir,
 				Bootstrap:      *bootstrap,
 				Witness:        *witness,
@@ -383,7 +412,9 @@ func cmdCoord(args []string) error {
 			defer rn.Close()
 			applier = rn
 		} else {
-			applier = cluster.NewSingleApplier(st, *nodeID, baseURL)
+			sa := cluster.NewSingleApplier(st, *nodeID, baseURL)
+			sa.SSHPort = *sshPort
+			applier = sa
 		}
 
 		coord := api.NewClusterCoordinator(st, hybTr, *stateDir, applier)
@@ -425,24 +456,37 @@ func cmdCoord(args []string) error {
 				NodeID:   *nodeID,
 				RaftAddr: rn.RaftAddr(),
 				HTTPURL:  baseURL,
+				SSHPort:  *sshPort,
 				Voter:    true,
 				Witness:  *witness,
 			}, patchPtr); err != nil {
 				return fmt.Errorf("join cluster via %s: %w", *joinURL, err)
 			}
-		} else if !*bootstrap && patchPtr != nil {
-			// Restarted existing cluster node with explicit RTT parameters: push partial patch to Leader
-			// so its explicitly configured named parameters override the cluster's matching fields.
+		} else if !*bootstrap && (patchPtr != nil || (explicitSSHPort && *sshPort > 0)) {
+			// Restarted existing cluster node with explicit RTT parameters or announced SSH port:
+			// push updates to Leader so they persist across the cluster.
+			rn := applier.(*cluster.RaftNode)
 			go func() {
 				deadline := time.Now().Add(20 * time.Second)
-				for time.Now().Before(deadline) && ctx.Err() == nil {
+				policyDone := patchPtr == nil
+				peerDone := !(explicitSSHPort && *sshPort > 0)
+				for time.Now().Before(deadline) && ctx.Err() == nil && (!policyDone || !peerDone) {
 					cst := applier.Status()
 					if cst.LeaderID != "" {
 						if applier.IsLeader() {
-							_, _ = applier.MergeRTTPolicy(ctx, *patchPtr)
-							return
-						}
-						if cst.LeaderHTTPURL != "" {
+							if !policyDone {
+								if _, err := applier.MergeRTTPolicy(ctx, *patchPtr); err == nil {
+									policyDone = true
+								}
+							}
+							if !peerDone {
+								if err := applier.JoinPeer(ctx, domain.ClusterPeer{
+									NodeID: *nodeID, RaftAddr: rn.RaftAddr(), HTTPURL: baseURL, SSHPort: *sshPort, Voter: true, Witness: *witness,
+								}); err == nil {
+									peerDone = true
+								}
+							}
+						} else if cst.LeaderHTTPURL != "" {
 							lCli := api.NewClient(api.ClientConfig{
 								CoordinatorURL: cst.LeaderHTTPURL,
 								Token:          tokens.HumanToken,
@@ -450,8 +494,17 @@ func cmdCoord(args []string) error {
 								Role:           domain.RoleHuman,
 								ActorName:      *nodeID,
 							})
-							if _, err := lCli.ClusterPatchRTTPolicy(ctx, *patchPtr); err == nil {
-								return
+							if !policyDone {
+								if _, err := lCli.ClusterPatchRTTPolicy(ctx, *patchPtr); err == nil {
+									policyDone = true
+								}
+							}
+							if !peerDone {
+								if err := lCli.ClusterJoin(ctx, domain.ClusterPeer{
+									NodeID: *nodeID, RaftAddr: rn.RaftAddr(), HTTPURL: baseURL, SSHPort: *sshPort, Voter: true, Witness: *witness,
+								}); err == nil {
+									peerDone = true
+								}
 							}
 						}
 					}
@@ -469,8 +522,8 @@ func cmdCoord(args []string) error {
 			_ = srv.Shutdown(shutCtx)
 		}()
 
-		fmt.Fprintf(os.Stderr, "cohere-hc coordinator listening on %s (mode=%s, transport=%s, node=%s, witness=%t, state=%s)\n",
-			baseURL, *mode, *transportMode, *nodeID, *witness, *stateDir)
+		fmt.Fprintf(os.Stderr, "cohere-hc coordinator listening on %s (mode=%s, transport=%s, node=%s, witness=%t, ssh_port=%d, state=%s)\n",
+			baseURL, *mode, *transportMode, *nodeID, *witness, *sshPort, *stateDir)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
@@ -647,7 +700,8 @@ func cmdHost(args []string) error {
 	switch args[0] {
 	case "add":
 		fs := flag.NewFlagSet("host add", flag.ContinueOnError)
-		sshTarget := fs.String("ssh", "", "Tailscale/SSH target (e.g. user@node-c.tailnet.ts.net)")
+		sshTarget := fs.String("ssh", "", "Tailscale/SSH target (e.g. user@node-c.tailnet.ts.net or user@100.64.0.2:2222)")
+		sshPort := fs.Int("ssh-port", 0, "Optional non-22 SSH port (overrides port in --ssh; inherits from cluster peer if omitted)")
 		name := fs.String("name", "", "Display name")
 		hcBin := fs.String("hc-binary", "hc", "Remote hc binary path")
 		hcSession := fs.String("hc-session", "", "Optional remote HC_SESSION")
@@ -664,6 +718,7 @@ func cmdHost(args []string) error {
 		}
 		resp, err := cli.Command(ctx, "", "host.add_ssh", map[string]any{
 			"ssh_target":      *sshTarget,
+			"ssh_port":        *sshPort,
 			"name":            *name,
 			"hc_binary":       *hcBin,
 			"hc_session":      *hcSession,
@@ -692,7 +747,8 @@ func cmdHost(args []string) error {
 		id := fs.String("id", "", "Host permanent core.id")
 		name := fs.String("name", "", "Display name")
 		machine := fs.String("machine", "", "hc machine alias")
-		sshTarget := fs.String("ssh", "", "Tailscale/SSH target")
+		sshTarget := fs.String("ssh", "", "Tailscale/SSH target (e.g. user@host or user@host:2222)")
+		sshPort := fs.Int("ssh-port", 0, "Optional non-22 SSH port (1..65535)")
 		mode := fs.String("transport", "", "Transport mode: local_hc|hc_machine|ssh_hc")
 		slots := fs.Int("slots", 2, "Total concurrent slots")
 		cpu := fs.Int("cpu", 0, "Total CPU cores")
@@ -705,7 +761,9 @@ func cmdHost(args []string) error {
 		if *id == "" {
 			return errors.New("--id is required")
 		}
-		resp, err := cli.Command(ctx, "", "host.configure", map[string]any{
+		setFlags := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+		payload := map[string]any{
 			"host_id":         *id,
 			"name":            *name,
 			"hc_machine_name": *machine,
@@ -714,7 +772,11 @@ func cmdHost(args []string) error {
 			"total_resources": domain.ResourceSpec{Slots: *slots, CPU: *cpu, GPU: *gpu},
 			"available_tools": splitCSV(*tools),
 			"allowed_models":  splitCSV(*models),
-		})
+		}
+		if setFlags["ssh-port"] {
+			payload["ssh_port"] = *sshPort
+		}
+		resp, err := cli.Command(ctx, "", "host.configure", payload)
 		if err != nil {
 			return err
 		}

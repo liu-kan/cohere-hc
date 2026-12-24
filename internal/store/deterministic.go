@@ -81,9 +81,11 @@ func runMigrations(db *sql.DB) error {
 	}{
 		{"hosts", "transport_mode", "ALTER TABLE hosts ADD COLUMN transport_mode TEXT NOT NULL DEFAULT ''"},
 		{"hosts", "ssh_target", "ALTER TABLE hosts ADD COLUMN ssh_target TEXT NOT NULL DEFAULT ''"},
+		{"hosts", "ssh_port", "ALTER TABLE hosts ADD COLUMN ssh_port INTEGER NOT NULL DEFAULT 0"},
 		{"hosts", "hc_binary", "ALTER TABLE hosts ADD COLUMN hc_binary TEXT NOT NULL DEFAULT ''"},
 		{"hosts", "hc_session", "ALTER TABLE hosts ADD COLUMN hc_session TEXT NOT NULL DEFAULT ''"},
 		{"attempts", "leader_term", "ALTER TABLE attempts ADD COLUMN leader_term INTEGER NOT NULL DEFAULT 0"},
+		{"cluster_peers", "ssh_port", "ALTER TABLE cluster_peers ADD COLUMN ssh_port INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		has, err := tableHasColumn(db, m.table, m.column)
@@ -241,20 +243,21 @@ func (s *Store) ResetInterruptedTransfers(ctx context.Context) ([]string, error)
 	return resetIDs, nil
 }
 
-// UpsertClusterPeer persists a Raft cluster peer's HTTP URL and witness metadata in SQLite.
+// UpsertClusterPeer persists a Raft cluster peer's HTTP URL, announced SSH port, and witness metadata in SQLite.
 func (s *Store) UpsertClusterPeer(ctx context.Context, p domain.ClusterPeer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO cluster_peers(node_id, raft_addr, http_url, is_voter, is_witness, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO cluster_peers(node_id, raft_addr, http_url, ssh_port, is_voter, is_witness, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET
 			raft_addr = excluded.raft_addr,
 			http_url = excluded.http_url,
+			ssh_port = CASE WHEN excluded.ssh_port > 0 THEN excluded.ssh_port ELSE cluster_peers.ssh_port END,
 			is_voter = excluded.is_voter,
 			is_witness = excluded.is_witness,
 			updated_at = excluded.updated_at
-	`, p.NodeID, p.RaftAddr, p.HTTPURL, boolToInt(p.Voter), boolToInt(p.Witness), nowStrCtx(ctx))
+	`, p.NodeID, p.RaftAddr, p.HTTPURL, p.SSHPort, boolToInt(p.Voter), boolToInt(p.Witness), nowStrCtx(ctx))
 	return err
 }
 
@@ -268,7 +271,7 @@ func (s *Store) DeleteClusterPeer(ctx context.Context, nodeID string) error {
 
 // ListClusterPeers returns all replicated cluster peer metadata records.
 func (s *Store) ListClusterPeers(ctx context.Context) ([]domain.ClusterPeer, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT node_id, raft_addr, http_url, is_voter, is_witness FROM cluster_peers ORDER BY node_id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id, raft_addr, http_url, ssh_port, is_voter, is_witness FROM cluster_peers ORDER BY node_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +280,7 @@ func (s *Store) ListClusterPeers(ctx context.Context) ([]domain.ClusterPeer, err
 	for rows.Next() {
 		var p domain.ClusterPeer
 		var v, w int
-		if err := rows.Scan(&p.NodeID, &p.RaftAddr, &p.HTTPURL, &v, &w); err != nil {
+		if err := rows.Scan(&p.NodeID, &p.RaftAddr, &p.HTTPURL, &p.SSHPort, &v, &w); err != nil {
 			return nil, err
 		}
 		p.Voter = v != 0

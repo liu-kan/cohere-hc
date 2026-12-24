@@ -76,16 +76,17 @@ All coordinator nodes in a cluster must share the same `<state-dir>/tokens.json`
 
 ```bash
 # Node B1 (Initial Leader — --advertise-http is required; --listen and --raft-addr derive from its IP automatically)
+# Optional: pass --ssh-port 2222 if this node's sshd runs on a non-22 port (persisted in cluster after join)
 cohere-hc coord serve --bootstrap --advertise-http http://100.64.0.1:7420
 
 # Node B2 (Full Hot-Standby Voter — auto-selects local IP matching seed CIDR/route)
-cohere-hc coord serve --join http://100.64.0.1:7420
+cohere-hc coord serve --join http://100.64.0.1:7420 --ssh-port 2222
 
 # Node B3 (Lightweight Voting Witness — auto-enables cluster + ssh transport + local IP)
 cohere-hc coord serve --witness --join http://100.64.0.1:7420
 ```
 
-> Add `--transport ssh` on B1/B2 if those coordinators have no local `hc` installed (or rely on the default `--transport auto`, which automatically uses system `ssh` when local `hc` is absent). Pass `--ssh-bin /path/to/ssh` (or `COHERE_HC_SSH_BIN`) if your `ssh` binary is in a custom path.
+> Add `--transport ssh` on B1/B2 if those coordinators have no local `hc` installed (or rely on the default `--transport auto`, which automatically uses system `ssh` when local `hc` is absent). Pass `--ssh-bin /path/to/ssh` (or `COHERE_HC_SSH_BIN`) if your `ssh` binary is in a custom path, and `--ssh-port <N>` (or `COHERE_HC_SSH_PORT`, or `"ssh_port"` in `<state-dir>/coord.json`) to announce a non-22 local SSH port—it is persisted in Raft `cluster_peers` across restarts and automatically inherited by `host add` and RTT probing.
 
 ### Automatic RTT-Aware Leader Selection
 
@@ -125,10 +126,10 @@ cohere-hc coord serve --mode cluster --witness --transport ssh \
   --advertise-http http://100.64.0.3:7420 --join http://100.64.0.1:7420
 ```
 
-Register execution nodes (which only need `hc` installed and standard `sshd` reachable over Tailscale/LAN via your configured system `ssh` binary):
+Register execution nodes (which only need `hc` installed and standard `sshd` reachable over Tailscale/LAN via your configured system `ssh` binary; supports non-22 SSH ports via `--ssh-port`, `user@host:port`, `ssh://user@host:port`, or auto-inherited from cluster peer `--ssh-port`):
 
 ```bash
-cohere-hc host add --ssh liuk@gpu-c.tailnet.ts.net --slots 4 --gpu 1 --models local-llm
+cohere-hc host add --ssh liuk@gpu-c.tailnet.ts.net --ssh-port 2222 --slots 4 --gpu 1 --models local-llm
 cohere-hc coord cluster status
 ```
 

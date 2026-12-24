@@ -127,6 +127,15 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 			h.UsedResources = existing.UsedResources
 			h.AvailableTools = existing.AvailableTools
 			h.AllowedModels = existing.AllowedModels
+			h.SSHPort = existing.SSHPort
+		}
+		// Inherit this coordinator's announced SSH port if set in cluster_peers / status.
+		cst := c.Applier.Status()
+		for _, p := range cst.Peers {
+			if p.NodeID == cst.NodeID && p.SSHPort > 0 {
+				h.SSHPort = p.SSHPort
+				break
+			}
 		}
 		_ = c.ApplyCmd(ctx, "host.upsert", "", "system", h)
 	}

@@ -12,6 +12,7 @@ type HostTarget struct {
 	HCMachineName string // empty for coordinator's own local hc
 	TransportMode string // "" / "local_hc" / "hc_machine" / "ssh_hc"
 	SSHTarget     string // e.g. user@node-c.tailnet.ts.net (for ssh_hc)
+	SSHPort       int    // optional non-22 SSH port (0 = default/ssh_config)
 	HCBinary      string // remote hc binary (default "hc")
 	HCSession     string // optional remote HC_SESSION
 }
@@ -33,6 +34,7 @@ func TargetFromHost(h domain.Host) HostTarget {
 		HCMachineName: h.HCMachineName,
 		TransportMode: mode,
 		SSHTarget:     h.SSHTarget,
+		SSHPort:       h.SSHPort,
 		HCBinary:      h.HCBinary,
 		HCSession:     h.HCSession,
 	}

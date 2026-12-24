@@ -56,6 +56,7 @@ type CoordConfig struct {
 	LTTimeout   string `json:"lt_timeout,omitempty"`    // duration string e.g. "60s"
 	LTTimeoutMS *int64 `json:"lt_timeout_ms,omitempty"` // optional ms form
 	SSHBinary   string `json:"ssh_bin,omitempty"`
+	SSHPort     *int   `json:"ssh_port,omitempty"` // announced local SSH port (1..65535)
 	Transport   string `json:"transport,omitempty"`
 }
 

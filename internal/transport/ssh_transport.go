@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -50,17 +52,69 @@ func (s *SSHDirectTransport) sshBin() string {
 	return "ssh"
 }
 
+// ParseSSHTarget normalizes user@host, user@host:port, user@[::1]:port, or ssh://user@host:port
+// into a clean OpenSSH destination (`user@host` or `host`) and optional port number.
+// An explicitPort > 0 always overrides any port embedded in raw.
+func ParseSSHTarget(raw string, explicitPort int) (string, int) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", explicitPort
+	}
+	userPart := ""
+	hostPart := raw
+	parsedPort := 0
+
+	if strings.HasPrefix(raw, "ssh://") {
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			if u.User != nil && u.User.Username() != "" {
+				userPart = u.User.Username()
+			}
+			hostPart = u.Hostname()
+			if pStr := u.Port(); pStr != "" {
+				if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 && p <= 65535 {
+					parsedPort = p
+				}
+			}
+		}
+	} else {
+		if at := strings.LastIndex(raw, "@"); at >= 0 {
+			userPart = raw[:at]
+			hostPart = raw[at+1:]
+		}
+		if h, pStr, err := net.SplitHostPort(hostPart); err == nil && h != "" && pStr != "" {
+			if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 && p <= 65535 {
+				hostPart = h
+				parsedPort = p
+			}
+		}
+	}
+
+	dest := hostPart
+	if userPart != "" {
+		dest = userPart + "@" + hostPart
+	}
+	port := parsedPort
+	if explicitPort > 0 {
+		port = explicitPort
+	}
+	return dest, port
+}
+
 func (s *SSHDirectTransport) remoteCommand(target HostTarget, subArgs ...string) ([]string, error) {
-	if strings.TrimSpace(target.SSHTarget) == "" {
+	dest, port := ParseSSHTarget(target.SSHTarget, target.SSHPort)
+	if dest == "" {
 		return nil, fmt.Errorf("ssh_hc host %q has empty ssh_target", target.HostID)
 	}
 	hcBin := target.HCBinary
 	if hcBin == "" {
 		hcBin = "hc"
 	}
-	args := make([]string, 0, len(s.SSHArgs)+len(subArgs)+4)
+	args := make([]string, 0, len(s.SSHArgs)+len(subArgs)+6)
 	args = append(args, s.SSHArgs...)
-	args = append(args, target.SSHTarget, hcBin)
+	if port > 0 {
+		args = append(args, "-p", strconv.Itoa(port))
+	}
+	args = append(args, dest, hcBin)
 	args = append(args, subArgs...)
 	if target.HCSession != "" && len(subArgs) > 0 && subArgs[0] == "connect" {
 		args = append(args, "--session", target.HCSession)

@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS hosts (
     hc_machine_name TEXT NOT NULL DEFAULT '',
     transport_mode TEXT NOT NULL DEFAULT '',
     ssh_target TEXT NOT NULL DEFAULT '',
+    ssh_port INTEGER NOT NULL DEFAULT 0,
     hc_binary TEXT NOT NULL DEFAULT '',
     hc_session TEXT NOT NULL DEFAULT '',
     generation INTEGER NOT NULL DEFAULT 0,
@@ -256,6 +257,7 @@ CREATE TABLE IF NOT EXISTS cluster_peers (
     node_id TEXT PRIMARY KEY,
     raft_addr TEXT NOT NULL,
     http_url TEXT NOT NULL DEFAULT '',
+    ssh_port INTEGER NOT NULL DEFAULT 0,
     is_voter INTEGER NOT NULL DEFAULT 1,
     is_witness INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL

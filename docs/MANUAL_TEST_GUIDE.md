@@ -309,15 +309,16 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
 2. **启动 3 节点集群**：
    - **最简默认启动形式（推荐）**：首节点 `--bootstrap` 必须显式指定 `--advertise-http`（程序自动据此推导本机 `--listen` 与 `--raft-addr`）；后续节点只要传入 `--join` 或 `--witness --join`，即自动开启 `--mode cluster`、以本机主机名为 `--node-id`、按 `--join` 目标 IP 所属网段 / Tailscale `100.64.0.0/10` / 系统路由表自动选出本机监听 IP，默认端口为 `7420`（HTTP）与 `7421`（Raft），`--advertise-http` 自动推导；本机无 `hc` 时默认 `--transport auto` 会自动走系统 `ssh`：
      ```bash
-     # 节点 B1（首节点建群：显式指定 --advertise-http，自动推导 --listen 与 --raft-addr）
+     # 节点 B1（首节点建群：显式指定 --advertise-http，自动推导 --listen 与 --raft-addr；如本机 sshd 非 22 端口可加 --ssh-port 2222）
      cohere-hc coord serve --bootstrap --advertise-http http://100.64.0.1:7420
 
-     # 节点 B2（自动匹配 --join 所属网段的本机 IP）
-     cohere-hc coord serve --join http://100.64.0.1:7420
+     # 节点 B2（自动匹配 --join 所属网段的本机 IP；可选 --ssh-port 2222 宣告本机非 22 SSH 端口并持久化到 Raft 集群）
+     cohere-hc coord serve --join http://100.64.0.1:7420 --ssh-port 2222
 
      # 节点 B3（轻量见证 Witness：不跑调度与中转，仅投票）
      cohere-hc coord serve --witness --join http://100.64.0.1:7420
      ```
+   - **非 22 端口 SSH 说明**：`coord serve` 支持 `--ssh-port <N>`（或环境变量 `COHERE_HC_SSH_PORT` / `coord.json` 的 `"ssh_port"`）宣告本机 SSH 端口。节点加入集群后，该端口会持久化在 Raft 复制的 `cluster_peers` 中（后续重启无需重复传 `--ssh-port` 也会保留），执行 `host add --ssh user@100.64.0.2` 时也会自动继承对应节点的持久化 SSH 端口；对非集群纯执行节点，可直接在 `host add` / `host configure` 传 `--ssh-port 2222` 或 `--ssh user@host:2222` / `ssh://user@host:2222`，SSH 直连与 RTT 探测均自动使用该端口。
    - **显式全参数形式（自定义端口、`node-id`、`--ssh-bin` 或同机多实例测试）**：
      ```bash
      # 节点 B1（初始 Leader）

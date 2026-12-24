@@ -17,6 +17,7 @@ STATE_DIR="${COHERE_HC_STATE_DIR:-$HOME/.local/state/cohere-hc}"
 MODE="single"
 TRANSPORT="auto"
 SSH_BIN="${COHERE_HC_SSH_BIN:-}"
+SSH_PORT="${COHERE_HC_SSH_PORT:-}"
 LT_TORR=""
 LT_TIMES=""
 LT_TIMEOUT=""
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --mode) MODE="$2"; shift 2 ;;
     --transport) TRANSPORT="$2"; shift 2 ;;
     --ssh-bin) SSH_BIN="$2"; shift 2 ;;
+    --ssh-port) SSH_PORT="$2"; shift 2 ;;
     --lt-torr) LT_TORR="$2"; shift 2 ;;
     --lt-times) LT_TIMES="$2"; shift 2 ;;
     --lt-timeout) LT_TIMEOUT="$2"; shift 2 ;;
@@ -47,7 +49,7 @@ while [[ $# -gt 0 ]]; do
     --install-skills) INSTALL_SKILLS=1; shift ;;
     -h|--help)
       echo "Usage: $0 [--role local|desktop|coordinator|witness] [--mode single|cluster] [--transport auto|hc|ssh]"
-      echo "          [--ssh-bin PATH] [--listen ADDR] [--raft-addr ADDR] [--advertise-http URL] [--node-id ID] [--bootstrap | --join URL]"
+      echo "          [--ssh-bin PATH] [--ssh-port PORT] [--listen ADDR] [--raft-addr ADDR] [--advertise-http URL] [--node-id ID] [--bootstrap | --join URL]"
       echo "          [--install-skills] [--bin-dir DIR] [--state-dir DIR]"
       exit 0
       ;;
@@ -96,6 +98,9 @@ if [[ "$ROLE" == "coordinator" || "$ROLE" == "local" || "$ROLE" == "witness" ]];
 
   if [[ -n "$SSH_BIN" ]]; then
     EXTRA_ARGS="$EXTRA_ARGS --ssh-bin $SSH_BIN"
+  fi
+  if [[ -n "$SSH_PORT" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --ssh-port $SSH_PORT"
   fi
   if [[ -n "$LT_TORR" ]]; then
     EXTRA_ARGS="$EXTRA_ARGS --lt-torr $LT_TORR"

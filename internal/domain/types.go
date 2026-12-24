@@ -125,6 +125,7 @@ type Host struct {
 	HCMachineName           string       `json:"hc_machine_name"` // empty for coordinator local host
 	TransportMode           string       `json:"transport_mode,omitempty"` // local_hc | hc_machine | ssh_hc
 	SSHTarget               string       `json:"ssh_target,omitempty"`     // e.g. user@node-c.tailnet.ts.net
+	SSHPort                 int          `json:"ssh_port,omitempty"`       // optional non-22 SSH port (0 = default/ssh_config)
 	HCBinary                string       `json:"hc_binary,omitempty"`      // default "hc"
 	HCSession               string       `json:"hc_session,omitempty"`     // optional remote HC_SESSION
 	Generation              uint32       `json:"generation"`
@@ -299,6 +300,7 @@ type ClusterPeer struct {
 	NodeID   string `json:"node_id"`
 	RaftAddr string `json:"raft_addr"`
 	HTTPURL  string `json:"http_url,omitempty"`
+	SSHPort  int    `json:"ssh_port,omitempty"` // announced local SSH port (0 = default 22 / ssh_config)
 	Voter    bool   `json:"voter"`
 	Witness  bool   `json:"witness"`
 }

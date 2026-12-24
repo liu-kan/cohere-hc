@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -193,11 +195,34 @@ func hostToRTTTarget(kind string, h domain.Host) RTTTarget {
 		return RTTTarget{Kind: kind, ID: h.ID, Local: true}
 	}
 	addr := strings.TrimSpace(h.SSHTarget)
-	if idx := strings.LastIndex(addr, "@"); idx >= 0 {
-		addr = addr[idx+1:]
+	port := h.SSHPort
+	if strings.HasPrefix(addr, "ssh://") {
+		if u, err := url.Parse(addr); err == nil && u.Hostname() != "" {
+			addr = u.Hostname()
+			if port <= 0 && u.Port() != "" {
+				if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
+					port = p
+				}
+			}
+		}
+	} else {
+		if idx := strings.LastIndex(addr, "@"); idx >= 0 {
+			addr = addr[idx+1:]
+		}
+		if hostOnly, pStr, err := net.SplitHostPort(addr); err == nil && hostOnly != "" {
+			addr = hostOnly
+			if port <= 0 {
+				if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
+					port = p
+				}
+			}
+		}
 	}
 	if addr == "" {
 		addr = h.Name
+	}
+	if addr != "" && port > 0 {
+		addr = net.JoinHostPort(addr, strconv.Itoa(port))
 	}
 	return RTTTarget{Kind: kind, ID: h.ID, ProbeAddr: addr}
 }

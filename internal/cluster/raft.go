@@ -43,6 +43,7 @@ type SingleApplier struct {
 	Store    *store.Store
 	NodeID   string
 	HTTPURL  string
+	SSHPort  int
 	leaderCh chan bool
 }
 
@@ -96,6 +97,7 @@ func (s *SingleApplier) Status() domain.ClusterStatus {
 		Peers: []domain.ClusterPeer{{
 			NodeID:  s.NodeID,
 			HTTPURL: s.HTTPURL,
+			SSHPort: s.SSHPort,
 			Voter:   true,
 		}},
 	}
@@ -107,6 +109,7 @@ type RaftConfig struct {
 	RaftAddr          string // e.g. 100.64.0.1:7421
 	AdvertiseAddr     string // optional; defaults to RaftAddr
 	HTTPURL           string // e.g. http://100.64.0.1:7420
+	SSHPort           int    // announced local SSH port (0 = default 22 / ssh_config)
 	StateDir          string
 	Bootstrap         bool
 	Witness           bool
@@ -288,10 +291,11 @@ func (n *RaftNode) maintainRole() {
 			}
 
 			if !registered {
-				cmd, _ := NewLogCommand("cluster.upsert_peer", "peer_self_"+n.cfg.NodeID, "system", domain.ClusterPeer{
+				cmd, _ := NewLogCommand("cluster.upsert_peer", fmt.Sprintf("peer_self_%s_%d", n.cfg.NodeID, n.cfg.SSHPort), "system", domain.ClusterPeer{
 					NodeID:   n.cfg.NodeID,
 					RaftAddr: n.cfg.RaftAddr,
 					HTTPURL:  n.cfg.HTTPURL,
+					SSHPort:  n.cfg.SSHPort,
 					Voter:    true,
 					Witness:  n.cfg.Witness,
 				})
@@ -536,6 +540,7 @@ func (n *RaftNode) Status() domain.ClusterStatus {
 			}
 			if m, ok := metaMap[id]; ok {
 				p.HTTPURL = m.HTTPURL
+				p.SSHPort = m.SSHPort
 				p.Witness = m.Witness
 			}
 			if id == n.cfg.NodeID {

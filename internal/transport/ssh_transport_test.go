@@ -151,3 +151,46 @@ func TestSSHDirectTransportZeroLocalHC(t *testing.T) {
 		t.Fatalf("SSH transferred file mismatch")
 	}
 }
+
+func TestParseSSHTargetAndNonDefaultPort(t *testing.T) {
+	cases := []struct {
+		raw      string
+		explicit int
+		wantDest string
+		wantPort int
+	}{
+		{"liuk@100.64.0.2", 0, "liuk@100.64.0.2", 0},
+		{"liuk@100.64.0.2", 2222, "liuk@100.64.0.2", 2222},
+		{"liuk@100.64.0.2:2222", 0, "liuk@100.64.0.2", 2222},
+		{"ssh://liuk@100.64.0.2:2222", 0, "liuk@100.64.0.2", 2222},
+		{"liuk@100.64.0.2:2222", 2299, "liuk@100.64.0.2", 2299},
+		{"liuk@[::1]:2200", 0, "liuk@::1", 2200},
+	}
+	for _, tc := range cases {
+		dest, port := ParseSSHTarget(tc.raw, tc.explicit)
+		if dest != tc.wantDest || port != tc.wantPort {
+			t.Errorf("ParseSSHTarget(%q, %d) = (%q, %d), want (%q, %d)",
+				tc.raw, tc.explicit, dest, port, tc.wantDest, tc.wantPort)
+		}
+	}
+
+	sshTr := NewSSHDirectTransport("ssh", nil)
+	args, err := sshTr.remoteCommand(HostTarget{
+		HostID:    "h1",
+		SSHTarget: "liuk@100.64.0.2",
+		SSHPort:   2222,
+	}, "connect")
+	if err != nil {
+		t.Fatalf("remoteCommand failed: %v", err)
+	}
+	foundPortFlag := false
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "-p" && args[i+1] == "2222" && args[i+2] == "liuk@100.64.0.2" {
+			foundPortFlag = true
+			break
+		}
+	}
+	if !foundPortFlag {
+		t.Fatalf("expected '-p 2222 liuk@100.64.0.2' in ssh args, got %v", args)
+	}
+}
