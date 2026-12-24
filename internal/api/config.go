@@ -22,6 +22,7 @@ type ClientConfig struct {
 	ActorName         string      `json:"actor_name,omitempty"`
 	HerdrAppID        string      `json:"herdr_app_id,omitempty"`
 	HerdrAppProbeAddr string      `json:"herdr_app_probe_addr,omitempty"` // optional direct host:port if herdr-app exposes a TCP probe port
+	CachePath         string      `json:"-"`                              // optional local peer/leader discovery cache populated by LoadClientConfig
 }
 
 // Endpoints returns the ordered deduplicated list of coordinator URLs.
@@ -117,6 +118,7 @@ func LoadClientConfig(path string) (ClientConfig, error) {
 			cfg.ActorName = "operator"
 		}
 	}
+	cfg.CachePath = filepath.Join(filepath.Dir(path), "endpoints_cache.json")
 	return cfg, nil
 }
 

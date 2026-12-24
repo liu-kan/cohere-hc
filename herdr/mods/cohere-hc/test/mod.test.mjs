@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createModController } from "../controller.js";
+import { createModController, groupPanelsByAttention } from "../controller.js";
 import { navigateToAttempt, navigateToPanel } from "../nav.js";
 
 const SAMPLE_SNAPSHOT = {
@@ -319,4 +319,91 @@ test("renameHost and renamePanel invoke host.configure and panel.rename and upda
   assert.equal(clearRes.ok, true);
   assert.deepEqual(actions[2], { action: "panel.rename", payload: { host_id: "core-a", terminal: "t1", name: "" } });
   assert.equal(ctrl.getViewModel().selectedSource.name, "");
+});
+
+test("groupPanelsByAttention orders groups by human attention urgency and sorts naturally within groups", () => {
+  const mixed = [
+    { host_id: "h1", host_name: "gpu.pve", address: "t38", state: "live", osc_state: "" },
+    { host_id: "h1", host_name: "gpu.pve", address: "t10", state: "live", osc_state: "idle" },
+    { host_id: "h1", host_name: "gpu.pve", address: "t2", state: "live", osc_state: "idle" },
+    { host_id: "h1", host_name: "gpu.pve", address: "t30", state: "live", osc_state: "working" },
+    { host_id: "h1", host_name: "gpu.pve", address: "t35", state: "live", osc_state: "done" },
+    { host_id: "h1", host_name: "gpu.pve", address: "t34", state: "live", osc_state: "done" },
+    { host_id: "h1", host_name: "gpu.pve", address: "t99", state: "live", osc_state: "error" },
+    { host_id: "h1", host_name: "gpu.pve", address: "t12", state: "live", osc_state: "blocked" },
+    { host_id: "h1", host_name: "gpu.pve", address: "t1", state: "finished", osc_state: "done" },
+  ];
+
+  const groups = groupPanelsByAttention(mixed);
+  assert.deepEqual(
+    groups.map((g) => g.id),
+    ["needs_attention", "done", "working", "idle", "live", "finished"]
+  );
+  assert.deepEqual(
+    groups[0].panels.map((p) => p.address),
+    ["t12", "t99"] // blocked before error
+  );
+  assert.deepEqual(
+    groups[1].panels.map((p) => p.address),
+    ["t34", "t35"]
+  );
+  assert.deepEqual(
+    groups[3].panels.map((p) => p.address),
+    ["t2", "t10"] // natural numeric sort
+  );
+  assert.deepEqual(
+    groups[5].panels.map((p) => p.address),
+    ["t1"] // finished state overrides stale osc_state
+  );
+});
+
+test("tickEvents triggers full snapshot+panel refresh on offline recovery and leader switch even without new seq", async () => {
+  let fail = false;
+  let leaderId = "b1";
+  let snapshotCount = 0;
+  let panelsCount = 0;
+  const ctrl = createModController({
+    checking: () => false,
+    exec: async (_bin, args) => {
+      if (fail) return { code: 1, stdout: "", stderr: "dial tcp 100.106.69.28:7420: connect: connection refused" };
+      const cst = { mode: "cluster", has_quorum: true, leader_id: leaderId, peers: [{ node_id: "b1" }, { node_id: "b2" }, { node_id: "b3" }] };
+      if (args[1] === "snapshot") {
+        snapshotCount++;
+        return { code: 0, stdout: JSON.stringify({ ...SAMPLE_SNAPSHOT, cluster_status: cst }), stderr: "" };
+      }
+      if (args[1] === "panels") {
+        panelsCount++;
+        return { code: 0, stdout: JSON.stringify({ ...SAMPLE_PANELS, cluster_status: cst }), stderr: "" };
+      }
+      if (args[1] === "events") {
+        return { code: 0, stdout: JSON.stringify({ events: [], latest_seq: 42, cluster_status: cst }), stderr: "" };
+      }
+      throw new Error("unexpected args");
+    },
+  });
+
+  await ctrl.refresh();
+  assert.equal(snapshotCount, 1);
+  assert.equal(panelsCount, 1);
+
+  // Leader fails over to b2 without advancing seq -> tickEvents must refresh snapshot & panels.
+  leaderId = "b2";
+  const switched = await ctrl.tickEvents();
+  assert.equal(switched.online, true);
+  assert.match(switched.banner, /Leader b2/);
+  assert.equal(snapshotCount, 2);
+  assert.equal(panelsCount, 2);
+
+  // Go offline -> exposes lastError; recover -> triggers full refresh even with same seq.
+  fail = true;
+  const off = await ctrl.tickEvents();
+  assert.equal(off.online, false);
+  assert.match(off.lastError, /connection refused/);
+
+  fail = false;
+  const back = await ctrl.tickEvents();
+  assert.equal(back.online, true);
+  assert.equal(back.lastError, null);
+  assert.equal(snapshotCount, 3);
+  assert.equal(panelsCount, 3);
 });

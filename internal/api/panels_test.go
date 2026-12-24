@@ -523,3 +523,126 @@ func TestHostRenamePersistenceAndPanelRename(t *testing.T) {
 		t.Fatalf("expected error renaming finished panel, got: %v", err)
 	}
 }
+
+func TestClientEndpointCacheFailoverAndGracefulLeaderExit(t *testing.T) {
+	ctx := context.Background()
+	mt := transport.NewMockTransport()
+	tokens := api.ServerTokens{HumanToken: "h-tok-cache", AgentToken: "a-tok-cache", ClusterSecret: "c-sec-cache"}
+
+	type nodePack struct {
+		id    string
+		st    *store.Store
+		rn    *cluster.RaftNode
+		coord *api.Coordinator
+		srv   *httptest.Server
+	}
+
+	startNode := func(id string, bootstrap, witness bool) *nodePack {
+		d := t.TempDir()
+		st, err := store.Open(filepath.Join(d, "cohere.db"))
+		if err != nil {
+			t.Fatalf("open store %s: %v", id, err)
+		}
+		var srvHandler http.Handler
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if srvHandler == nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			srvHandler.ServeHTTP(w, r)
+		}))
+		rn, err := cluster.StartRaftNode(st, cluster.RaftConfig{
+			NodeID:         id,
+			RaftAddr:       "127.0.0.1:0",
+			HTTPURL:        ts.URL,
+			StateDir:       d,
+			Bootstrap:      bootstrap,
+			Witness:        witness,
+			ElectionTimout: 250 * time.Millisecond,
+		})
+		if err != nil {
+			ts.Close()
+			t.Fatalf("start raft %s: %v", id, err)
+		}
+		coord := api.NewClusterCoordinator(st, mt, d, rn)
+		srvHandler = api.NewServer(coord, tokens).Handler()
+		return &nodePack{id: id, st: st, rn: rn, coord: coord, srv: ts}
+	}
+
+	n1 := startNode("b1", true, false)
+	defer func() { n1.srv.Close(); _ = n1.rn.Close(); _ = n1.st.Close() }()
+	for dl := time.Now().Add(8 * time.Second); time.Now().Before(dl) && !n1.rn.IsLeader(); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !n1.rn.IsLeader() {
+		t.Fatalf("b1 failed to become initial leader")
+	}
+
+	n2 := startNode("b2", false, false)
+	defer func() { n2.srv.Close(); _ = n2.rn.Close(); _ = n2.st.Close() }()
+	n3 := startNode("b3", false, true)
+	defer func() { n3.srv.Close(); _ = n3.rn.Close(); _ = n3.st.Close() }()
+
+	adminCli := api.NewClient(api.ClientConfig{
+		CoordinatorURL: n1.srv.URL, Token: tokens.HumanToken, ClusterSecret: tokens.ClusterSecret, Role: domain.RoleHuman, ActorName: "admin",
+	})
+	for _, p := range []*nodePack{n2, n3} {
+		if err := adminCli.ClusterJoin(ctx, domain.ClusterPeer{
+			NodeID: p.id, RaftAddr: p.rn.RaftAddr(), HTTPURL: p.srv.URL, Voter: true, Witness: p.id == "b3",
+		}); err != nil {
+			t.Fatalf("join %s: %v", p.id, err)
+		}
+	}
+
+	// Write a client.json containing ONLY b1's URL (simulating single-seed desktop config).
+	cfgPath := filepath.Join(t.TempDir(), "client.json")
+	if err := api.SaveClientConfig(cfgPath, api.ClientConfig{
+		CoordinatorURL:  n1.srv.URL,
+		CoordinatorURLs: []string{n1.srv.URL},
+		Token:           tokens.HumanToken,
+		ClusterSecret:   tokens.ClusterSecret,
+		Role:            domain.RoleHuman,
+		ActorName:       "mac-operator",
+	}); err != nil {
+		t.Fatalf("save client config: %v", err)
+	}
+
+	// First subprocess connects while b1 is up -> discovers and caches b2 & b3 peer URLs.
+	cfg1, err := api.LoadClientConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("load client config: %v", err)
+	}
+	cli1 := api.NewClient(cfg1)
+	snap1, err := cli1.Snapshot(ctx, "", 10, 0)
+	if err != nil || snap1.ClusterStatus == nil || len(snap1.ClusterStatus.Peers) != 3 {
+		t.Fatalf("initial snapshot failed or missing 3 peers: snap=%+v err=%v", snap1.ClusterStatus, err)
+	}
+
+	// Gracefully shut down Node 1 (Leader): must hand off leadership to b2 (NOT stay on Witness b3).
+	_ = n1.rn.Close()
+	n1.srv.Close()
+
+	// Fresh subprocess using the SAME single-URL client.json must seamlessly fail over via cached peers to Leader b2!
+	var lastEv api.EventsResponse
+	var lastErr error
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		cfg2, err := api.LoadClientConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("reload client config: %v", err)
+		}
+		cli2 := api.NewClient(cfg2)
+		ev, err := cli2.Events(ctx, 0, 50)
+		if err == nil && ev.ClusterStatus != nil && ev.ClusterStatus.HasQuorum && ev.ClusterStatus.LeaderID == "b2" {
+			lastEv = ev
+			lastErr = nil
+			break
+		}
+		lastEv = ev
+		lastErr = err
+		time.Sleep(150 * time.Millisecond)
+	}
+	if lastErr != nil || lastEv.ClusterStatus == nil || lastEv.ClusterStatus.LeaderID != "b2" {
+		t.Fatalf("expected fresh single-seed client to fail over cleanly to leader b2, got status=%+v err=%v", lastEv.ClusterStatus, lastErr)
+	}
+}

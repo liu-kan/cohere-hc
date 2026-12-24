@@ -51,6 +51,7 @@ export default class CohereHCMod extends View {
   init(_props, cx) {
     this.focusHandle = cx.focus_handle();
     this.pollTask = null;
+    this.pollInFlight = false;
     this.lastBadge = null;
 
     // UI composer state (retained text states created ONLY in init, released in close).
@@ -77,6 +78,8 @@ export default class CohereHCMod extends View {
 
     // Expanded screen previews: Set of `${host_id}:${address}`
     this.expandedPreviews = new Set();
+    // Collapsed panel attention groups: Set of group.id
+    this.collapsedPanelGroups = new Set();
 
     this.ctrl = createModController({
       checking,
@@ -172,13 +175,19 @@ export default class CohereHCMod extends View {
         }
         return;
       }
+      if (this.pollInFlight) return;
+      this.pollInFlight = true;
       cx.spawn(async (cx) => {
-        await this.ctrl.tickEvents();
-        if (this.ctrl.state.activeTab === "panels" && this.ctrl.client.online) {
-          await this.ctrl.refreshPanels("", false);
+        try {
+          await this.ctrl.tickEvents();
+          if (this.ctrl.state.activeTab === "panels" && this.ctrl.client.online) {
+            await this.ctrl.refreshPanels("", false);
+          }
+          this.syncBadge();
+        } finally {
+          this.pollInFlight = false;
+          cx.notify();
         }
-        this.syncBadge();
-        cx.notify();
       });
     });
   }
@@ -350,6 +359,9 @@ export default class CohereHCMod extends View {
           )
       )
       .child(div().text_size(11).text_color(t.muted).truncate().child(vm.banner))
+      .when(!vm.online && vm.lastError, (el) =>
+        el.child(div().text_size(10).text_color(t.blocked).truncate().child(vm.lastError))
+      )
       .child(
         h_flex()
           .w_full()
@@ -818,6 +830,31 @@ export default class CohereHCMod extends View {
     const spawnDrawer = this.renderSpawnDrawer(t, vm);
     if (spawnDrawer) items.push(spawnDrawer);
 
+    const hostErrEntries = Object.entries(vm.panelHostErrors || {});
+    if (vm.online && hostErrEntries.length > 0) {
+      const hostNameMap = new Map((vm.hosts || []).map((h) => [h.id, h.name || h.id]));
+      items.push(
+        v_flex()
+          .w_full()
+          .p(8)
+          .gap(3)
+          .rounded(6)
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.working || t.border)
+          .child(div().text_size(11).font_semibold().text_color(t.working || t.foreground).child("部分节点面板拉取失败"))
+          .children(
+            hostErrEntries.map(([hid, msg]) =>
+              div()
+                .text_size(10)
+                .text_color(t.muted)
+                .truncate()
+                .child(`${hostNameMap.get(hid) || hid.slice(0, 8)}: ${msg}`)
+            )
+          )
+      );
+    }
+
     if (vm.panels.length === 0) {
       items.push(
         div()
@@ -833,351 +870,73 @@ export default class CohereHCMod extends View {
       );
     }
 
-    for (const p of vm.panels) {
-      const key = `${p.host_id}:${p.address}`;
-      const isSrc = vm.selectedSource && vm.selectedSource.host_id === p.host_id && vm.selectedSource.address === p.address;
-      const isRenamingPanel = this.renamingPanelKey === key && p.state !== "finished";
-      const preview = vm.panelPreviews[key];
-      const showPreview = this.expandedPreviews.has(key);
-      const stWord = p.osc_state || p.state || "live";
+    for (const group of vm.panelGroups || []) {
+      const isCollapsed = this.collapsedPanelGroups.has(group.id);
+      const isUrgent = group.id === "needs_attention";
+      const accentColor = this.statusColor(t, group.statusKey);
 
-      const card = v_flex()
-        .w_full()
-        .p(8)
-        .gap(6)
-        .rounded(8)
-        .bg(t.surface)
-        .border_1()
-        .border_color(isSrc ? t.accent : t.border)
-        .child(
-          h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(6)
-            .child(
-              h_flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(6)
-                .child(div().w(8).h(8).rounded(4).flex_shrink_0().bg(this.statusColor(t, stWord)))
-                .child(
-                  div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(12)
-                    .font_semibold()
-                    .text_color(t.foreground)
-                    .truncate()
-                    .child(`${p.host_name || p.host_id} · ${p.name || p.address}`)
-                )
-            )
-            .child(
-              div()
-                .px(6)
-                .py(2)
-                .rounded(4)
-                .bg(t.raised)
-                .text_size(10)
-                .text_color(this.statusColor(t, stWord))
-                .child(stWord)
-            )
-        )
-        .child(
-          h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(8)
-            .child(
-              div()
-                .flex_shrink_0()
-                .text_size(11)
-                .text_color(t.muted)
-                .child(
-                  p.labels?.["cohere.call_source"]
-                    ? `${p.address} · from ${p.labels["cohere.call_source"]}`
-                    : p.labels?.["cohere.created_by"]
-                      ? `${p.address} · by ${p.labels["cohere.created_by"]}`
-                      : p.address
-                )
-            )
-            .when(p.cwd, (row) =>
-              row.child(
+      items.push(
+        h_flex()
+          .id(`panel-group-${group.id}`)
+          .w_full()
+          .px(8)
+          .py(5)
+          .rounded(6)
+          .bg(isUrgent ? t.raised : t.chrome)
+          .border_1()
+          .border_color(isUrgent ? t.blocked : t.border)
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            if (this.collapsedPanelGroups.has(group.id)) {
+              this.collapsedPanelGroups.delete(group.id);
+            } else {
+              this.collapsedPanelGroups.add(group.id);
+            }
+            cx.notify();
+          })
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .min_w_0()
+              .child(div().w(7).h(7).rounded(4).flex_shrink_0().bg(accentColor))
+              .child(
                 div()
-                  .flex_1()
-                  .min_w_0()
-                  .overflow_hidden()
-                  .whitespace_nowrap()
-                  .text_ellipsis_start()
-                  .text_right()
                   .text_size(11)
-                  .text_color(t.muted)
-                  .child(p.cwd)
+                  .font_semibold()
+                  .text_color(isUrgent ? t.blocked : t.foreground)
+                  .truncate()
+                  .child(group.label)
               )
-            )
-        )
-        .when(p.osc_message, (el) =>
-          el.child(
-            div()
-              .w_full()
-              .text_size(11)
-              .text_color(t.dim || t.muted)
-              .truncate()
-              .child(p.osc_message)
           )
-        )
-        .child(
-          h_flex()
-            .w_full()
-            .gap(4)
-            .flex_wrap()
-            .child(
-              this.pillButton(t, `p-focus-${key}`, "聚焦", (_e, cx) => {
-                cx.spawn(async (cx) => {
-                  await this.ctrl.focusPanel(p, "auto");
-                  cx.notify();
-                });
-              })
-            )
-            .child(
-              this.pillButton(
-                t,
-                `p-read-${key}`,
-                showPreview ? "收起预览" : "预览",
-                (_e, cx) => {
-                  if (isRenamingPanel) {
-        card.child(
-          h_flex()
-            .w_full()
-            .gap(4)
-            .items_center()
-            .child(
-              Input.new(this.renamePanelState)
-                .flex_1()
-                .min_w_0()
-                .px(8)
-                .py(4)
-                .rounded(5)
-                .bg(t.background)
-                .border_1()
-                .border_color(t.input)
-                .text_size(12)
-                .text_color(t.foreground)
-            )
-            .child(
-              this.pillButton(
-                t,
-                `p-rename-save-${key}`,
-                "保存",
-                (_e, cx) => {
-                  const nextName = this.renamePanelState.value().trim();
-                  this.renamePanelState.blur();
-                  cx.spawn(async (cx) => {
-                    const res = await this.ctrl.renamePanel(p.host_id, p.address, nextName);
-                    if (res?.ok) {
-                      this.renamingPanelKey = null;
-                    }
-                    cx.notify();
-                  });
-                },
-                { primary: true, disabled: !vm.writesEnabled }
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .flex_shrink_0()
+              .child(
+                div()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.surface)
+                  .text_size(10)
+                  .text_color(accentColor)
+                  .child(String(group.count))
               )
-            )
-            .child(
-              this.pillButton(t, `p-rename-cancel-${key}`, "取消", (_e, cx) => {
-                this.renamePanelState.blur();
-                this.renamingPanelKey = null;
-                cx.notify();
-              })
-            )
-        );
+              .child(div().text_size(11).text_color(t.muted).child(isCollapsed ? "▸" : "▾"))
+          )
+      );
+
+      if (isCollapsed) continue;
+
+      for (const p of group.panels) {
+        items.push(this.renderPanelCard(t, vm, p));
       }
-
-      if (showPreview) {
-                    this.expandedPreviews.delete(key);
-                    cx.notify();
-                    return;
-                  }
-                  this.expandedPreviews.add(key);
-                  cx.spawn(async (cx) => {
-                    await this.ctrl.readPanel(p.host_id, p.address, 60);
-                    cx.notify();
-                  });
-                },
-                { active: showPreview, disabled: !vm.writesEnabled }
-              )
-            )
-            .child(
-              this.pillButton(
-                t,
-                `p-send-${key}`,
-                "发消息",
-                (_e, cx) => {
-                  this.openComposer("send", p);
-                  cx.notify();
-                },
-                { disabled: !vm.writesEnabled }
-              )
-            )
-            .child(
-              this.pillButton(
-                t,
-                `p-call-${key}`,
-                "调用/回传",
-                (_e, cx) => {
-                  this.openComposer("call", p);
-                  cx.notify();
-                },
-                { primary: true, disabled: !vm.writesEnabled }
-              )
-            )
-            .when(vm.selectedSource && !isSrc, (row) =>
-              row.child(
-                this.pillButton(
-                  t,
-                  `p-handoff-${key}`,
-                  "转交上下文",
-                  (_e, cx) => {
-                    this.openComposer("handoff", p);
-                    cx.notify();
-                  },
-                  { disabled: !vm.writesEnabled }
-                )
-              )
-            )
-            .when(p.state !== "finished", (row) =>
-              row.child(
-                this.pillButton(
-                  t,
-                  `p-rename-${key}`,
-                  isRenamingPanel ? "收起改名" : "改名",
-                  (_e, cx) => {
-                    if (isRenamingPanel) {
-                      this.renamePanelState.blur();
-                      this.renamingPanelKey = null;
-                    } else {
-                      this.renamingPanelKey = key;
-                      this.renamePanelState.set_value(p.name || "");
-                      this.renamePanelState.focus();
-                    }
-                    cx.notify();
-                  },
-                  { active: isRenamingPanel, disabled: !vm.writesEnabled }
-                )
-              )
-            )
-            .child(
-              this.pillButton(
-                t,
-                `p-src-${key}`,
-                isSrc ? "★ 当前源" : "设为源",
-                (_e, cx) => {
-                  this.ctrl.setSourcePanel(isSrc ? null : p);
-                  cx.notify();
-                },
-                { active: isSrc }
-              )
-            )
-            .child(
-              this.pillButton(
-                t,
-                `p-int-${key}`,
-                "中断",
-                (_e, cx) => {
-                  cx.spawn(async (cx) => {
-                    await this.ctrl.interruptPanel(p.host_id, p.address);
-                    cx.notify();
-                  });
-                },
-                { disabled: !vm.writesEnabled }
-              )
-            )
-            .child(
-              this.pillButton(
-                t,
-                `p-kill-${key}`,
-                "结束",
-                (_e, cx) => {
-                  cx.spawn(async (cx) => {
-                    await this.ctrl.killPanel(p.host_id, p.address);
-                    cx.notify();
-                  });
-                },
-                { danger: true, disabled: !vm.writesEnabled }
-              )
-            )
-        );
-
-      if (isRenamingPanel) {
-        card.child(
-          h_flex()
-            .w_full()
-            .gap(4)
-            .items_center()
-            .child(
-              Input.new(this.renamePanelState)
-                .flex_1()
-                .min_w_0()
-                .px(8)
-                .py(4)
-                .rounded(5)
-                .bg(t.background)
-                .border_1()
-                .border_color(t.input)
-                .text_size(12)
-                .text_color(t.foreground)
-            )
-            .child(
-              this.pillButton(
-                t,
-                `p-rename-save-${key}`,
-                "保存",
-                (_e, cx) => {
-                  const nextName = this.renamePanelState.value().trim();
-                  this.renamePanelState.blur();
-                  cx.spawn(async (cx) => {
-                    const res = await this.ctrl.renamePanel(p.host_id, p.address, nextName);
-                    if (res?.ok) {
-                      this.renamingPanelKey = null;
-                    }
-                    cx.notify();
-                  });
-                },
-                { primary: true, disabled: !vm.writesEnabled }
-              )
-            )
-            .child(
-              this.pillButton(t, `p-rename-cancel-${key}`, "取消", (_e, cx) => {
-                this.renamePanelState.blur();
-                this.renamingPanelKey = null;
-                cx.notify();
-              })
-            )
-        );
-      }
-
-      if (showPreview) {
-        const text = preview?.text ? preview.text.slice(-1600) : "(加载中或屏幕为空...)";
-        card.child(
-          v_flex()
-            .w_full()
-            .max_h(180)
-            .p(6)
-            .rounded(5)
-            .bg(t.background)
-            .border_1()
-            .border_color(t.border)
-            .overflow_y_scrollbar()
-            .child(div().text_size(11).text_color(t.foreground).child(text))
-        );
-      }
-
-      const composer = this.renderComposer(t, vm, p);
-      if (composer) card.child(composer);
-
-      items.push(card);
     }
 
     // Tracked cross-panel auto-reply calls
@@ -1268,6 +1027,306 @@ export default class CohereHCMod extends View {
     }
 
     return items;
+  }
+
+  renderPanelCard(t, vm, p) {
+    const key = `${p.host_id}:${p.address}`;
+    const isSrc = vm.selectedSource && vm.selectedSource.host_id === p.host_id && vm.selectedSource.address === p.address;
+    const isRenamingPanel = this.renamingPanelKey === key && p.state !== "finished";
+    const preview = vm.panelPreviews[key];
+    const showPreview = this.expandedPreviews.has(key);
+    const stWord = p.osc_state || p.state || "live";
+    const isUrgent = p.osc_state === "blocked" || p.osc_state === "error";
+
+    const card = v_flex()
+      .w_full()
+      .p(8)
+      .gap(6)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(isSrc ? t.accent : isUrgent ? t.blocked : t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w_0()
+              .items_center()
+              .gap(6)
+              .child(div().w(8).h(8).rounded(4).flex_shrink_0().bg(this.statusColor(t, stWord)))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w_0()
+                  .text_size(12)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .truncate()
+                  .child(`${p.host_name || p.host_id} · ${p.name || p.address}`)
+              )
+          )
+          .child(
+            div()
+              .px(6)
+              .py(2)
+              .rounded(4)
+              .bg(t.raised)
+              .text_size(10)
+              .text_color(this.statusColor(t, stWord))
+              .child(stWord)
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            div()
+              .flex_shrink_0()
+              .text_size(11)
+              .text_color(t.muted)
+              .child(
+                p.labels?.["cohere.call_source"]
+                  ? `${p.address} · from ${p.labels["cohere.call_source"]}`
+                  : p.labels?.["cohere.created_by"]
+                    ? `${p.address} · by ${p.labels["cohere.created_by"]}`
+                    : p.address
+              )
+          )
+          .when(p.cwd, (row) =>
+            row.child(
+              div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_start()
+                .text_right()
+                .text_size(11)
+                .text_color(t.muted)
+                .child(p.cwd)
+            )
+          )
+      )
+      .when(p.osc_message, (el) =>
+        el.child(
+          div()
+            .w_full()
+            .text_size(11)
+            .text_color(t.dim || t.muted)
+            .truncate()
+            .child(p.osc_message)
+        )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .gap(4)
+          .flex_wrap()
+          .child(
+            this.pillButton(t, `p-focus-${key}`, "聚焦", (_e, cx) => {
+              cx.spawn(async (cx) => {
+                await this.ctrl.focusPanel(p, "auto");
+                cx.notify();
+              });
+            })
+          )
+          .child(
+            this.pillButton(
+              t,
+              `p-read-${key}`,
+              showPreview ? "收起预览" : "预览",
+              (_e, cx) => {
+                if (showPreview) {
+                  this.expandedPreviews.delete(key);
+                  cx.notify();
+                  return;
+                }
+                this.expandedPreviews.add(key);
+                cx.spawn(async (cx) => {
+                  await this.ctrl.readPanel(p.host_id, p.address, 60);
+                  cx.notify();
+                });
+              },
+              { active: showPreview, disabled: !vm.writesEnabled }
+            )
+          )
+          .child(
+            this.pillButton(
+              t,
+              `p-send-${key}`,
+              "发消息",
+              (_e, cx) => {
+                this.openComposer("send", p);
+                cx.notify();
+              },
+              { disabled: !vm.writesEnabled }
+            )
+          )
+          .child(
+            this.pillButton(
+              t,
+              `p-call-${key}`,
+              "调用/回传",
+              (_e, cx) => {
+                this.openComposer("call", p);
+                cx.notify();
+              },
+              { primary: true, disabled: !vm.writesEnabled }
+            )
+          )
+          .when(vm.selectedSource && !isSrc, (row) =>
+            row.child(
+              this.pillButton(
+                t,
+                `p-handoff-${key}`,
+                "转交上下文",
+                (_e, cx) => {
+                  this.openComposer("handoff", p);
+                  cx.notify();
+                },
+                { disabled: !vm.writesEnabled }
+              )
+            )
+          )
+          .when(p.state !== "finished", (row) =>
+            row.child(
+              this.pillButton(
+                t,
+                `p-rename-${key}`,
+                isRenamingPanel ? "收起改名" : "改名",
+                (_e, cx) => {
+                  if (isRenamingPanel) {
+                    this.renamePanelState.blur();
+                    this.renamingPanelKey = null;
+                  } else {
+                    this.renamingPanelKey = key;
+                    this.renamePanelState.set_value(p.name || "");
+                    this.renamePanelState.focus();
+                  }
+                  cx.notify();
+                },
+                { active: isRenamingPanel, disabled: !vm.writesEnabled }
+              )
+            )
+          )
+          .child(
+            this.pillButton(
+              t,
+              `p-src-${key}`,
+              isSrc ? "★ 当前源" : "设为源",
+              (_e, cx) => {
+                this.ctrl.setSourcePanel(isSrc ? null : p);
+                cx.notify();
+              },
+              { active: isSrc }
+            )
+          )
+          .child(
+            this.pillButton(
+              t,
+              `p-int-${key}`,
+              "中断",
+              (_e, cx) => {
+                cx.spawn(async (cx) => {
+                  await this.ctrl.interruptPanel(p.host_id, p.address);
+                  cx.notify();
+                });
+              },
+              { disabled: !vm.writesEnabled }
+            )
+          )
+          .child(
+            this.pillButton(
+              t,
+              `p-kill-${key}`,
+              "结束",
+              (_e, cx) => {
+                cx.spawn(async (cx) => {
+                  await this.ctrl.killPanel(p.host_id, p.address);
+                  cx.notify();
+                });
+              },
+              { danger: true, disabled: !vm.writesEnabled }
+            )
+          )
+      );
+
+    if (isRenamingPanel) {
+      card.child(
+        h_flex()
+          .w_full()
+          .gap(4)
+          .items_center()
+          .child(
+            Input.new(this.renamePanelState)
+              .flex_1()
+              .min_w_0()
+              .px(8)
+              .py(4)
+              .rounded(5)
+              .bg(t.background)
+              .border_1()
+              .border_color(t.input)
+              .text_size(12)
+              .text_color(t.foreground)
+          )
+          .child(
+            this.pillButton(
+              t,
+              `p-rename-save-${key}`,
+              "保存",
+              (_e, cx) => {
+                const nextName = this.renamePanelState.value().trim();
+                this.renamePanelState.blur();
+                cx.spawn(async (cx) => {
+                  const res = await this.ctrl.renamePanel(p.host_id, p.address, nextName);
+                  if (res?.ok) {
+                    this.renamingPanelKey = null;
+                  }
+                  cx.notify();
+                });
+              },
+              { primary: true, disabled: !vm.writesEnabled }
+            )
+          )
+          .child(
+            this.pillButton(t, `p-rename-cancel-${key}`, "取消", (_e, cx) => {
+              this.renamePanelState.blur();
+              this.renamingPanelKey = null;
+              cx.notify();
+            })
+          )
+      );
+    }
+
+    if (showPreview) {
+      const text = preview?.text ? preview.text.slice(-1600) : "(加载中或屏幕为空...)";
+      card.child(
+        v_flex()
+          .w_full()
+          .max_h(180)
+          .p(6)
+          .rounded(5)
+          .bg(t.background)
+          .border_1()
+          .border_color(t.border)
+          .overflow_y_scrollbar()
+          .child(div().text_size(11).text_color(t.foreground).child(text))
+      );
+    }
+
+    const composer = this.renderComposer(t, vm, p);
+    if (composer) card.child(composer);
+
+    return card;
   }
 
   renderInboxTab(t, vm) {

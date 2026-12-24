@@ -3,12 +3,17 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,43 +24,200 @@ import (
 )
 
 // Client is the thin HTTP/JSON client used by CLI commands and the Herdr Mod.
-// It supports multiple coordinator URLs with automatic Leader caching and idempotent failover retries.
+// It supports multiple coordinator URLs with automatic Leader caching, persistent peer discovery,
+// fast dial timeouts, and idempotent failover retries.
 type Client struct {
 	BaseURL       string
 	BaseURLs      []string
 	Token         string
 	ClusterSecret string
 	Actor         string
+	CachePath     string
 	HTTPClient    *http.Client
 
 	mu           sync.Mutex
 	preferredURL string
 }
 
+type endpointCacheFile struct {
+	Clusters map[string]endpointCacheEntry `json:"clusters"`
+}
+
+type endpointCacheEntry struct {
+	LeaderURL string    `json:"leader_url,omitempty"`
+	PeerURLs  []string  `json:"peer_urls,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func fastHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   2 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   2 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func NewClient(cfg ClientConfig) *Client {
 	eps := cfg.Endpoints()
 	cleaned := make([]string, 0, len(eps))
+	seen := make(map[string]bool)
 	for _, u := range eps {
-		cleaned = append(cleaned, strings.TrimRight(u, "/"))
+		cu := strings.TrimRight(strings.TrimSpace(u), "/")
+		if cu != "" && !seen[cu] {
+			seen[cu] = true
+			cleaned = append(cleaned, cu)
+		}
 	}
 	primary := ""
 	if len(cleaned) > 0 {
 		primary = cleaned[0]
 	}
-	return &Client{
+	cli := &Client{
 		BaseURL:       primary,
 		BaseURLs:      cleaned,
 		Token:         cfg.Token,
 		ClusterSecret: cfg.ClusterSecret,
 		Actor:         cfg.ActorName,
+		CachePath:     cfg.CachePath,
 		preferredURL:  primary,
-		HTTPClient: &http.Client{
-			Timeout: 60 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		HTTPClient:    fastHTTPClient(15 * time.Second),
 	}
+	cli.loadEndpointCache()
+	return cli
+}
+
+func (c *Client) cacheKey() string {
+	sum := sha256.Sum256([]byte(c.Token))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (c *Client) loadEndpointCache() {
+	if c.CachePath == "" || c.Token == "" {
+		return
+	}
+	b, err := os.ReadFile(c.CachePath)
+	if err != nil {
+		return
+	}
+	var cf endpointCacheFile
+	if err := json.Unmarshal(b, &cf); err != nil || cf.Clusters == nil {
+		return
+	}
+	entry, ok := cf.Clusters[c.cacheKey()]
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	seen := make(map[string]bool, len(c.BaseURLs))
+	for _, u := range c.BaseURLs {
+		seen[strings.TrimRight(u, "/")] = true
+	}
+	if leader := strings.TrimRight(strings.TrimSpace(entry.LeaderURL), "/"); leader != "" {
+		c.preferredURL = leader
+		if !seen[leader] {
+			seen[leader] = true
+			c.BaseURLs = append(c.BaseURLs, leader)
+		}
+	}
+	for _, p := range entry.PeerURLs {
+		pu := strings.TrimRight(strings.TrimSpace(p), "/")
+		if pu != "" && !seen[pu] {
+			seen[pu] = true
+			c.BaseURLs = append(c.BaseURLs, pu)
+		}
+	}
+}
+
+func (c *Client) saveEndpointCacheLocked() {
+	if c.CachePath == "" || c.Token == "" {
+		return
+	}
+	var cf endpointCacheFile
+	if b, err := os.ReadFile(c.CachePath); err == nil {
+		_ = json.Unmarshal(b, &cf)
+	}
+	if cf.Clusters == nil {
+		cf.Clusters = make(map[string]endpointCacheEntry)
+	}
+	peers := make([]string, 0, len(c.BaseURLs))
+	seen := make(map[string]bool)
+	for _, u := range c.BaseURLs {
+		cu := strings.TrimRight(strings.TrimSpace(u), "/")
+		if cu != "" && !seen[cu] {
+			seen[cu] = true
+			peers = append(peers, cu)
+		}
+	}
+	key := c.cacheKey()
+	prev := cf.Clusters[key]
+	if prev.LeaderURL == c.preferredURL && len(prev.PeerURLs) == len(peers) {
+		same := true
+		for i := range peers {
+			if prev.PeerURLs[i] != peers[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+	cf.Clusters[key] = endpointCacheEntry{
+		LeaderURL: c.preferredURL,
+		PeerURLs:  peers,
+		UpdatedAt: time.Now().UTC(),
+	}
+	data, err := json.MarshalIndent(cf, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(c.CachePath), 0o700)
+	tmp := c.CachePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, c.CachePath)
+	}
+}
+
+func (c *Client) recordClusterEndpoints(cst *domain.ClusterStatus) {
+	if cst == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	seen := make(map[string]bool, len(c.BaseURLs))
+	for _, u := range c.BaseURLs {
+		seen[strings.TrimRight(u, "/")] = true
+	}
+	for _, p := range cst.Peers {
+		pu := strings.TrimRight(strings.TrimSpace(p.HTTPURL), "/")
+		if pu != "" && !seen[pu] {
+			seen[pu] = true
+			c.BaseURLs = append(c.BaseURLs, pu)
+		}
+	}
+	if leader := strings.TrimRight(strings.TrimSpace(cst.LeaderHTTPURL), "/"); leader != "" {
+		c.preferredURL = leader
+		if !seen[leader] {
+			seen[leader] = true
+			c.BaseURLs = append(c.BaseURLs, leader)
+		}
+	}
+	c.saveEndpointCacheLocked()
 }
 
 func (c *Client) candidateURLs() []string {
@@ -92,12 +254,17 @@ func (c *Client) rememberLeader(leaderURL string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.preferredURL = u
+	found := false
 	for _, existing := range c.BaseURLs {
 		if strings.TrimRight(existing, "/") == u {
-			return
+			found = true
+			break
 		}
 	}
-	c.BaseURLs = append(c.BaseURLs, u)
+	if !found {
+		c.BaseURLs = append(c.BaseURLs, u)
+	}
+	c.saveEndpointCacheLocked()
 }
 
 func (c *Client) Health(ctx context.Context) (map[string]any, error) {
@@ -109,6 +276,9 @@ func (c *Client) Health(ctx context.Context) (map[string]any, error) {
 func (c *Client) ClusterStatus(ctx context.Context) (domain.ClusterStatus, error) {
 	var out domain.ClusterStatus
 	err := c.doJSON(ctx, http.MethodGet, "/v1/cluster/status", nil, nil, &out)
+	if err == nil {
+		c.recordClusterEndpoints(&out)
+	}
 	return out, err
 }
 
@@ -212,6 +382,9 @@ func (c *Client) Snapshot(ctx context.Context, project string, limit, offset int
 	}
 	var out SnapshotResponse
 	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out)
+	if err == nil {
+		c.recordClusterEndpoints(out.ClusterStatus)
+	}
 	return out, err
 }
 
@@ -241,6 +414,9 @@ func (c *Client) Panels(ctx context.Context, hostID string, includeFinished bool
 	}
 	var out PanelsResponse
 	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out)
+	if err == nil {
+		c.recordClusterEndpoints(out.ClusterStatus)
+	}
 	return out, err
 }
 
@@ -260,6 +436,9 @@ func (c *Client) Events(ctx context.Context, since int64, limit int) (EventsResp
 	}
 	var out EventsResponse
 	err := c.doJSON(ctx, http.MethodGet, "/v1/events?"+q.Encode(), nil, nil, &out)
+	if err == nil {
+		c.recordClusterEndpoints(out.ClusterStatus)
+	}
 	return out, err
 }
 
@@ -357,10 +536,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, extr
 		}
 
 		if leaderHint := resp.Header.Get("X-Cohere-Leader-URL"); leaderHint != "" {
-			c.rememberLeader(leaderHint)
+			hint := strings.TrimRight(strings.TrimSpace(leaderHint), "/")
 			if resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusServiceUnavailable {
-				hint := strings.TrimRight(leaderHint, "/")
-				if !visited[hint] {
+				if hint != "" && !visited[hint] {
 					queue = append([]string{hint}, queue...)
 				}
 				lastErr = fmt.Errorf("coordinator HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
@@ -376,7 +554,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, extr
 			return fmt.Errorf("coordinator HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
 		}
 
-		c.rememberLeader(base)
+		if leaderHint := resp.Header.Get("X-Cohere-Leader-URL"); leaderHint != "" {
+			c.rememberLeader(leaderHint)
+		} else {
+			c.rememberLeader(base)
+		}
 		if out != nil {
 			return json.Unmarshal(respBytes, out)
 		}

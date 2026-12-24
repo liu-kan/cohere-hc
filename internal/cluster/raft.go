@@ -339,18 +339,8 @@ func (n *RaftNode) maintainRole() {
 			}
 
 			if n.cfg.Witness {
-				// Witness yields leadership to a healthy non-witness voter whenever one is available.
-				peers, err := n.store.ListClusterPeers(context.Background())
-				if err == nil {
-					for _, p := range peers {
-						if p.NodeID != n.cfg.NodeID && p.Voter && !p.Witness && p.RaftAddr != "" {
-							if err := n.raft.LeadershipTransferToServer(raft.ServerID(p.NodeID), raft.ServerAddress(p.RaftAddr)).Error(); err == nil {
-								log.Printf("[cluster] witness %s yielded leadership -> %s (%s)", n.cfg.NodeID, p.NodeID, p.RaftAddr)
-								break
-							}
-						}
-					}
-				}
+				// Witness yields leadership to a REACHABLE non-witness voter so a dead peer never stalls handover.
+				n.yieldToHealthyVoter(2 * time.Second)
 			}
 		}
 	}
@@ -490,6 +480,37 @@ func (n *RaftNode) VerifyLeader() error     { return n.raft.VerifyLeader().Error
 func (n *RaftNode) Term() uint64            { return n.raft.CurrentTerm() }
 func (n *RaftNode) LeaderCh() <-chan bool   { return n.raft.LeaderCh() }
 func (n *RaftNode) TransferLeadership() error { return n.raft.LeadershipTransfer().Error() }
+
+// yieldToHealthyVoter transfers Raft leadership to the first TCP-reachable non-witness voter.
+// Skipping unreachable peers avoids blocking LeadershipTransferToServer on a dead node.
+func (n *RaftNode) yieldToHealthyVoter(maxWait time.Duration) bool {
+	if n.raft.State() != raft.Leader {
+		return false
+	}
+	peers, err := n.store.ListClusterPeers(context.Background())
+	if err != nil {
+		return false
+	}
+	deadline := time.Now().Add(maxWait)
+	for _, p := range peers {
+		if time.Now().After(deadline) {
+			break
+		}
+		if p.NodeID == n.cfg.NodeID || !p.Voter || p.Witness || p.RaftAddr == "" {
+			continue
+		}
+		conn, dErr := net.DialTimeout("tcp", p.RaftAddr, 300*time.Millisecond)
+		if dErr != nil {
+			continue
+		}
+		_ = conn.Close()
+		if err := n.raft.LeadershipTransferToServer(raft.ServerID(p.NodeID), raft.ServerAddress(p.RaftAddr)).Error(); err == nil {
+			log.Printf("[cluster] node %s transferred leadership -> %s (%s)", n.cfg.NodeID, p.NodeID, p.RaftAddr)
+			return true
+		}
+	}
+	return false
+}
 
 // SnapshotNow triggers an immediate Raft snapshot (useful for testing and compaction).
 func (n *RaftNode) SnapshotNow() error {
@@ -649,6 +670,11 @@ func (n *RaftNode) Status() domain.ClusterStatus {
 func (n *RaftNode) Close() error {
 	var err error
 	n.closeOnce.Do(func() {
+		// Gracefully hand off leadership to another reachable non-witness voter before shutdown
+		// so exiting the current Leader does not force an election stall or witness takeover.
+		if n.raft.State() == raft.Leader {
+			n.yieldToHealthyVoter(2 * time.Second)
+		}
 		close(n.stopCh)
 		if f := n.raft.Shutdown(); f.Error() != nil {
 			err = f.Error()

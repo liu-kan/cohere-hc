@@ -8,6 +8,66 @@ import { navigateToAttempt, navigateToPanel } from "./nav.js";
 
 export const TABS = ["panels", "inbox", "tasks", "hosts", "artifacts"];
 
+export const PANEL_ATTENTION_GROUPS = [
+  { id: "needs_attention", label: "需要处理 · 阻塞/异常", statusKey: "blocked" },
+  { id: "done", label: "已完成 · 待查看", statusKey: "done" },
+  { id: "working", label: "运行中 · Working", statusKey: "working" },
+  { id: "idle", label: "空闲 · Idle", statusKey: "idle" },
+  { id: "live", label: "普通终端 · Shell", statusKey: "live" },
+  { id: "finished", label: "已结束 · Finished", statusKey: "finished" },
+];
+
+export function classifyPanelAttention(panel) {
+  if (!panel) return "live";
+  if (panel.state === "finished") return "finished";
+  const osc = String(panel.osc_state || "").toLowerCase();
+  if (osc === "blocked" || osc === "error") return "needs_attention";
+  if (osc === "done") return "done";
+  if (osc === "working") return "working";
+  if (osc === "idle") return "idle";
+  return "live";
+}
+
+function comparePanelsWithinGroup(a, b) {
+  const aOsc = String(a?.osc_state || "").toLowerCase();
+  const bOsc = String(b?.osc_state || "").toLowerCase();
+  if (aOsc !== bOsc) {
+    if (aOsc === "blocked") return -1;
+    if (bOsc === "blocked") return 1;
+  }
+  const aHost = String(a?.host_name || a?.host_id || "");
+  const bHost = String(b?.host_name || b?.host_id || "");
+  const hostCmp = aHost.localeCompare(bHost, undefined, { numeric: true });
+  if (hostCmp !== 0) return hostCmp;
+  const aLabel = String(a?.name || a?.address || "");
+  const bLabel = String(b?.name || b?.address || "");
+  const labelCmp = aLabel.localeCompare(bLabel, undefined, { numeric: true });
+  if (labelCmp !== 0) return labelCmp;
+  return String(a?.address || "").localeCompare(String(b?.address || ""), undefined, { numeric: true });
+}
+
+export function groupPanelsByAttention(panels) {
+  const buckets = new Map(PANEL_ATTENTION_GROUPS.map((g) => [g.id, []]));
+  for (const p of panels || []) {
+    const gid = classifyPanelAttention(p);
+    buckets.get(gid).push(p);
+  }
+  const out = [];
+  for (const def of PANEL_ATTENTION_GROUPS) {
+    const list = buckets.get(def.id);
+    if (!list || list.length === 0) continue;
+    list.sort(comparePanelsWithinGroup);
+    out.push({
+      id: def.id,
+      label: def.label,
+      statusKey: def.statusKey,
+      count: list.length,
+      panels: list,
+    });
+  }
+  return out;
+}
+
 export const SECURITY_BOUNDARY_NOTICE =
   "Cohere HC enforces admission policy, mount anti-escape checks, and explicit cross-domain transfer approvals. It does not provide OS sandboxing or network egress blocking for running agents.";
 
@@ -47,8 +107,11 @@ export function createModController(env = {}) {
 
   async function tickEvents() {
     if (isChecking) return getViewModel();
+    const wasOnline = client.online;
+    const prevLeader = client.clusterStatus?.leader_id || "";
     const res = await client.pollEvents(200);
-    if (res.ok && res.changed) {
+    const nextLeader = client.clusterStatus?.leader_id || "";
+    if (res.ok && (res.changed || !wasOnline || nextLeader !== prevLeader)) {
       await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
       await client.fetchPanels("", false);
     }
@@ -319,19 +382,24 @@ export function createModController(env = {}) {
       banner = `Connected (Single) · #${client.lastSeq}`;
     }
 
+    const panelGroups = groupPanelsByAttention(client.panels);
+    const orderedPanels = panelGroups.flatMap((g) => g.panels);
+
     return {
       online: client.online,
       hasQuorum,
       clusterStatus: cst,
       lastSeq: client.lastSeq,
+      lastError: client.lastError,
       banner,
       securityNotice: SECURITY_BOUNDARY_NOTICE,
       activeTab: state.activeTab,
       spaceProjectFilter: state.spaceProjectFilter,
       inboxCount: cards.length,
       cards,
-      panels: client.panels,
-      panelCount: client.panels.length,
+      panels: orderedPanels,
+      panelGroups,
+      panelCount: orderedPanels.length,
       panelCalls: snap.panel_calls || [],
       panelHostErrors: client.panelHostErrors,
       panelPreviews: state.panelPreviews,

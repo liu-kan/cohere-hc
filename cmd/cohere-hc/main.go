@@ -587,6 +587,11 @@ func cmdCoord(args []string) error {
 		srv := &http.Server{Handler: api.NewServer(coord, tokens).Handler()}
 		go func() {
 			<-ctx.Done()
+			// Hand off Raft leadership cleanly BEFORE stopping HTTP so peers & clients
+			// fail over immediately without an election outage.
+			if rn, ok := applier.(*cluster.RaftNode); ok {
+				_ = rn.Close()
+			}
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer shutCancel()
 			_ = srv.Shutdown(shutCtx)

@@ -143,7 +143,7 @@ func (s *Server) proxyToLeader(w http.ResponseWriter, r *http.Request, leaderBas
 	}
 	req.Header.Set("X-Cohere-Forwarded", "1")
 
-	cli := &http.Client{Timeout: 30 * time.Second}
+	cli := fastHTTPClient(10 * time.Second)
 	resp, err := cli.Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
