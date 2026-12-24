@@ -129,5 +129,10 @@ func RenderBriefMarkdown(b ContextBundle) string {
 	if len(b.VerifyCommand) > 0 {
 		fmt.Fprintf(&sb, "\n## Verification Command\n`%s`\n", strings.Join(b.VerifyCommand, " "))
 	}
+
+	sb.WriteString("\n## Sub-Agent Panel Coordination\n")
+	sb.WriteString("- Run `cohere-hc --skill` for the full guide to spawning and coordinating sub-agent panels on this node or other `herdr-core` nodes.\n")
+	sb.WriteString("- Inspect online hosts/panels with `cohere-hc host ls` and `cohere-hc panel ls`; delegate with `cohere-hc panel call` (auto-replies back to `$HC_TERMINAL_ID`) and wait with `cohere-hc panel wait <call_id>`.\n")
+	sb.WriteString("- Never use `--force` to bypass a `blocked` permission prompt, and never send restricted file contents to unauthorized hosts.\n")
 	return sb.String()
 }

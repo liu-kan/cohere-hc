@@ -1932,16 +1932,17 @@ func (s *Store) ListArtifacts(ctx context.Context, taskID string) ([]domain.Arti
 
 // Snapshot is the paginated global pool response served to CLI and Herdr Mod.
 type Snapshot struct {
-	Seq       int64                    `json:"seq"`
-	Timestamp time.Time                `json:"timestamp"`
-	Projects  []domain.Project         `json:"projects"`
-	Hosts     []domain.Host            `json:"hosts"`
-	Mounts    []domain.HostMount       `json:"mounts"`
-	Tasks     []domain.Task            `json:"tasks"`
-	TaskTotal int                      `json:"task_total"`
-	Approvals []domain.Approval        `json:"approvals"`
-	Artifacts []domain.ArtifactVersion `json:"artifacts"`
-	Attempts  []domain.Attempt         `json:"attempts"`
+	Seq        int64                    `json:"seq"`
+	Timestamp  time.Time                `json:"timestamp"`
+	Projects   []domain.Project         `json:"projects"`
+	Hosts      []domain.Host            `json:"hosts"`
+	Mounts     []domain.HostMount       `json:"mounts"`
+	Tasks      []domain.Task            `json:"tasks"`
+	TaskTotal  int                      `json:"task_total"`
+	Approvals  []domain.Approval        `json:"approvals"`
+	Artifacts  []domain.ArtifactVersion `json:"artifacts"`
+	Attempts   []domain.Attempt         `json:"attempts"`
+	PanelCalls []domain.PanelCall       `json:"panel_calls"`
 }
 
 // BuildSnapshot assembles a consistent paginated global snapshot.
@@ -1992,6 +1993,10 @@ func (s *Store) BuildSnapshot(ctx context.Context, projectFilter string, limit, 
 	if err != nil {
 		return Snapshot{}, err
 	}
+	panelCalls, err := s.ListPanelCalls(ctx, 100)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	if projects == nil {
 		projects = []domain.Project{}
 	}
@@ -2010,16 +2015,20 @@ func (s *Store) BuildSnapshot(ctx context.Context, projectFilter string, limit, 
 	if attempts == nil {
 		attempts = []domain.Attempt{}
 	}
+	if panelCalls == nil {
+		panelCalls = []domain.PanelCall{}
+	}
 	return Snapshot{
-		Seq:       seq,
-		Timestamp: time.Now().UTC(),
-		Projects:  projects,
-		Hosts:     hosts,
-		Mounts:    mounts,
-		Tasks:     pagedTasks,
-		TaskTotal: total,
-		Approvals: approvals,
-		Artifacts: artifacts,
-		Attempts:  attempts,
+		Seq:        seq,
+		Timestamp:  time.Now().UTC(),
+		Projects:   projects,
+		Hosts:      hosts,
+		Mounts:     mounts,
+		Tasks:      pagedTasks,
+		TaskTotal:  total,
+		Approvals:  approvals,
+		Artifacts:  artifacts,
+		Attempts:   attempts,
+		PanelCalls: panelCalls,
 	}, nil
 }

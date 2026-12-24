@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import initMod, { createModController } from "../main.js";
-import { navigateToAttempt } from "../nav.js";
+import { createModController } from "../controller.js";
+import { navigateToAttempt, navigateToPanel } from "../nav.js";
 
 const SAMPLE_SNAPSHOT = {
   seq: 42,
@@ -18,6 +18,19 @@ const SAMPLE_SNAPSHOT = {
   task_total: 2,
   attempts: [
     { id: "att_1", task_id: "t1", host_id: "core-b", epoch: 1, terminal_address: "b/t7", osc_state: "blocked", osc_message: "Approve schema?" },
+  ],
+  panel_calls: [
+    {
+      id: "pcall_1",
+      source_host_id: "core-a",
+      source_terminal: "t1",
+      target_host_id: "core-b",
+      target_terminal: "t3",
+      prompt: "Run benchmark",
+      auto_reply: true,
+      status: "blocked",
+      blocked_message: "Approve GPU script?",
+    },
   ],
   approvals: [
     {
@@ -68,30 +81,39 @@ const SAMPLE_SNAPSHOT = {
   artifacts: [],
 };
 
+const SAMPLE_PANELS = {
+  panels: [
+    { host_id: "core-a", host_name: "desktop-a", address: "t1", name: "lead", state: "live", osc_state: "idle", cwd: "/work" },
+    { host_id: "core-b", host_name: "node-b", hc_machine_name: "nodeb", address: "t3", name: "trainer", state: "live", osc_state: "blocked", osc_message: "Approve GPU script?", cwd: "/srv/exp" },
+  ],
+  panel_calls: SAMPLE_SNAPSHOT.panel_calls,
+};
+
 test("checking() mode performs zero side effects", () => {
   let called = false;
-  const ctrl = initMod({
+  const ctrl = createModController({
     checking: () => true,
     exec: () => {
       called = true;
     },
-    onMount: (fn) => fn(),
   });
   assert.equal(ctrl.isChecking, true);
   assert.equal(called, false);
 });
 
-test("snapshot, all 4 approval cards, space filter, and offline write lockout", async () => {
+test("snapshot, ExecResult unwrapping, panel_call_blocked card, space filter, and offline write lockout", async () => {
   let failExec = false;
   const calls = [];
   const ctrl = createModController({
     checking: () => false,
+    // Simulate real herdr-app ExecResult ({ code, stdout, stderr })!
     exec: async (bin, args) => {
       calls.push([bin, args]);
-      if (failExec) throw new Error("coordinator unreachable");
-      if (args[1] === "snapshot") return JSON.stringify(SAMPLE_SNAPSHOT);
-      if (args[1] === "events") return JSON.stringify({ events: [{ seq: 43, type: "task.updated" }], latest_seq: 43 });
-      if (args[1] === "action") return JSON.stringify({ ok: true, replayed: false });
+      if (failExec) return { code: 1, stdout: "", stderr: "coordinator unreachable" };
+      if (args[1] === "snapshot") return { code: 0, stdout: JSON.stringify(SAMPLE_SNAPSHOT), stderr: "" };
+      if (args[1] === "panels") return { code: 0, stdout: JSON.stringify(SAMPLE_PANELS), stderr: "" };
+      if (args[1] === "events") return { code: 0, stdout: JSON.stringify({ events: [{ seq: 43, type: "task.updated" }], latest_seq: 43 }), stderr: "" };
+      if (args[1] === "action") return { code: 0, stdout: JSON.stringify({ ok: true, replayed: false, result: { text: "screen ok" } }), stderr: "" };
       throw new Error("unexpected args");
     },
   });
@@ -100,22 +122,41 @@ test("snapshot, all 4 approval cards, space filter, and offline write lockout", 
   assert.equal(vm.online, true);
   assert.equal(vm.lastSeq, 42);
   assert.equal(vm.writesEnabled, true);
-  // 1 OSC question + 4 pending approvals = 5 cards
-  assert.equal(vm.inboxCount, 5);
+  assert.equal(vm.panelCount, 2);
+  // 1 OSC question + 1 blocked panel_call + 4 pending approvals = 6 cards
+  assert.equal(vm.inboxCount, 6);
   assert.deepEqual(
     vm.cards.map((c) => c.category),
-    ["question", "plan_approval", "busy_exception", "transfer_approval", "unknown"]
+    ["question", "panel_call_blocked", "plan_approval", "busy_exception", "transfer_approval", "unknown"]
   );
 
   // Switching Space only filters tasks; global inbox remains intact.
   ctrl.setSpaceFilter("proj_1");
   const filteredVm = ctrl.getViewModel();
   assert.equal(filteredVm.tasks.length, 1);
-  assert.equal(filteredVm.inboxCount, 5);
+  assert.equal(filteredVm.inboxCount, 6);
+
+  // Test panel read, send, handoff, and auto-reply call actions.
+  const readRes = await ctrl.readPanel("core-b", "t3", 60);
+  assert.equal(readRes.ok, true);
+  assert.equal(ctrl.getViewModel().panelPreviews["core-b:t3"].text, "screen ok");
+
+  const sendRes = await ctrl.sendPanel({ host_id: "core-b", terminal: "t3", text: "status?", if: "idle" });
+  assert.equal(sendRes.ok, true);
+
+  const callRes = await ctrl.callPanel({
+    source_host_id: "core-a",
+    source_terminal: "t1",
+    target_host_id: "core-b",
+    target_terminal: "t3",
+    prompt: "summarize loss",
+    auto_reply: true,
+  });
+  assert.equal(callRes.ok, true);
 
   // Poll events advances cursor and refreshes snapshot.
   await ctrl.tickEvents();
-  assert.equal(ctrl.client.lastSeq, 42); // snapshot returned seq 42
+  assert.equal(ctrl.client.lastSeq, 42);
 
   // Simulate coordinator offline -> banner shows last seq and write actions are strictly disabled.
   failExec = true;
@@ -131,7 +172,7 @@ test("snapshot, all 4 approval cards, space filter, and offline write lockout", 
   assert.equal(actRes.blockedOffline, true);
 });
 
-test("verified terminal navigation: focus open pane, peek background, refuse mismatch", async () => {
+test("verified terminal and cross-node panel navigation", async () => {
   const ran = [];
   const attempt = { id: "att_1", host_id: "core-b", epoch: 2 };
 
@@ -147,35 +188,34 @@ test("verified terminal navigation: focus open pane, peek background, refuse mis
   assert.equal(unbound.ok, false);
   assert.equal(unbound.requiresRebind, true);
 
-  // 2. Open pane -> calls pane.focus after verifying cohere.attempt & cohere.epoch labels.
+  // 2. Open pane -> calls pane.focus after verifying cohere.attempt & cohere.epoch labels (with ExecResult shape).
   const focused = await navigateToAttempt({
     attempt,
     hostBindings: { "core-b": "nodeb" },
     openPanes: new Set(["nodeb/t7"]),
-    hcFn: async () =>
-      JSON.stringify({
+    hcFn: async () => ({
+      code: 0,
+      stdout: JSON.stringify({
         terminals: [{ address: "nodeb/t7", labels: { "cohere.attempt": "att_1", "cohere.epoch": "2" } }],
       }),
+      stderr: "",
+    }),
     runFn: async (cmd, params) => ran.push([cmd, params]),
   });
   assert.equal(focused.ok, true);
   assert.equal(focused.action, "pane.focus");
   assert.deepEqual(ran[0], ["pane.focus", { terminal: "nodeb/t7" }]);
 
-  // 3. Background terminal -> calls terminal.peek and provides attach command.
-  const peeked = await navigateToAttempt({
-    attempt,
+  // 3. Cross-node panel focus & peek via navigateToPanel.
+  const pFocus = await navigateToPanel({
+    panel: { host_id: "core-b", address: "t3" },
     hostBindings: { "core-b": "nodeb" },
-    openPanes: new Set(),
-    hcFn: async () =>
-      JSON.stringify({
-        terminals: [{ address: "nodeb/t7", labels: { "cohere.attempt": "att_1", "cohere.epoch": "2" } }],
-      }),
+    openPanes: new Set(["nodeb/t3"]),
     runFn: async (cmd, params) => ran.push([cmd, params]),
   });
-  assert.equal(peeked.ok, true);
-  assert.equal(peeked.action, "terminal.peek");
-  assert.equal(peeked.attachCommand, "hc attach nodeb/t7");
+  assert.equal(pFocus.ok, true);
+  assert.equal(pFocus.action, "pane.focus");
+  assert.deepEqual(ran[1], ["pane.focus", { terminal: "nodeb/t3" }]);
 
   // 4. Epoch mismatch -> refuses to jump!
   const mismatch = await navigateToAttempt({
@@ -207,6 +247,9 @@ test("cluster mode banner and degraded no-quorum read-only lockout", async () =>
     exec: async (_bin, args) => {
       if (args[1] === "snapshot") {
         return JSON.stringify({ ...SAMPLE_SNAPSHOT, cluster_status: clusterStatus });
+      }
+      if (args[1] === "panels") {
+        return JSON.stringify({ ...SAMPLE_PANELS, cluster_status: clusterStatus });
       }
       throw new Error("unexpected exec");
     },

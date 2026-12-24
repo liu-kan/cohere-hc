@@ -16,7 +16,7 @@ It scales smoothly from **1 machine (coordinating multiple local coding agents)*
 - **Storage Domain Safety & Anti-Escape**: Logical URIs (`domain/root:relative/path`) are verified per host against non-empty mountpoints, optional sentinel SHA-256 files, and `EvalSymlinks` containment—never auto-creating empty mountpoints.
 - **Same-Domain Zero Copy & Cross-Domain Two-Way Approval**: Shared verified `StorageDomain` nodes transfer `0` bytes. One-time busy exceptions compete via SQLite CAS (`dispatch_version`), and cross-domain file staging requires explicit human manifest approval (`transfer_in` and independent `transfer_out`), chunked resumable transfer (`> 8 MiB` safe), SHA-256 verification, atomic rename, and automatic TTL cleanup.
 - **Ramulus Reliability Primitives**: Permanent `hc core.id` host identity, `unknown` safety lock on uncertain side effects, Raft term fencing (`cohere.term`), client `command_id` idempotent receipts, reference-first `ContextBundle` (`context.json` + `BRIEF.md`), and human/agent role separation.
-- **Native Herdr Experience**: Thin native JS Mod (`herdr/mods/cohere-hc/`) and layout (`herdr/layouts/cohere-hc.json`) with label-verified terminal navigation (`pane.focus` / `terminal.peek` / `terminal.keep`), cluster status badges, and offline / no-quorum write lockout.
+- **Native Herdr Experience (gpui-kit Mod + Layout)**: Native GPUI Mod (`herdr/mods/cohere-hc/` with `mod.json` + `main.js`) and layout (`herdr/layouts/cohere-hc.json`) with **click-driven cross-node Agent Panel orchestration** (`+ New Agent`, live OSC 7501 status badges, inline screen preview, send message, context handoff, and Raft-replicated `panel.call` auto-reply even when `herdr-app` closes or Raft Leader fails over), plus label-verified terminal navigation (`pane.focus` / `terminal.peek` / `terminal.keep`), cluster status badges, and offline / no-quorum write lockout.
 
 ## Quick Start (1 Machine · Local Non-Git Folder)
 
@@ -105,6 +105,47 @@ Register execution nodes (which only need `hc` installed and standard `sshd` rea
 ```bash
 cohere-hc host add --ssh liuk@gpu-c.tailnet.ts.net --slots 4 --gpu 1 --models local-llm
 cohere-hc coord cluster status
+```
+
+### Cross-Node Agent Panel Control (UI & CLI)
+
+In addition to DAG tasks, operators can click inside the `Panels` tab of the `cohere-hc` Herdr Mod (or run CLI `cohere-hc panel ...`) to spawn, inspect, message, hand off context, or call another Agent panel across the same or different `herdr-core` hosts—with automatic OSC 7501 monitoring and Raft-persisted auto-reply:
+
+```bash
+# List live agent panels across all online herdr-core nodes
+cohere-hc panel ls
+
+# Spawn an interactive agent panel on a remote node (optional --space surfaces it in herdr-app)
+cohere-hc panel spawn --host "$CORE_B" --name trainer --cwd /srv/exp -- claude
+
+# Read recent output, send a message (only when idle), or hand off context between panels
+cohere-hc panel read --host "$CORE_B" --terminal t1 --lines 80
+cohere-hc panel send --host "$CORE_B" --terminal t1 --if idle --text "Check GPU memory"
+cohere-hc panel handoff --from-host "$CORE_A" --from t1 --to-host "$CORE_B" --to t1 --note "Profile this bottleneck"
+
+# Call another agent panel with Raft-backed auto-reply back to the source panel on completion
+# (--from-host and --from auto-detect from $COHERE_HOST_ID / local hc and $HC_TERMINAL_ID)
+cohere-hc panel call --to-host "$CORE_B" --to t1 \
+  --auto-reply=true --prompt "Run benchmark suite and summarize p99 latency"
+cohere-hc panel wait <call_id> --timeout 180s
+cohere-hc panel calls
+```
+
+### Teaching Agents in `herdr-app` & `herdr-core` to Coordinate Sub-Agents Autonomously
+
+`cohere-hc` embeds an agent skill manual (`cohere-hc --skill`) and ready-made `herdr-core` templates (`cohere-lead`, `cohere-worker`) so coding agents running inside `herdr-app` / `herdr-core` panels can spawn and coordinate sub-agents on the same node or other nodes safely:
+
+```bash
+# 1. Print the built-in agent skill manual (like `hc --skill` and `herdr-app --skill`)
+cohere-hc --skill
+
+# 2. Install SKILL.md (Claude / Codex / Gemini / .agents), herdr-core templates, and herdr-app AGENTS.local.md
+cohere-hc skill install --target all
+
+# 3. Optional: generate a scoped role="agent" client config (0600) for autonomous agent panels
+#    (permits panel spawn/read/send/handoff/call, forbids --force bypass, forbids killing non-cohere shells,
+#    and strictly preserves 403 agent_role_forbidden on human approval gates!)
+cohere-hc coord write-agent-config --dest ~/.config/cohere-hc/agent.json
 ```
 
 Configure desktop/CLI clients (`~/.config/cohere-hc/client.json`, mode `0600`) with all coordinator endpoints for automatic Leader discovery & failover:

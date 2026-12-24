@@ -287,14 +287,16 @@ func (r *Runner) LaunchAttempt(ctx context.Context, attemptID string, stagedInpu
 		labels["cohere.term"] = strconv.FormatUint(att.LeaderTerm, 10)
 	}
 	env := map[string]string{
-		"COHERE_PROJECT_ID":    task.ProjectID,
-		"COHERE_TASK_ID":       task.ID,
-		"COHERE_ATTEMPT_ID":    att.ID,
-		"COHERE_EPOCH":         strconv.FormatInt(att.Epoch, 10),
-		"COHERE_CONTEXT_JSON":  filepath.Join(attemptDir, "context.json"),
-		"COHERE_BRIEF_MD":      filepath.Join(attemptDir, "BRIEF.md"),
-		"COHERE_STAGING_DIR":   stagingOutDir,
-		"COHERE_RESTRICTED":    strconv.FormatBool(task.Restricted),
+		"COHERE_HOST_ID":      host.ID,
+		"COHERE_HOST_NAME":    host.Name,
+		"COHERE_PROJECT_ID":   task.ProjectID,
+		"COHERE_TASK_ID":      task.ID,
+		"COHERE_ATTEMPT_ID":   att.ID,
+		"COHERE_EPOCH":        strconv.FormatInt(att.Epoch, 10),
+		"COHERE_CONTEXT_JSON": filepath.Join(attemptDir, "context.json"),
+		"COHERE_BRIEF_MD":     filepath.Join(attemptDir, "BRIEF.md"),
+		"COHERE_STAGING_DIR":  stagingOutDir,
+		"COHERE_RESTRICTED":   strconv.FormatBool(task.Restricted),
 	}
 
 	// Launch persistent hc terminal using strict argv array (NEVER shell-concatenated).

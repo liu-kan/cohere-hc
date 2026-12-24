@@ -63,12 +63,14 @@ type MachineSnapshot struct {
 
 // RunTerminalReq launches a persistent hc terminal with strict argv array (no shell interpolation).
 type RunTerminalReq struct {
-	Argv   []string          `json:"argv"`
-	Cwd    string            `json:"cwd"`
-	Env    map[string]string `json:"env,omitempty"`
-	Labels map[string]string `json:"labels"`
-	Name   string            `json:"name,omitempty"`
-	Keep   bool              `json:"keep"`
+	Argv          []string          `json:"argv"`
+	Cwd           string            `json:"cwd"`
+	Env           map[string]string `json:"env,omitempty"`
+	Labels        map[string]string `json:"labels"`
+	Name          string            `json:"name,omitempty"`
+	Keep          bool              `json:"keep"`
+	OutliveParent bool              `json:"outlive_parent,omitempty"`
+	NoParent      bool              `json:"no_parent,omitempty"`
 }
 
 // TerminalHandle identifies a launched terminal.
@@ -91,15 +93,43 @@ type OSCStatus struct {
 // TerminalInfo represents full terminal state from hc terminal.list / terminal.get.
 type TerminalInfo struct {
 	Address    string            `json:"address"`
+	Name       string            `json:"name,omitempty"`
+	Title      string            `json:"title,omitempty"`
+	Template   string            `json:"template,omitempty"`
+	Parent     string            `json:"parent,omitempty"`
 	Labels     map[string]string `json:"labels"`
 	State      string            `json:"state"` // live, finished
 	ExitCode   *int              `json:"exit_code,omitempty"`
 	Reason     string            `json:"reason,omitempty"`
 	Status     *OSCStatus        `json:"status,omitempty"`
+	Turn       uint64            `json:"turn,omitempty"`
 	PID        *int              `json:"pid,omitempty"`
 	Cwd        string            `json:"cwd"`
 	Argv       []string          `json:"argv"`
 	FinishedMS *uint64           `json:"finished_ms,omitempty"`
+}
+
+// ReadTerminalResult holds text returned by hc terminal.read.
+type ReadTerminalResult struct {
+	Text     string `json:"text"`
+	Complete bool   `json:"complete"`
+	How      string `json:"how,omitempty"`
+	Why      string `json:"why,omitempty"`
+}
+
+// SendTerminalReq delivers text (paste + Enter) into a live hc terminal.
+type SendTerminalReq struct {
+	Terminal string `json:"terminal"`
+	Text     string `json:"text"`
+	IfStatus string `json:"if,omitempty"`    // optional: "idle" or "working"
+	Force    bool   `json:"force,omitempty"` // allow sending even when blocked
+}
+
+// SendTerminalResult mirrors hc terminal.send response.
+type SendTerminalResult struct {
+	Started *bool  `json:"started,omitempty"`
+	Status  string `json:"status,omitempty"`
+	Turn    uint64 `json:"turn"`
 }
 
 // TerminalEvent is emitted by hc events subscription.
@@ -158,6 +188,9 @@ type NodeTransport interface {
 
 	RunTerminal(ctx context.Context, target HostTarget, req RunTerminalReq) (TerminalHandle, error)
 	ListTerminals(ctx context.Context, target HostTarget, labels map[string]string, includeFinished bool) ([]TerminalInfo, error)
+	GetTerminal(ctx context.Context, target HostTarget, addr string) (TerminalInfo, error)
+	ReadTerminal(ctx context.Context, target HostTarget, addr string, lines int) (ReadTerminalResult, error)
+	SendTerminal(ctx context.Context, target HostTarget, req SendTerminalReq) (SendTerminalResult, error)
 	SubscribeEvents(ctx context.Context, labelFilter map[string]string) (<-chan TerminalEvent, error)
 	InterruptTerminal(ctx context.Context, target HostTarget, addr string) error
 	KillTerminal(ctx context.Context, target HostTarget, addr string) error

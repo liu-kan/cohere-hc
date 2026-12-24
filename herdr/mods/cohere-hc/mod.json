@@ -1,0 +1,22 @@
+{
+  "place": "left",
+  "size": 380,
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Cohere HC: Refresh Panels & Inbox",
+      "command": "cohere-hc.refresh",
+      "words": "cohere sync refresh panels agents"
+    },
+    {
+      "title": "Cohere HC: Agent Panels",
+      "command": "cohere-hc.tab_panels",
+      "words": "cohere panels agents spawn send call handoff"
+    },
+    {
+      "title": "Cohere HC: Approval Inbox",
+      "command": "cohere-hc.tab_inbox",
+      "words": "cohere inbox approvals"
+    }
+  ]
+}

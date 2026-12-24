@@ -1,10 +1,11 @@
 // Attention & Approval card view-model builders for cohere-hc Herdr Mod.
-// Covers all 4 categories: plan, busy_exception, transfer (in/out), and question/review/unknown.
+// Covers all 4 approval categories + live OSC 7501 questions + blocked cross-panel calls.
 
 export function buildApprovalCards(snapshot, online) {
   const approvals = snapshot.approvals || [];
   const tasks = snapshot.tasks || [];
   const attempts = snapshot.attempts || [];
+  const panelCalls = snapshot.panel_calls || [];
   const cards = [];
 
   // 1. Live OSC 7501 `waiting_human` attention cards (direct terminal jump).
@@ -23,6 +24,31 @@ export function buildApprovalCards(snapshot, online) {
         actions: [
           { id: "open_terminal", label: "Jump to Terminal (Focus/Peek)", kind: "navigate" },
           { id: "keep_terminal", label: "Pin in Pane (Keep)", kind: "navigate_keep" },
+        ],
+      });
+    }
+  }
+
+  // 1b. Blocked cross-panel calls waiting for human intervention on target panel.
+  for (const call of panelCalls) {
+    if (call.status === "blocked") {
+      cards.push({
+        id: `pcall:${call.id}`,
+        category: "panel_call_blocked",
+        severity: "high",
+        title: `Panel Call Blocked: ${call.target_terminal}`,
+        subtitle: call.blocked_message || `Target panel on ${call.target_host_id} needs attention`,
+        callId: call.id,
+        panelTarget: { host_id: call.target_host_id, address: call.target_terminal },
+        actionsDisabled: false,
+        actions: [
+          { id: "jump_panel", label: "Jump to Target Panel", kind: "navigate_panel" },
+          {
+            id: "cancel_call",
+            label: "Cancel Call",
+            action: "panel.call_cancel",
+            payload: { call_id: call.id, kill_target: false },
+          },
         ],
       });
     }

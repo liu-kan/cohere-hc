@@ -485,6 +485,58 @@ type Event struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// PanelInfo represents a live (or finished) herdr-core terminal/agent panel across any managed host.
+type PanelInfo struct {
+	HostID        string            `json:"host_id"`
+	HostName      string            `json:"host_name"`
+	HCMachineName string            `json:"hc_machine_name,omitempty"`
+	Address       string            `json:"address"`
+	Name          string            `json:"name,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	State         string            `json:"state"`               // live | finished
+	OSCState      string            `json:"osc_state,omitempty"` // idle | working | done | blocked | error
+	OSCMessage    string            `json:"osc_message,omitempty"`
+	Turn          uint64            `json:"turn,omitempty"`
+	Cwd           string            `json:"cwd,omitempty"`
+	Argv          []string          `json:"argv,omitempty"`
+	Labels        map[string]string `json:"labels,omitempty"`
+	Parent        string            `json:"parent,omitempty"`
+	Online        bool              `json:"online"`
+}
+
+// PanelCallStatus tracks an asynchronous cross-panel or same-panel call with optional auto-reply.
+type PanelCallStatus string
+
+const (
+	PanelCallWaiting  PanelCallStatus = "waiting"
+	PanelCallBlocked  PanelCallStatus = "blocked"
+	PanelCallReplied  PanelCallStatus = "replied"
+	PanelCallFailed   PanelCallStatus = "failed"
+	PanelCallCanceled PanelCallStatus = "canceled"
+)
+
+// PanelCall is a Raft-replicated record of one agent panel calling another (same node or cross-node),
+// allowing the active Raft Leader to monitor OSC 7501 status and auto-reply even if herdr-app closes.
+type PanelCall struct {
+	ID             string          `json:"id"`
+	SourceHostID   string          `json:"source_host_id,omitempty"`
+	SourceTerminal string          `json:"source_terminal,omitempty"`
+	TargetHostID   string          `json:"target_host_id"`
+	TargetTerminal string          `json:"target_terminal"`
+	Prompt         string          `json:"prompt"`
+	AutoReply      bool            `json:"auto_reply"`
+	ResultFile     string          `json:"result_file,omitempty"`
+	SentTurn       uint64          `json:"sent_turn"`
+	Status         PanelCallStatus `json:"status"`
+	BlockedMessage string          `json:"blocked_message,omitempty"`
+	ReplyText      string          `json:"reply_text,omitempty"`
+	ErrorMessage   string          `json:"error_message,omitempty"`
+	CreatedBy      string          `json:"created_by,omitempty"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
+}
+
 // ValidTaskTransition validates state transitions against the V1 state machine.
 func ValidTaskTransition(from, to TaskStatus) bool {
 	if from == to {

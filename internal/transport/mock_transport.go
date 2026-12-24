@@ -14,16 +14,27 @@ import (
 	"github.com/liu-kan/cohere-hc/internal/domain"
 )
 
+// MockSentMessage records a text message sent to a terminal via MockTransport.
+type MockSentMessage struct {
+	HostID   string
+	Terminal string
+	Text     string
+	IfStatus string
+	Force    bool
+}
+
 // MockTransport is a programmable in-memory NodeTransport backed by real temp files
 // for deterministic testing of multi-node scheduling, fault injection, and chunked transfers.
 type MockTransport struct {
-	mu          sync.Mutex
-	Hosts       map[string]HostIdentity
-	Machines    []MachineSnapshot
-	Offline     map[string]bool
-	Terminals   map[string]map[string]*TerminalInfo // hostID -> addr -> info
-	NextTermNum map[string]int
-	EventCh     chan TerminalEvent
+	mu           sync.Mutex
+	Hosts        map[string]HostIdentity
+	Machines     []MachineSnapshot
+	Offline      map[string]bool
+	Terminals    map[string]map[string]*TerminalInfo // hostID -> addr -> info
+	Screens      map[string]map[string]string        // hostID -> addr -> screen text
+	SentMessages []MockSentMessage
+	NextTermNum  map[string]int
+	EventCh      chan TerminalEvent
 
 	// Fault injection knobs
 	DropRunReceipt     map[string]bool // hostID -> launch succeeds on node but returns error to coordinator
@@ -44,6 +55,7 @@ func NewMockTransport() *MockTransport {
 		Hosts:          make(map[string]HostIdentity),
 		Offline:        make(map[string]bool),
 		Terminals:      make(map[string]map[string]*TerminalInfo),
+		Screens:        make(map[string]map[string]string),
 		NextTermNum:    make(map[string]int),
 		EventCh:        make(chan TerminalEvent, 256),
 		DropRunReceipt: make(map[string]bool),
@@ -122,6 +134,7 @@ func (m *MockTransport) RunTerminal(_ context.Context, target HostTarget, req Ru
 	pid := 1000 + m.NextTermNum[target.HostID]
 	info := &TerminalInfo{
 		Address: addr,
+		Name:    req.Name,
 		Labels:  labels,
 		State:   "live",
 		PID:     &pid,
@@ -174,9 +187,14 @@ func (m *MockTransport) EmitOSC(hostID, addr string, status OSCStatus) {
 	m.mu.Lock()
 	var labels map[string]string
 	if m.Terminals[hostID] != nil && m.Terminals[hostID][addr] != nil {
+		ti := m.Terminals[hostID][addr]
+		prevWorking := ti.Status != nil && ti.Status.State == "working"
 		st := status
-		m.Terminals[hostID][addr].Status = &st
-		labels = m.Terminals[hostID][addr].Labels
+		ti.Status = &st
+		if prevWorking && status.State != "working" {
+			ti.Turn++
+		}
+		labels = ti.Labels
 	}
 	m.mu.Unlock()
 	st := status
@@ -187,6 +205,25 @@ func (m *MockTransport) EmitOSC(hostID, addr string, status OSCStatus) {
 		Labels:   labels,
 		Status:   &st,
 	}
+}
+
+// SetScreen sets simulated terminal output returned by ReadTerminal.
+func (m *MockTransport) SetScreen(hostID, addr, text string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Screens[hostID] == nil {
+		m.Screens[hostID] = make(map[string]string)
+	}
+	m.Screens[hostID][addr] = text
+}
+
+// GetSentMessages returns a snapshot of messages sent via SendTerminal.
+func (m *MockTransport) GetSentMessages() []MockSentMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]MockSentMessage, len(m.SentMessages))
+	copy(out, m.SentMessages)
+	return out
 }
 
 // DeleteTerminal simulates a terminal disappearing (e.g. host reboot / lost holder).
@@ -216,6 +253,76 @@ func (m *MockTransport) ListTerminals(_ context.Context, target HostTarget, labe
 		out = append(out, cp)
 	}
 	return out, nil
+}
+
+func (m *MockTransport) GetTerminal(_ context.Context, target HostTarget, addr string) (TerminalInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Offline[target.HostID] {
+		return TerminalInfo{}, fmt.Errorf("host %s offline", target.HostID)
+	}
+	if m.Terminals[target.HostID] != nil {
+		if ti, ok := m.Terminals[target.HostID][addr]; ok {
+			return *ti, nil
+		}
+		for _, ti := range m.Terminals[target.HostID] {
+			if ti.Name != "" && ti.Name == addr {
+				return *ti, nil
+			}
+		}
+	}
+	return TerminalInfo{}, fmt.Errorf("terminal %s not found on %s", addr, target.HostID)
+}
+
+func (m *MockTransport) ReadTerminal(_ context.Context, target HostTarget, addr string, _ int) (ReadTerminalResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Offline[target.HostID] {
+		return ReadTerminalResult{}, fmt.Errorf("host %s offline", target.HostID)
+	}
+	if m.Terminals[target.HostID] == nil || m.Terminals[target.HostID][addr] == nil {
+		return ReadTerminalResult{}, fmt.Errorf("terminal %s not found on %s", addr, target.HostID)
+	}
+	txt := ""
+	if m.Screens[target.HostID] != nil {
+		txt = m.Screens[target.HostID][addr]
+	}
+	return ReadTerminalResult{Text: txt, Complete: true, How: "screen"}, nil
+}
+
+func (m *MockTransport) SendTerminal(_ context.Context, target HostTarget, req SendTerminalReq) (SendTerminalResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Offline[target.HostID] {
+		return SendTerminalResult{}, fmt.Errorf("host %s offline", target.HostID)
+	}
+	if m.Terminals[target.HostID] == nil || m.Terminals[target.HostID][req.Terminal] == nil {
+		return SendTerminalResult{}, fmt.Errorf("terminal %s not found on %s", req.Terminal, target.HostID)
+	}
+	ti := m.Terminals[target.HostID][req.Terminal]
+	curStatus := ""
+	if ti.Status != nil {
+		curStatus = ti.Status.State
+	}
+	if curStatus == "blocked" && !req.Force {
+		return SendTerminalResult{}, fmt.Errorf("terminal %s is blocked (pass force to override)", req.Terminal)
+	}
+	if req.IfStatus != "" && curStatus != req.IfStatus {
+		return SendTerminalResult{}, fmt.Errorf("status_mismatch: terminal %s is %q want %q", req.Terminal, curStatus, req.IfStatus)
+	}
+	m.SentMessages = append(m.SentMessages, MockSentMessage{
+		HostID:   target.HostID,
+		Terminal: req.Terminal,
+		Text:     req.Text,
+		IfStatus: req.IfStatus,
+		Force:    req.Force,
+	})
+	started := true
+	return SendTerminalResult{
+		Started: &started,
+		Status:  curStatus,
+		Turn:    ti.Turn,
+	}, nil
 }
 
 func labelsMatch(have, want map[string]string) bool {

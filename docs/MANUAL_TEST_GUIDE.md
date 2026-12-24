@@ -377,7 +377,7 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
 
 ## 7. Herdr 桌面端（macOS）手动安装与测试
 
-> **当前状态提示**：`herdr/mods/cohere-hc/` 与 `herdr/layouts/cohere-hc.json` 已完成逻辑层与节点测试（`node --test`），但在 EL9 Linux 环境中因缺少 `GLIBC_2.35` 尚未运行过 `herdr-app check`。请在 macOS 桌面机按以下步骤完成手动安装、Schema 校验与交互复核。
+> **当前状态提示**：`herdr/mods/cohere-hc/`（`mod.json` + 原生 `gpui-kit` `main.js` + 可单测的 `controller.js` / `client.js` / `cards.js` / `nav.js`）与 `herdr/layouts/cohere-hc.json` 已严格按本机导出的 `AGENTS.md`、`herdr.d.ts` 与 `gpui-kit.d.ts` 实现并通过 `node --test` 契约单测，但在 EL9 Linux 环境中因缺少 `GLIBC_2.35` 尚未运行 `herdr-app check` 与实机截图。请在 macOS 桌面机按以下步骤完成安装、`herdr-app check` 校验与点击交互复核。
 
 ### 7.1 准备 macOS 版 `cohere-hc` 客户端二进制
 - **方式 A（在 macOS 上直接编译，需 Go 1.23+）**：
@@ -437,44 +437,54 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
    ```bash
    cohere-hc doctor
    cohere-hc mod snapshot | head -n 40
+   cohere-hc mod panels | head -n 40
    cohere-hc mod events --since 0 | head -n 40
    ```
-   **预期结果**：`doctor` 显示 `coordinator.ok == true`（以及 `cluster.has_quorum == true`），`mod snapshot` 返回合法 JSON 且不含任何明文 token。
+   **预期结果**：`doctor` 显示 `coordinator.ok == true`（以及 `cluster.has_quorum == true`），`mod snapshot` 与 `mod panels` 返回合法 JSON 且不含任何明文 token。
 
-### 7.4 macOS 实机 `herdr-app check` 与 Layout 切换验证
+### 7.4 macOS 实机 `herdr-app check`、Layout 切换与截图验证
 1. 检查 `herdr-app` 与 `hc` 版本：
    ```bash
    herdr-app --version
    hc --version
    ```
-2. 执行 Mod 静态与首帧渲染校验：
+2. 执行 Mod 静态与首帧渲染校验（`checking()` 守卫保证零副作用）：
    ```bash
    herdr-app check ~/.config/herdr-app/mods/cohere-hc
    ```
-   > **如遇 Schema / API 不兼容报错**：请导出本机 `herdr-app` 版本规范与完整报错用于精确对齐 `mod.json` / `gpui-kit` 渲染接口及 `layouts/cohere-hc.json`：
-   > ```bash
-   > herdr-app --skill > /tmp/herdr-app-skill.txt
-   > herdr-app check ~/.config/herdr-app/mods/cohere-hc > /tmp/herdr-check.log 2>&1 || true
-   > ```
-3. 在 Herdr 中打开布局与核对远端终端路由：
-   - 核对 macOS 桌面端 `hc machine ls` 中的机器别名与 `cohere-hc host ls` 中的永久 `core.id` 一一对应（别名仅作为本机跳转路由）。
-   - 在 Herdr 窗口中按 `ctrl-shift-l` 或通过命令面板执行 `layout.switch { name: "cohere-hc" }` 切换至 `cohere-hc` 布局（左侧全局任务池与审批 Inbox，右侧保留原生 Herdr 终端 Pane 区）。
+3. 在 Herdr 中切换布局并截图核验：
+   ```bash
+   herdr-app do layout.switch '{"name":"cohere-hc"}'
+   herdr-app status
+   herdr-app shot /tmp/cohere-hc-mod.png
+   ```
+   - 也可按 `ctrl-shift-l` 切换至 `cohere-hc` 布局（左栏 380px 为 `cohere-hc` Mod，右侧保留原生 Herdr `tabs` + 终端 Pane 区）。
+   - 若希望点击“聚焦”时能直接把远端节点终端拉入桌面窗口，请确认 macOS 端 `hc machine ls` 中已配对对应主机（即使未配对，Mod 里的**新建、预览、发消息、转交、调用与自动回传**也全部经 `cohere-hc` 协调集群畅通工作）。
 
-### 7.5 macOS Herdr UI 交互核验清单
-在 `cohere-hc` 布局成功加载后逐项手测并勾选：
-- [ ] **全局池与 Space 隔离**：切换 Herdr Space 仅改变任务列表筛选器，Inbox 未处理审批数不丢失。
-- [ ] **4 类审批卡完整展示与操作**：
-  - `plan_approval`：展示任务数与摘要，点击批准后携带客户端 `command_id` 幂等提交并刷新状态。
-  - `busy_exception`：展示忙碌白名单节点与可选例外节点（标注同域 0 拷贝或需跨域审批）。
-  - `transfer_approval`（入站/回传）：逐文件展示逻辑 URI、SHA-256、大小、源 → 中转 → 目标与 TTL，点批准或拒绝生效。
-  - `question / review / unknown`：支持一键跳转终端处理 OSC 7501 问答、按 `ArtifactVersion` 签收/打回、解除 `unknown` 锁。
+### 7.5 macOS Herdr UI 点击交互核验清单（含跨节点 Agent Panel 联动）
+在 `cohere-hc` 布局成功加载后逐项点选复核：
+- [ ] **`Panels` 标签页 · 点选新建 Agent Panel**：
+  - 点击 **`+ 新建 Agent Panel`**，选择本机或任意远端在线 `herdr-core` 节点、Agent 预设（如 `Claude` / `Codex`）、名称、工作目录（可点 `当前目录` 一键填入）和首条任务提示词；勾选 `☑ 在当前 Space 显示` 后点击 **`启动 Agent`**，确认目标节点成功启动并出现在列表与右侧终端中。
+- [ ] **`Panels` 标签页 · 实时查询与预览**：
+  - 确认各节点 Agent 卡片均展示实时 OSC 7501 状态色点与标签（`idle` / `working` / `done` / `blocked` / `error`）；点击 **`预览`** 折叠展开远端屏幕输出，点击 **`聚焦`** 跳转到对应终端面板。
+- [ ] **`Panels` 标签页 · 发消息与跨面板上下文转交**：
+  - 点击 **`发消息`**，输入指令并测试 `☑ 仅 idle 发送`，确认指令送达目标面板。
+  - 在源面板 A 点击 **`设为源`**（或点击顶部 **`用当前聚焦面板为源`**），再在同节点或另一节点的目标面板 B 上点击 **`转交上下文`**，确认自动抽取 A 的末屏摘要并注入 B（带 `[cohere-handoff from=...]` 标记）。
+- [ ] **`Panels` 标签页 · 跨节点调用与自动回传（`panel.call`）**：
+  - 选定源面板 A 后，在目标面板 B 上点击 **`调用/回传`**，输入子任务、勾选 **`☑ 自动回传源面板`** 并点击 **`派发调用`**。
+  - 观察底部 `跨面板调用记录` 进入 `waiting`；若 B 触发权限确认进入 `blocked`，确认左侧 `Inbox` 立即出现 `Panel Call Blocked` 高亮卡片且可一键 **`Jump to Target Panel`** 处理。
+  - B 完成后（哪怕期间关闭 macOS `herdr-app` 或发生 Raft 切主），确认协调端 Leader 自动抓取 B 的输出（或指定结果文件）并自动注入回源面板 A（带 `[cohere-call id=... from=...]`），调用记录自动变为 `replied`。
+- [ ] **Agent 自主启动与协调子 Agent 复核（Skill + 模板 + 安全护栏）**：
+  - 执行 `cohere-hc skill install --target all`（或通过 `./scripts/install.sh --role desktop` 自动安装），确认已写入 `~/.claude/skills/cohere-hc-panels/SKILL.md`、`~/.codex/skills/cohere-hc-panels/SKILL.md`、`~/.gemini/config/skills/cohere-hc-panels/SKILL.md`、`~/.config/herdr-core/templates/cohere-lead.md`、`cohere-worker.md` 与 `~/.config/herdr-app/AGENTS.local.md`。
+  - 执行 `cohere-hc coord write-agent-config` 生成受限 `agent.json`（`role: "agent"`）；在 `herdr-app` 中启动 `Lead Agent`（`cohere-lead` 模板）并让它跨节点调用子 Agent，确认：
+    1. 子 Agent 卡片在 Mod 中标注 `by <actor>` / `from <source>`；
+    2. Agent 可正常 `panel spawn / read / send / handoff / call / wait` 及清理自己创建的 `cohere.panel=1` 子面板；
+    3. Agent 尝试 `--force` 绕过 `blocked` 提示返回 `403 agent_force_forbidden`，尝试 `panel kill` 普通用户 shell 返回 `403 agent_panel_scope_forbidden`，尝试 `approve plan` 仍返回 `403 agent_role_forbidden`。
+- [ ] **全局池与 4 类审批卡完整展示与操作**：
+  - 切换 `Inbox` 标签页，复核 `plan_approval`、`busy_exception`、`transfer_approval`（入站/回传）、`question / review / unknown` 卡片及 Dock 未读角标（`setBadge`）。
 - [ ] **离线与无 Quorum 安全态**：
-  - 停止协调端（或断开 macOS 网络）后，顶部出现 `OFFLINE · Last synced #<seq> — write actions disabled`，全部审批/取消按钮禁用，绝不出现伪成功。
+  - 停止协调端（或断开 macOS 网络）后，顶部出现 `OFFLINE · Last synced #<seq> — write actions disabled`，全部写/发送/审批按钮禁用，绝不出现伪成功。
   - 集群失去多数派时，顶部出现 `DEGRADED · No Quorum (Read-Only · #<seq>) — write actions disabled`，全部写按钮禁用。
-- [ ] **标签核验精确跳终端**：
-  - 已在屏幕打开的终端 → 核验 `cohere.attempt` 与 `cohere.epoch` 标签后触发 `pane.focus`。
-  - 后台运行未展示的终端 → 触发 `terminal.peek` / `terminal.keep` 并展示可复制的 `hc attach <addr>`。
-  - 未绑定主机别名或 `cohere.epoch` 不匹配 → 明确提示重新绑定，**绝不盲猜跳转**。
 
 ### 7.6 沙盒与 macOS 手动卸载复核
 - **自动化脚本沙盒演练（Linux/macOS 通用，不影响真实配置）**：

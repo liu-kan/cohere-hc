@@ -36,6 +36,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	mux.HandleFunc("/v1/snapshot", s.withAuth(s.handleSnapshot))
 	mux.HandleFunc("/v1/events", s.withAuth(s.handleEvents))
+	mux.HandleFunc("/v1/panels", s.withAuth(s.handlePanels))
+	mux.HandleFunc("/v1/panel-calls", s.withAuth(s.handlePanelCalls))
 	mux.HandleFunc("/v1/commands", s.withAuth(s.handleCommand))
 	mux.HandleFunc("/v1/cluster/status", s.withAuth(s.handleClusterStatus))
 	mux.HandleFunc("/v1/cluster/join", s.withAuth(s.handleClusterJoin))
@@ -390,6 +392,70 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handlePanels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
+		return
+	}
+	if !s.Coord.Applier.IsLeader() {
+		st := s.Coord.Applier.Status()
+		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
+			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			return
+		}
+	}
+	q := r.URL.Query()
+	includeFinished := q.Get("all") == "true" || q.Get("all") == "1"
+	res, err := s.Coord.ListPanels(r.Context(), q.Get("host"), includeFinished)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	cst := s.Coord.Applier.Status()
+	writeJSON(w, http.StatusOK, PanelsResponse{
+		PanelListResult: res,
+		ClusterStatus:   &cst,
+	})
+}
+
+func (s *Server) handlePanelCalls(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
+		return
+	}
+	if !s.Coord.Applier.IsLeader() {
+		st := s.Coord.Applier.Status()
+		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
+			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			return
+		}
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id != "" {
+		pc, err := s.Coord.Store.GetPanelCall(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, pc)
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	calls, err := s.Coord.Store.ListPanelCalls(r.Context(), limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if calls == nil {
+		calls = []domain.PanelCall{}
+	}
+	writeJSON(w, http.StatusOK, calls)
+}
+
 // CommandRequest is the single idempotent mutation envelope.
 type CommandRequest struct {
 	CommandID string          `json:"command_id"`
@@ -405,10 +471,20 @@ type CommandResponse struct {
 	Result    json.RawMessage `json:"result"`
 }
 
-// agentAllowedActions strictly limits what an agent token can invoke (human red lines enforced!).
+// agentAllowedActions strictly limits what an agent token can invoke:
+// human approval / transfer / policy / cluster-admin red lines remain strictly forbidden,
+// while safe sub-agent panel coordination is permitted with guardrails (no force bypass, cohere.panel scope on kill).
 var agentAllowedActions = map[string]bool{
-	"goal.create": true,
-	"plan.create": true,
+	"goal.create":       true,
+	"plan.create":       true,
+	"panel.spawn":       true,
+	"panel.read":        true,
+	"panel.send":        true,
+	"panel.handoff":     true,
+	"panel.call":        true,
+	"panel.call_cancel": true,
+	"panel.interrupt":   true,
+	"panel.kill":        true,
 }
 
 func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
@@ -948,6 +1024,193 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		if res.Err == nil {
 			s.Coord.Wake()
 		}
+		return
+
+	case "panel.spawn":
+		var p SpawnPanelRequest
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid panel.spawn payload: " + err.Error()})
+			return
+		}
+		if p.Labels == nil {
+			p.Labels = map[string]string{}
+		}
+		if p.Labels["cohere.created_by"] == "" {
+			p.Labels["cohere.created_by"] = auth.Actor
+		}
+		p.Labels["cohere.created_role"] = string(auth.Role)
+		info, err := s.Coord.SpawnPanel(ctx, p)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(info)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.read":
+		var p struct {
+			HostID   string `json:"host_id"`
+			Terminal string `json:"terminal"`
+			Lines    int    `json:"lines"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.Terminal) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "terminal is required"})
+			return
+		}
+		out, err := s.Coord.ReadPanel(ctx, p.HostID, p.Terminal, p.Lines)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(out)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.send":
+		var p SendPanelRequest
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid panel.send payload: " + err.Error()})
+			return
+		}
+		if auth.Role == domain.RoleAgent && p.Force {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error":  "agent_force_forbidden",
+				"detail": "agents cannot use force=true to bypass a blocked permission prompt",
+			})
+			return
+		}
+		out, err := s.Coord.SendPanel(ctx, p)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(out)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.handoff":
+		var p HandoffPanelRequest
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid panel.handoff payload: " + err.Error()})
+			return
+		}
+		if auth.Role == domain.RoleAgent && p.Force {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error":  "agent_force_forbidden",
+				"detail": "agents cannot use force=true to bypass a blocked permission prompt",
+			})
+			return
+		}
+		out, err := s.Coord.HandoffPanel(ctx, p)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(out)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.call":
+		var p CallPanelRequest
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid panel.call payload: " + err.Error()})
+			return
+		}
+		if auth.Role == domain.RoleAgent && p.Force {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error":  "agent_force_forbidden",
+				"detail": "agents cannot use force=true to bypass a blocked permission prompt",
+			})
+			return
+		}
+		call, err := s.Coord.CallPanel(ctx, req.CommandID, auth.Actor, p)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(call)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.call_cancel":
+		var p struct {
+			CallID     string `json:"call_id"`
+			KillTarget bool   `json:"kill_target"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.CallID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "call_id is required"})
+			return
+		}
+		updated, err := s.Coord.CancelPanelCall(ctx, req.CommandID, auth.Actor, p.CallID, p.KillTarget)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(updated)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.interrupt":
+		var p struct {
+			HostID   string `json:"host_id"`
+			Terminal string `json:"terminal"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.Terminal) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "terminal is required"})
+			return
+		}
+		host, err := s.Coord.resolveHost(ctx, p.HostID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		target := transport.TargetFromHost(host)
+		if auth.Role == domain.RoleAgent {
+			if ti, gErr := s.Coord.Transport.GetTerminal(ctx, target, p.Terminal); gErr != nil || ti.Labels["cohere.panel"] != "1" {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error":  "agent_panel_scope_forbidden",
+					"detail": "agents may only interrupt cohere-managed sub-agent panels (label cohere.panel=1)",
+				})
+				return
+			}
+		}
+		if err := s.Coord.Transport.InterruptTerminal(ctx, target, p.Terminal); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: json.RawMessage(`{"ok":true}`)})
+		return
+
+	case "panel.kill":
+		var p struct {
+			HostID   string `json:"host_id"`
+			Terminal string `json:"terminal"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.Terminal) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "terminal is required"})
+			return
+		}
+		host, err := s.Coord.resolveHost(ctx, p.HostID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		target := transport.TargetFromHost(host)
+		if auth.Role == domain.RoleAgent {
+			if ti, gErr := s.Coord.Transport.GetTerminal(ctx, target, p.Terminal); gErr != nil || ti.Labels["cohere.panel"] != "1" {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error":  "agent_panel_scope_forbidden",
+					"detail": "agents may only terminate cohere-managed sub-agent panels (label cohere.panel=1)",
+				})
+				return
+			}
+		}
+		if err := s.Coord.Transport.KillTerminal(ctx, target, p.Terminal); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: json.RawMessage(`{"ok":true}`)})
 		return
 
 	case "coord.step":

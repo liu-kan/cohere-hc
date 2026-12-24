@@ -221,6 +221,37 @@ type EventsResponse struct {
 	ClusterStatus *domain.ClusterStatus `json:"cluster_status,omitempty"`
 }
 
+// PanelsResponse wraps live cross-node panels, tracked panel_calls, and cluster status.
+type PanelsResponse struct {
+	PanelListResult
+	ClusterStatus *domain.ClusterStatus `json:"cluster_status,omitempty"`
+}
+
+func (c *Client) Panels(ctx context.Context, hostID string, includeFinished bool) (PanelsResponse, error) {
+	q := url.Values{}
+	if hostID != "" {
+		q.Set("host", hostID)
+	}
+	if includeFinished {
+		q.Set("all", "true")
+	}
+	path := "/v1/panels"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out PanelsResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) GetPanelCall(ctx context.Context, callID string) (domain.PanelCall, error) {
+	q := url.Values{}
+	q.Set("id", callID)
+	var out domain.PanelCall
+	err := c.doJSON(ctx, http.MethodGet, "/v1/panel-calls?"+q.Encode(), nil, nil, &out)
+	return out, err
+}
+
 func (c *Client) Events(ctx context.Context, since int64, limit int) (EventsResponse, error) {
 	q := url.Values{}
 	q.Set("since", strconv.FormatInt(since, 10))

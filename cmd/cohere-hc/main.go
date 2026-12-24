@@ -41,6 +41,8 @@ func main() {
 	case "help", "-h", "--help":
 		printUsage()
 		return
+	case "--skill", "skill":
+		err = cmdSkill(args)
 	case "coord":
 		err = cmdCoord(args)
 	case "host":
@@ -63,6 +65,8 @@ func main() {
 		err = cmdTransfer(args)
 	case "artifact":
 		err = cmdArtifact(args)
+	case "panel":
+		err = cmdPanel(args)
 	case "mod":
 		err = cmdMod(args)
 	case "run-wrapper":
@@ -92,8 +96,10 @@ Coordinator & Cluster:
               [--lt-torr 50] [--lt-times 2] [--lt-timeout 60s]
   coord cluster status | remove --node-id <id> | transfer-leader | rtt-policy [--lt-torr N] [--lt-times N] [--lt-timeout 60s]
   coord recover-single --state-dir DIR --node-id ID --raft-addr ADDR
+  coord write-agent-config [--state-dir DIR] [--dest FILE] [--urls URL1,URL2] [--actor NAME]
   coord backup --dest <path>
   doctor                                   Check hc, Raft cluster, SQLite WAL, SSH & coordinator
+  --skill | skill install [--target all]   Print or install agent coordination skill & herdr templates
 
 Nodes & Storage Domains:
   host add --ssh <user@ts-host> [--name NAME] [--slots N] [--gpu N] [--tools ...] [--models ...]
@@ -121,9 +127,19 @@ Projects, Plans, Tasks & Approvals:
   transfer execute <transfer_id>
   artifact ls [--task <id>]
 
-Herdr Mod Thin Client:
+Herdr Mod Thin Client & Cross-Node Agent Panels:
+  panel ls [--host <id>] [--all]
+  panel spawn [--host <id>] [--name NAME] [--cwd DIR] [--space ID] [--tab ID] [--prompt TEXT] -- <argv...>
+  panel read [--host <id>] --terminal <addr> [--lines 80]
+  panel send [--host <id>] --terminal <addr> [--if idle|working] [--force] --text <msg>
+  panel handoff [--from-host <id>] [--from <addr>] [--to-host <id>] --to <addr> [--note TEXT] [--lines 60]
+  panel call [--from-host <id>] [--from <addr>] [--to-host <id>] [--to <addr> | --spawn-argv '["claude"]']
+             [--name NAME] [--cwd DIR] [--result-file PATH] [--auto-reply=true] --prompt <msg>
+  panel wait <call_id> [--timeout 180s] [--interval 1s]
+  panel calls | cancel <call_id> [--kill] | interrupt --host <id> --terminal <addr> | kill --host <id> --terminal <addr>
   mod snapshot [--project <id>] [--limit 100] [--offset 0]
   mod events --since <seq> [--limit 200]
+  mod panels [--host <id>] [--all]
   mod action --command-id <id> --action <name> [--payload '{...}']
 
 Execution Helper:
@@ -556,6 +572,45 @@ func cmdCoord(args []string) error {
 			return err
 		}
 		return printJSON(map[string]any{"recovered": true, "node_id": *nodeID, "raft_addr": *raftAddr})
+
+	case "write-agent-config":
+		fs := flag.NewFlagSet("coord write-agent-config", flag.ContinueOnError)
+		stateDir := fs.String("state-dir", api.DefaultStateDir(), "Coordinator state directory containing tokens.json")
+		dest := fs.String("dest", filepath.Join(filepath.Dir(api.DefaultClientConfigPath()), "agent.json"), "Destination path for scoped agent client config (0600)")
+		urls := fs.String("urls", "", "Comma-separated coordinator URLs (default from existing client.json or http://127.0.0.1:7420)")
+		actor := fs.String("actor", "herdr-agent", "Agent actor name recorded in audit events")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		tokens, err := api.LoadOrCreateServerTokens(*stateDir)
+		if err != nil {
+			return err
+		}
+		eps := splitCSV(*urls)
+		if len(eps) == 0 {
+			if existing, err := api.LoadClientConfig(""); err == nil && len(existing.Endpoints()) > 0 {
+				eps = existing.Endpoints()
+			}
+		}
+		if len(eps) == 0 {
+			eps = []string{"http://127.0.0.1:7420"}
+		}
+		cfg := api.ClientConfig{
+			CoordinatorURL:  eps[0],
+			CoordinatorURLs: eps,
+			Token:           tokens.AgentToken,
+			Role:            domain.RoleAgent,
+			ActorName:       *actor,
+		}
+		if err := api.SaveClientConfig(*dest, cfg); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"written":          *dest,
+			"role":             cfg.Role,
+			"actor_name":       cfg.ActorName,
+			"coordinator_urls": cfg.CoordinatorURLs,
+		})
 
 	case "backup":
 		fs := flag.NewFlagSet("coord backup", flag.ContinueOnError)
@@ -1059,9 +1114,266 @@ func cmdArtifact(args []string) error {
 	return printJSON(filtered)
 }
 
+func detectCallerIdentity(ctx context.Context, explicitHost, explicitTerm string) (string, string) {
+	term := strings.TrimSpace(explicitTerm)
+	if term == "" {
+		term = strings.TrimSpace(os.Getenv("HC_TERMINAL_ID"))
+	}
+	host := strings.TrimSpace(explicitHost)
+	if host == "" {
+		host = strings.TrimSpace(os.Getenv("COHERE_HOST_ID"))
+	}
+	if host == "" && term != "" {
+		if _, err := exec.LookPath("hc"); err == nil {
+			pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if id, err := transport.NewHCTargetTransport("hc").ProbeHost(pCtx, transport.HostTarget{TransportMode: "local_hc"}); err == nil && id.CoreID != "" {
+				host = id.CoreID
+			}
+		}
+	}
+	return host, term
+}
+
+func cmdPanel(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: cohere-hc panel ls|spawn|read|send|handoff|call|wait|calls|cancel|interrupt|kill ...")
+	}
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "ls":
+		fs := flag.NewFlagSet("panel ls", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Filter by host ID")
+		all := fs.Bool("all", false, "Include finished terminals")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		res, err := cli.Panels(ctx, *hostID, *all)
+		if err != nil {
+			return err
+		}
+		return printJSON(res)
+	case "spawn":
+		fs := flag.NewFlagSet("panel spawn", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Target host ID (default local/first online)")
+		name := fs.String("name", "", "Optional unique terminal name")
+		cwd := fs.String("cwd", "", "Working directory on target host")
+		space := fs.String("space", "", "Optional herdr.space ID to surface in herdr-app")
+		tab := fs.String("tab", "", "Optional herdr.tab ID")
+		prompt := fs.String("prompt", "", "Optional initial prompt passed as final argv")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		argv := fs.Args()
+		if len(argv) == 0 {
+			return errors.New("argv required after flags (e.g. -- claude)")
+		}
+		resp, err := cli.Command(ctx, "", "panel.spawn", api.SpawnPanelRequest{
+			HostID:     *hostID,
+			Name:       *name,
+			Argv:       argv,
+			Prompt:     *prompt,
+			Cwd:        *cwd,
+			HerdrSpace: *space,
+			HerdrTab:   *tab,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "read":
+		fs := flag.NewFlagSet("panel read", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Target host ID")
+		term := fs.String("terminal", "", "Target terminal address or name")
+		lines := fs.Int("lines", 80, "History lines above visible screen")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *term == "" {
+			return errors.New("--terminal is required")
+		}
+		resp, err := cli.Command(ctx, "", "panel.read", map[string]any{
+			"host_id": *hostID, "terminal": *term, "lines": *lines,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "send":
+		fs := flag.NewFlagSet("panel send", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Target host ID")
+		term := fs.String("terminal", "", "Target terminal address or name")
+		text := fs.String("text", "", "Message text to paste and submit")
+		ifStatus := fs.String("if", "", "Only send if target status matches (idle|working)")
+		force := fs.Bool("force", false, "Allow sending even if target is blocked")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *term == "" || *text == "" {
+			return errors.New("--terminal and --text are required")
+		}
+		resp, err := cli.Command(ctx, "", "panel.send", api.SendPanelRequest{
+			HostID: *hostID, Terminal: *term, Text: *text, IfStatus: *ifStatus, Force: *force,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "handoff":
+		fs := flag.NewFlagSet("panel handoff", flag.ContinueOnError)
+		fromHost := fs.String("from-host", "", "Source host ID (auto-detected from $COHERE_HOST_ID or local hc)")
+		fromTerm := fs.String("from", "", "Source terminal address (auto-detected from $HC_TERMINAL_ID)")
+		toHost := fs.String("to-host", "", "Target host ID")
+		toTerm := fs.String("to", "", "Target terminal address")
+		note := fs.String("note", "", "Optional operator note")
+		lines := fs.Int("lines", 60, "Lines to excerpt from source panel")
+		ifStatus := fs.String("if", "", "Only deliver if target status matches (idle|working)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		srcHost, srcTerm := detectCallerIdentity(ctx, *fromHost, *fromTerm)
+		resp, err := cli.Command(ctx, "", "panel.handoff", api.HandoffPanelRequest{
+			SourceHostID: srcHost, SourceTerminal: srcTerm,
+			TargetHostID: *toHost, TargetTerminal: *toTerm,
+			Note: *note, Lines: *lines, IfStatus: *ifStatus,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "call":
+		fs := flag.NewFlagSet("panel call", flag.ContinueOnError)
+		fromHost := fs.String("from-host", "", "Optional source host ID to receive auto-reply (auto-detected from $COHERE_HOST_ID or local hc)")
+		fromTerm := fs.String("from", "", "Optional source terminal address to receive auto-reply (auto-detected from $HC_TERMINAL_ID)")
+		toHost := fs.String("to-host", "", "Target host ID")
+		toTerm := fs.String("to", "", "Existing target terminal address (omit with --spawn-argv)")
+		spawnArgvJSON := fs.String("spawn-argv", "", "Optional JSON argv array to spawn a fresh helper panel")
+		spawnName := fs.String("name", "", "Optional name for spawned helper")
+		spawnCwd := fs.String("cwd", "", "Optional cwd for spawned helper")
+		space := fs.String("space", "", "Optional herdr.space ID for spawned helper")
+		resultFile := fs.String("result-file", "", "Optional file path on target host to read as reply")
+		autoReply := fs.Bool("auto-reply", true, "Automatically deliver target output back to source panel")
+		prompt := fs.String("prompt", "", "Sub-task prompt")
+		ifStatus := fs.String("if", "", "Only send if target status matches (idle|working)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		var spawnArgv []string
+		if *spawnArgvJSON != "" {
+			if err := json.Unmarshal([]byte(*spawnArgvJSON), &spawnArgv); err != nil {
+				return fmt.Errorf("invalid --spawn-argv JSON: %w", err)
+			}
+		}
+		srcHost, srcTerm := detectCallerIdentity(ctx, *fromHost, *fromTerm)
+		resp, err := cli.Command(ctx, "", "panel.call", api.CallPanelRequest{
+			SourceHostID: srcHost, SourceTerminal: srcTerm,
+			TargetHostID: *toHost, TargetTerminal: *toTerm,
+			SpawnArgv: spawnArgv, SpawnName: *spawnName, SpawnCwd: *spawnCwd,
+			HerdrSpace: *space, Prompt: *prompt, AutoReply: *autoReply,
+			ResultFile: *resultFile, IfStatus: *ifStatus,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "wait":
+		if len(args) < 2 {
+			return errors.New("call_id required (usage: cohere-hc panel wait <call_id> [--timeout 180s])")
+		}
+		callID := args[1]
+		fs := flag.NewFlagSet("panel wait", flag.ContinueOnError)
+		timeout := fs.Duration("timeout", 180*time.Second, "Maximum wait duration before check-in")
+		pollInt := fs.Duration("interval", time.Second, "Poll interval")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		if *pollInt < 100*time.Millisecond {
+			*pollInt = 100 * time.Millisecond
+		}
+		deadline := time.Now().Add(*timeout)
+		for {
+			pc, err := cli.GetPanelCall(ctx, callID)
+			if err != nil {
+				return err
+			}
+			if pc.Status != domain.PanelCallWaiting {
+				return printJSON(pc)
+			}
+			if time.Now().After(deadline) {
+				_ = printJSON(map[string]any{"timeout": true, "call": pc})
+				return fmt.Errorf("timed out waiting for panel call %s (still waiting)", callID)
+			}
+			time.Sleep(*pollInt)
+		}
+	case "calls":
+		snap, err := cli.Snapshot(ctx, "", 1, 0)
+		if err != nil {
+			return err
+		}
+		return printJSON(snap.PanelCalls)
+	case "cancel":
+		if len(args) < 2 {
+			return errors.New("call_id required")
+		}
+		callID := args[1]
+		fs := flag.NewFlagSet("panel cancel", flag.ContinueOnError)
+		kill := fs.Bool("kill", false, "Also interrupt and kill the target terminal")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "panel.call_cancel", map[string]any{
+			"call_id": callID, "kill_target": *kill,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "interrupt":
+		fs := flag.NewFlagSet("panel interrupt", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Target host ID")
+		term := fs.String("terminal", "", "Target terminal address")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *term == "" {
+			return errors.New("--terminal is required")
+		}
+		resp, err := cli.Command(ctx, "", "panel.interrupt", map[string]any{
+			"host_id": *hostID, "terminal": *term,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "kill":
+		fs := flag.NewFlagSet("panel kill", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Target host ID")
+		term := fs.String("terminal", "", "Target terminal address")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *term == "" {
+			return errors.New("--terminal is required")
+		}
+		resp, err := cli.Command(ctx, "", "panel.kill", map[string]any{
+			"host_id": *hostID, "terminal": *term,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	default:
+		return fmt.Errorf("unknown panel subcommand %q", args[0])
+	}
+}
+
 func cmdMod(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: cohere-hc mod snapshot|events|action")
+		return errors.New("usage: cohere-hc mod snapshot|events|panels|action")
 	}
 	cfg, err := api.LoadClientConfig("")
 	if err != nil {
@@ -1113,6 +1425,19 @@ func cmdMod(args []string) error {
 		}
 		reportHerdrApp(evs.ClusterStatus)
 		return printJSON(evs)
+	case "panels":
+		fs := flag.NewFlagSet("mod panels", flag.ContinueOnError)
+		hostID := fs.String("host", "", "Filter by host ID")
+		all := fs.Bool("all", false, "Include finished terminals")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		res, err := cli.Panels(ctx, *hostID, *all)
+		if err != nil {
+			return err
+		}
+		reportHerdrApp(res.ClusterStatus)
+		return printJSON(res)
 	case "action":
 		fs := flag.NewFlagSet("mod action", flag.ContinueOnError)
 		cmdID := fs.String("command-id", "", "Client-generated idempotent command ID")

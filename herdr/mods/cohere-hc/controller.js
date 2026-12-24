@@ -1,0 +1,333 @@
+// Pure JS state controller & ViewModel for cohere-hc Herdr Mod.
+// Zero gpui-kit / herdr static imports so it can be unit-tested directly with `node --test`
+// and wrapped by the native gpui-kit View in `main.js`.
+
+import { CohereClient } from "./client.js";
+import { buildApprovalCards } from "./cards.js";
+import { navigateToAttempt, navigateToPanel } from "./nav.js";
+
+export const TABS = ["panels", "inbox", "tasks", "hosts", "artifacts"];
+
+export const SECURITY_BOUNDARY_NOTICE =
+  "Cohere HC enforces admission policy, mount anti-escape checks, and explicit cross-domain transfer approvals. It does not provide OS sandboxing or network egress blocking for running agents.";
+
+export function createModController(env = {}) {
+  // Zero side effects when Herdr runs `herdr-app check`!
+  const isChecking = typeof env.checking === "function" && env.checking();
+  const client = new CohereClient(env.exec);
+
+  const state = {
+    activeTab: env.initialTab && TABS.includes(env.initialTab) ? env.initialTab : "panels",
+    spaceProjectFilter: "", // Optional filter updated by Herdr Space switch; never hides global inbox count
+    hostBindings: { ...(env.hostBindings || {}) },
+    lastNavResult: null,
+    panelPreviews: {}, // `${host_id}:${address}` -> { text, fetchedAt, osc_state }
+    selectedSource: null, // { host_id, host_name, address, name }
+    lastNotice: null, // { level: "info"|"success"|"error", text }
+  };
+
+  function panelKey(hostId, addr) {
+    return `${hostId || ""}:${addr || ""}`;
+  }
+
+  async function refresh() {
+    if (isChecking) return getViewModel();
+    await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
+    if (client.online) {
+      await client.fetchPanels("", false);
+    }
+    return getViewModel();
+  }
+
+  async function refreshPanels(hostFilter = "", includeFinished = false) {
+    if (isChecking) return getViewModel();
+    await client.fetchPanels(hostFilter, includeFinished);
+    return getViewModel();
+  }
+
+  async function tickEvents() {
+    if (isChecking) return getViewModel();
+    const res = await client.pollEvents(200);
+    if (res.ok && res.changed) {
+      await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
+      await client.fetchPanels("", false);
+    }
+    return getViewModel();
+  }
+
+  function setSpaceFilter(projectId) {
+    state.spaceProjectFilter = projectId || "";
+  }
+
+  function setActiveTab(tab) {
+    if (TABS.includes(tab)) {
+      state.activeTab = tab;
+    }
+  }
+
+  function bindHostAlias(hostId, hcMachineAlias) {
+    state.hostBindings[hostId] = hcMachineAlias;
+  }
+
+  function setSourcePanel(panel) {
+    if (!panel || !panel.address) {
+      state.selectedSource = null;
+      return;
+    }
+    state.selectedSource = {
+      host_id: panel.host_id || "",
+      host_name: panel.host_name || panel.host_id || "local",
+      address: panel.address,
+      name: panel.name || "",
+    };
+  }
+
+  function setNotice(level, text) {
+    state.lastNotice = text ? { level, text } : null;
+  }
+
+  async function spawnPanel(req) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.spawn", req);
+    if (res.ok) {
+      setNotice("success", `Spawned panel ${res.response?.result?.address || ""} on ${res.response?.result?.host_name || req.host_id || "default"}`);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "Failed to spawn panel");
+    }
+    return res;
+  }
+
+  async function readPanel(hostId, terminal, lines = 80) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.read", { host_id: hostId, terminal, lines });
+    if (res.ok) {
+      const payload = res.response?.result || {};
+      state.panelPreviews[panelKey(hostId, terminal)] = {
+        text: payload.text || "",
+        complete: payload.complete !== false,
+        osc_state: payload.osc_state || "",
+        fetchedAt: new Date().toISOString(),
+      };
+    } else {
+      setNotice("error", res.error || "Failed to read panel");
+    }
+    return res;
+  }
+
+  async function sendPanel(req) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.send", req);
+    if (res.ok) {
+      setNotice("success", `Sent message to ${req.terminal}`);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "Failed to send message");
+    }
+    return res;
+  }
+
+  async function handoffPanel(req) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.handoff", req);
+    if (res.ok) {
+      setNotice("success", `Handed off context ${req.source_terminal} -> ${req.target_terminal}`);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "Handoff failed");
+    }
+    return res;
+  }
+
+  async function callPanel(req) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.call", req);
+    if (res.ok) {
+      const created = res.response?.result || {};
+      setNotice(
+        "success",
+        req.auto_reply
+          ? `Dispatched call ${created.id || ""} -> ${created.target_terminal || req.target_terminal} (auto-reply active)`
+          : `Dispatched call ${created.id || ""} -> ${created.target_terminal || req.target_terminal}`
+      );
+      await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "Panel call failed");
+    }
+    return res;
+  }
+
+  async function cancelPanelCall(callId, killTarget = false) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.call_cancel", { call_id: callId, kill_target: killTarget });
+    if (res.ok) {
+      setNotice("info", `Canceled call ${callId}`);
+      await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "Cancel call failed");
+    }
+    return res;
+  }
+
+  async function interruptPanel(hostId, terminal) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.interrupt", { host_id: hostId, terminal });
+    if (res.ok) {
+      setNotice("info", `Interrupted ${terminal}`);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "Interrupt failed");
+    }
+    return res;
+  }
+
+  async function killPanel(hostId, terminal) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.kill", { host_id: hostId, terminal });
+    if (res.ok) {
+      setNotice("info", `Terminated ${terminal}`);
+      delete state.panelPreviews[panelKey(hostId, terminal)];
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "Kill failed");
+    }
+    return res;
+  }
+
+  async function focusPanel(panel, mode = "auto") {
+    if (isChecking) return { ok: true, checking: true };
+    const navRes = await navigateToPanel({
+      panel,
+      hostBindings: state.hostBindings,
+      openPanes: env.getOpenPanes ? env.getOpenPanes() : new Set(),
+      runFn: env.run,
+      mode,
+    });
+    state.lastNavResult = navRes;
+    if (!navRes.ok) {
+      setNotice("error", navRes.message);
+    }
+    return navRes;
+  }
+
+  async function triggerCardAction(card, actionDef) {
+    if (isChecking) return { ok: true, checking: true };
+    if (actionDef.kind === "noop") {
+      return { ok: true, noop: true };
+    }
+    if (actionDef.kind === "navigate" || actionDef.kind === "navigate_keep") {
+      const mode = actionDef.kind === "navigate_keep" ? "keep" : "auto";
+      const navRes = await navigateToAttempt({
+        attempt: card.attempt,
+        hostBindings: state.hostBindings,
+        openPanes: env.getOpenPanes ? env.getOpenPanes() : new Set(),
+        hcFn: env.hc,
+        runFn: env.run,
+        mode,
+      });
+      state.lastNavResult = navRes;
+      if (!navRes.ok) setNotice("error", navRes.message);
+      return navRes;
+    }
+    if (actionDef.kind === "navigate_panel" && card.panelTarget) {
+      return focusPanel(card.panelTarget, "auto");
+    }
+
+    const res = await client.sendAction(actionDef.action, actionDef.payload);
+    if (res.ok && actionDef.followUpAction) {
+      const follow = await client.sendAction(
+        actionDef.followUpAction.action,
+        actionDef.followUpAction.payload
+      );
+      if (!follow.ok) {
+        setNotice("error", follow.error || "Follow-up action failed");
+        return follow;
+      }
+    }
+    if (res.ok) {
+      setNotice("success", `Action ${actionDef.action} succeeded`);
+      await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "Action failed");
+    }
+    return res;
+  }
+
+  function getViewModel() {
+    const snap = client.snapshot;
+    const hasQuorum = client.hasQuorum();
+    const writesEnabled = client.online && hasQuorum;
+    const cards = buildApprovalCards(snap, writesEnabled);
+    const filteredTasks = state.spaceProjectFilter
+      ? snap.tasks.filter((t) => t.project_id === state.spaceProjectFilter)
+      : snap.tasks;
+
+    const cst = client.clusterStatus;
+    let banner;
+    if (!client.online) {
+      banner = `OFFLINE · Last synced #${client.lastSeq} — write actions disabled`;
+    } else if (!hasQuorum) {
+      banner = `DEGRADED · No Quorum (Read-Only · #${client.lastSeq}) — write actions disabled`;
+    } else if (cst && cst.mode === "cluster") {
+      const peerCount = (cst.peers || []).length;
+      banner = `Connected (Cluster · Leader ${cst.leader_id || "?"} · ${peerCount} peers) · #${client.lastSeq}`;
+    } else {
+      banner = `Connected (Single) · #${client.lastSeq}`;
+    }
+
+    return {
+      online: client.online,
+      hasQuorum,
+      clusterStatus: cst,
+      lastSeq: client.lastSeq,
+      banner,
+      securityNotice: SECURITY_BOUNDARY_NOTICE,
+      activeTab: state.activeTab,
+      spaceProjectFilter: state.spaceProjectFilter,
+      inboxCount: cards.length,
+      cards,
+      panels: client.panels,
+      panelCount: client.panels.length,
+      panelCalls: snap.panel_calls || [],
+      panelHostErrors: client.panelHostErrors,
+      panelPreviews: state.panelPreviews,
+      selectedSource: state.selectedSource,
+      lastNotice: state.lastNotice,
+      tasks: filteredTasks,
+      taskTotal: snap.task_total,
+      hosts: snap.hosts,
+      mounts: snap.mounts,
+      artifacts: snap.artifacts,
+      lastNavResult: state.lastNavResult,
+      writesEnabled,
+    };
+  }
+
+  return {
+    isChecking,
+    client,
+    state,
+    refresh,
+    refreshPanels,
+    tickEvents,
+    setSpaceFilter,
+    setActiveTab,
+    bindHostAlias,
+    setSourcePanel,
+    setNotice,
+    spawnPanel,
+    readPanel,
+    sendPanel,
+    handoffPanel,
+    callPanel,
+    cancelPanelCall,
+    interruptPanel,
+    killPanel,
+    focusPanel,
+    triggerCardAction,
+    getViewModel,
+  };
+}

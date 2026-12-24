@@ -1,0 +1,652 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/liu-kan/cohere-hc/internal/domain"
+	"github.com/liu-kan/cohere-hc/internal/transport"
+)
+
+const (
+	maxPanelExcerptChars = 3500
+	defaultReadLines     = 80
+)
+
+// PanelListResult aggregates live/finished panels across all managed hosts.
+type PanelListResult struct {
+	Panels     []domain.PanelInfo `json:"panels"`
+	PanelCalls []domain.PanelCall `json:"panel_calls"`
+	HostErrors map[string]string  `json:"host_errors,omitempty"`
+}
+
+// SpawnPanelRequest starts an interactive agent/program terminal on any managed herdr-core host.
+type SpawnPanelRequest struct {
+	HostID     string            `json:"host_id"`
+	Name       string            `json:"name,omitempty"`
+	Argv       []string          `json:"argv"`
+	Prompt     string            `json:"prompt,omitempty"`
+	Cwd        string            `json:"cwd,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Labels     map[string]string `json:"labels,omitempty"`
+	HerdrSpace string            `json:"herdr_space,omitempty"` // optional herdr.space=<id> label (prefix stripped automatically)
+	HerdrTab   string            `json:"herdr_tab,omitempty"`   // optional herdr.tab=<id> label (prefix stripped automatically)
+	Keep       *bool             `json:"keep,omitempty"`
+}
+
+// SendPanelRequest delivers text to a panel on any managed herdr-core host.
+type SendPanelRequest struct {
+	HostID   string `json:"host_id"`
+	Terminal string `json:"terminal"`
+	Text     string `json:"text"`
+	IfStatus string `json:"if,omitempty"` // optional: "idle" or "working"
+	Force    bool   `json:"force,omitempty"`
+}
+
+// HandoffPanelRequest reads context from a source panel and delivers it to a target panel.
+type HandoffPanelRequest struct {
+	SourceHostID   string `json:"source_host_id"`
+	SourceTerminal string `json:"source_terminal"`
+	TargetHostID   string `json:"target_host_id"`
+	TargetTerminal string `json:"target_terminal"`
+	Note           string `json:"note,omitempty"`
+	Lines          int    `json:"lines,omitempty"`
+	IfStatus       string `json:"if,omitempty"`
+	Force          bool   `json:"force,omitempty"`
+}
+
+// CallPanelRequest dispatches a prompt to an existing or newly spawned target panel,
+// tracks it in Raft-replicated panel_calls, and optionally auto-replies to source panel on completion.
+type CallPanelRequest struct {
+	SourceHostID   string   `json:"source_host_id,omitempty"`
+	SourceTerminal string   `json:"source_terminal,omitempty"`
+	TargetHostID   string   `json:"target_host_id"`
+	TargetTerminal string   `json:"target_terminal,omitempty"` // optional if SpawnArgv is given
+	SpawnArgv      []string `json:"spawn_argv,omitempty"`      // optional: spawn a new target panel when TargetTerminal is empty
+	SpawnName      string   `json:"spawn_name,omitempty"`
+	SpawnCwd       string   `json:"spawn_cwd,omitempty"`
+	HerdrSpace     string   `json:"herdr_space,omitempty"`
+	HerdrTab       string   `json:"herdr_tab,omitempty"`
+	Prompt         string   `json:"prompt"`
+	AutoReply      bool     `json:"auto_reply"`
+	ResultFile     string   `json:"result_file,omitempty"`
+	IfStatus       string   `json:"if,omitempty"`
+	Force          bool     `json:"force,omitempty"`
+}
+
+func stripMachinePrefix(id string) string {
+	id = strings.TrimSpace(id)
+	if idx := strings.LastIndex(id, "/"); idx >= 0 && idx+1 < len(id) {
+		return id[idx+1:]
+	}
+	return id
+}
+
+func trimPanelExcerpt(raw string, maxChars int) string {
+	if maxChars <= 0 {
+		maxChars = maxPanelExcerptChars
+	}
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	// Trim leading and trailing blank lines.
+	start := 0
+	for start < len(lines) && strings.TrimSpace(lines[start]) == "" {
+		start++
+	}
+	end := len(lines)
+	for end > start && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	cleaned := strings.Join(lines[start:end], "\n")
+	if len(cleaned) <= maxChars {
+		return cleaned
+	}
+	// Keep the tail (most recent agent output).
+	return "...(truncated)\n" + cleaned[len(cleaned)-maxChars:]
+}
+
+func (c *Coordinator) resolveHost(ctx context.Context, hostID string) (domain.Host, error) {
+	if strings.TrimSpace(hostID) != "" {
+		return c.Store.GetHost(ctx, hostID)
+	}
+	if c.LocalCoreID != "" {
+		if h, err := c.Store.GetHost(ctx, c.LocalCoreID); err == nil {
+			return h, nil
+		}
+	}
+	hosts, err := c.Store.ListHosts(ctx)
+	if err != nil {
+		return domain.Host{}, err
+	}
+	for _, h := range hosts {
+		if h.Online {
+			return h, nil
+		}
+	}
+	return domain.Host{}, errors.New("no online host available; specify host_id")
+}
+
+// ListPanels aggregates live (or all) terminals across all online hosts plus active/recent panel calls.
+func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, includeFinished bool) (PanelListResult, error) {
+	hosts, err := c.Store.ListHosts(ctx)
+	if err != nil {
+		return PanelListResult{}, err
+	}
+	var targets []domain.Host
+	for _, h := range hosts {
+		if hostIDFilter != "" && h.ID != hostIDFilter {
+			continue
+		}
+		if !h.Online {
+			continue
+		}
+		targets = append(targets, h)
+	}
+
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		panels  = make([]domain.PanelInfo, 0)
+		hostErr = make(map[string]string)
+	)
+
+	for _, h := range targets {
+		host := h
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			terms, tErr := c.Transport.ListTerminals(hCtx, transport.TargetFromHost(host), nil, includeFinished)
+			mu.Lock()
+			defer mu.Unlock()
+			if tErr != nil {
+				hostErr[host.ID] = tErr.Error()
+				return
+			}
+			for _, ti := range terms {
+				oscState := ""
+				oscMsg := ""
+				if ti.Status != nil {
+					oscState = ti.Status.State
+					oscMsg = ti.Status.Msg
+				}
+				panels = append(panels, domain.PanelInfo{
+					HostID:        host.ID,
+					HostName:      host.Name,
+					HCMachineName: host.HCMachineName,
+					Address:       ti.Address,
+					Name:          ti.Name,
+					Title:         ti.Title,
+					State:         ti.State,
+					OSCState:      oscState,
+					OSCMessage:    oscMsg,
+					Turn:          ti.Turn,
+					Cwd:           ti.Cwd,
+					Argv:          ti.Argv,
+					Labels:        ti.Labels,
+					Parent:        ti.Parent,
+					Online:        host.Online,
+				})
+			}
+		}()
+	}
+	wg.Wait()
+
+	sort.Slice(panels, func(i, j int) bool {
+		if panels[i].HostName != panels[j].HostName {
+			return panels[i].HostName < panels[j].HostName
+		}
+		return panels[i].Address < panels[j].Address
+	})
+
+	calls, _ := c.Store.ListPanelCalls(ctx, 100)
+	if calls == nil {
+		calls = []domain.PanelCall{}
+	}
+	res := PanelListResult{
+		Panels:     panels,
+		PanelCalls: calls,
+	}
+	if len(hostErr) > 0 {
+		res.HostErrors = hostErr
+	}
+	return res, nil
+}
+
+// SpawnPanel launches an interactive agent panel on any managed herdr-core node.
+func (c *Coordinator) SpawnPanel(ctx context.Context, req SpawnPanelRequest) (domain.PanelInfo, error) {
+	if len(req.Argv) == 0 {
+		return domain.PanelInfo{}, errors.New("argv is required (e.g. [\"claude\"] or [\"codex\", \"--no-daemon\"])")
+	}
+	host, err := c.resolveHost(ctx, req.HostID)
+	if err != nil {
+		return domain.PanelInfo{}, err
+	}
+	argv := append([]string(nil), req.Argv...)
+	if strings.TrimSpace(req.Prompt) != "" {
+		argv = append(argv, req.Prompt)
+	}
+	labels := make(map[string]string, len(req.Labels)+3)
+	for k, v := range req.Labels {
+		labels[k] = v
+	}
+	labels["cohere.panel"] = "1"
+	if sp := stripMachinePrefix(req.HerdrSpace); sp != "" {
+		labels["herdr.space"] = sp
+	}
+	if tb := stripMachinePrefix(req.HerdrTab); tb != "" {
+		labels["herdr.tab"] = tb
+	}
+	keep := true
+	if req.Keep != nil {
+		keep = *req.Keep
+	}
+	env := make(map[string]string, len(req.Env)+2)
+	for k, v := range req.Env {
+		env[k] = v
+	}
+	if _, ok := env["COHERE_HOST_ID"]; !ok {
+		env["COHERE_HOST_ID"] = host.ID
+	}
+	if _, ok := env["COHERE_HOST_NAME"]; !ok {
+		env["COHERE_HOST_NAME"] = host.Name
+	}
+
+	handle, err := c.Transport.RunTerminal(ctx, transport.TargetFromHost(host), transport.RunTerminalReq{
+		Argv:          argv,
+		Cwd:           req.Cwd,
+		Env:           env,
+		Labels:        labels,
+		Name:          req.Name,
+		Keep:          keep,
+		OutliveParent: true,
+		NoParent:      true,
+	})
+	if err != nil {
+		return domain.PanelInfo{}, err
+	}
+	return domain.PanelInfo{
+		HostID:        host.ID,
+		HostName:      host.Name,
+		HCMachineName: host.HCMachineName,
+		Address:       handle.Address,
+		Name:          req.Name,
+		State:         "live",
+		Cwd:           req.Cwd,
+		Argv:          argv,
+		Labels:        handle.Labels,
+		Online:        host.Online,
+	}, nil
+}
+
+// ReadPanel returns the screen and scrollback history of a panel on any managed host.
+func (c *Coordinator) ReadPanel(ctx context.Context, hostID, terminal string, lines int) (map[string]any, error) {
+	if strings.TrimSpace(terminal) == "" {
+		return nil, errors.New("terminal is required")
+	}
+	if lines <= 0 {
+		lines = defaultReadLines
+	}
+	host, err := c.resolveHost(ctx, hostID)
+	if err != nil {
+		return nil, err
+	}
+	target := transport.TargetFromHost(host)
+	readRes, err := c.Transport.ReadTerminal(ctx, target, terminal, lines)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{
+		"host_id":   host.ID,
+		"host_name": host.Name,
+		"terminal":  terminal,
+		"text":      readRes.Text,
+		"complete":  readRes.Complete,
+		"how":       readRes.How,
+		"why":       readRes.Why,
+	}
+	if ti, gErr := c.Transport.GetTerminal(ctx, target, terminal); gErr == nil {
+		out["state"] = ti.State
+		out["turn"] = ti.Turn
+		if ti.Status != nil {
+			out["osc_state"] = ti.Status.State
+			out["osc_message"] = ti.Status.Msg
+		}
+	}
+	return out, nil
+}
+
+// SendPanel delivers a message to any managed panel across local or remote herdr-core hosts.
+func (c *Coordinator) SendPanel(ctx context.Context, req SendPanelRequest) (map[string]any, error) {
+	if strings.TrimSpace(req.Terminal) == "" || strings.TrimSpace(req.Text) == "" {
+		return nil, errors.New("terminal and text are required")
+	}
+	host, err := c.resolveHost(ctx, req.HostID)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.Transport.SendTerminal(ctx, transport.TargetFromHost(host), transport.SendTerminalReq{
+		Terminal: req.Terminal,
+		Text:     req.Text,
+		IfStatus: req.IfStatus,
+		Force:    req.Force,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"host_id":   host.ID,
+		"host_name": host.Name,
+		"terminal":  req.Terminal,
+		"started":   res.Started,
+		"status":    res.Status,
+		"turn":      res.Turn,
+	}, nil
+}
+
+// HandoffPanel extracts recent output from a source panel and injects it into a target panel.
+func (c *Coordinator) HandoffPanel(ctx context.Context, req HandoffPanelRequest) (map[string]any, error) {
+	if strings.TrimSpace(req.SourceTerminal) == "" || strings.TrimSpace(req.TargetTerminal) == "" {
+		return nil, errors.New("source_terminal and target_terminal are required")
+	}
+	srcHost, err := c.resolveHost(ctx, req.SourceHostID)
+	if err != nil {
+		return nil, fmt.Errorf("source host: %w", err)
+	}
+	dstHost, err := c.resolveHost(ctx, req.TargetHostID)
+	if err != nil {
+		return nil, fmt.Errorf("target host: %w", err)
+	}
+	lines := req.Lines
+	if lines <= 0 {
+		lines = 60
+	}
+	readRes, err := c.Transport.ReadTerminal(ctx, transport.TargetFromHost(srcHost), req.SourceTerminal, lines)
+	if err != nil {
+		return nil, fmt.Errorf("read source panel %s/%s: %w", srcHost.Name, req.SourceTerminal, err)
+	}
+	excerpt := trimPanelExcerpt(readRes.Text, maxPanelExcerptChars)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[cohere-handoff from=%s/%s]", srcHost.Name, req.SourceTerminal)
+	if note := strings.TrimSpace(req.Note); note != "" {
+		sb.WriteString("\n")
+		sb.WriteString(note)
+	}
+	if excerpt != "" {
+		sb.WriteString("\n\n--- Context excerpt ---\n")
+		sb.WriteString(excerpt)
+	}
+
+	sendRes, err := c.Transport.SendTerminal(ctx, transport.TargetFromHost(dstHost), transport.SendTerminalReq{
+		Terminal: req.TargetTerminal,
+		Text:     sb.String(),
+		IfStatus: req.IfStatus,
+		Force:    req.Force,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("send to target panel %s/%s: %w", dstHost.Name, req.TargetTerminal, err)
+	}
+	return map[string]any{
+		"source_host_id":  srcHost.ID,
+		"source_terminal": req.SourceTerminal,
+		"target_host_id":  dstHost.ID,
+		"target_terminal": req.TargetTerminal,
+		"excerpt_chars":   len(excerpt),
+		"turn":            sendRes.Turn,
+	}, nil
+}
+
+// CallPanel dispatches a sub-task from an optional source panel to an existing or newly spawned target panel,
+// persisting the call in Raft so the Leader monitors completion and auto-replies even if herdr-app closes.
+func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, req CallPanelRequest) (domain.PanelCall, error) {
+	if strings.TrimSpace(req.Prompt) == "" {
+		return domain.PanelCall{}, errors.New("prompt is required")
+	}
+	dstHost, err := c.resolveHost(ctx, req.TargetHostID)
+	if err != nil {
+		return domain.PanelCall{}, fmt.Errorf("target host: %w", err)
+	}
+	srcHostID := req.SourceHostID
+	srcLabel := actor
+	if req.SourceTerminal != "" {
+		if sh, sErr := c.resolveHost(ctx, req.SourceHostID); sErr == nil {
+			srcHostID = sh.ID
+			srcLabel = fmt.Sprintf("%s/%s", sh.Name, req.SourceTerminal)
+		}
+	}
+
+	targetTerminal := strings.TrimSpace(req.TargetTerminal)
+	var sentTurn uint64
+
+	if targetTerminal == "" {
+		if len(req.SpawnArgv) == 0 {
+			return domain.PanelCall{}, errors.New("either target_terminal or spawn_argv is required")
+		}
+		spawned, sErr := c.SpawnPanel(ctx, SpawnPanelRequest{
+			HostID:     dstHost.ID,
+			Name:       req.SpawnName,
+			Argv:       req.SpawnArgv,
+			Prompt:     req.Prompt,
+			Cwd:        req.SpawnCwd,
+			HerdrSpace: req.HerdrSpace,
+			HerdrTab:   req.HerdrTab,
+			Labels: map[string]string{
+				"cohere.call_source": srcLabel,
+				"cohere.created_by":  actor,
+			},
+		})
+		if sErr != nil {
+			return domain.PanelCall{}, sErr
+		}
+		targetTerminal = spawned.Address
+		sentTurn = 0
+	} else {
+		msg := req.Prompt
+		if srcLabel != "" {
+			msg = fmt.Sprintf("[cohere-request from=%s]\n%s", srcLabel, req.Prompt)
+		}
+		sendRes, sErr := c.Transport.SendTerminal(ctx, transport.TargetFromHost(dstHost), transport.SendTerminalReq{
+			Terminal: targetTerminal,
+			Text:     msg,
+			IfStatus: req.IfStatus,
+			Force:    req.Force,
+		})
+		if sErr != nil {
+			return domain.PanelCall{}, sErr
+		}
+		sentTurn = sendRes.Turn
+	}
+
+	pc := domain.PanelCall{
+		SourceHostID:   srcHostID,
+		SourceTerminal: req.SourceTerminal,
+		TargetHostID:   dstHost.ID,
+		TargetTerminal: targetTerminal,
+		Prompt:         req.Prompt,
+		AutoReply:      req.AutoReply,
+		ResultFile:     strings.TrimSpace(req.ResultFile),
+		SentTurn:       sentTurn,
+		Status:         domain.PanelCallWaiting,
+		CreatedBy:      actor,
+	}
+	ar := c.ApplyCmd(ctx, "panel_call.create", commandID, actor, pc)
+	if ar.Err != nil {
+		return domain.PanelCall{}, ar.Err
+	}
+	var created domain.PanelCall
+	_ = json.Unmarshal(ar.Result, &created)
+	c.Wake()
+	return created, nil
+}
+
+// CancelPanelCall cancels an active PanelCall and optionally terminates the target terminal.
+func (c *Coordinator) CancelPanelCall(ctx context.Context, commandID, actor, callID string, killTarget bool) (domain.PanelCall, error) {
+	pc, err := c.Store.GetPanelCall(ctx, callID)
+	if err != nil {
+		return domain.PanelCall{}, err
+	}
+	if killTarget && pc.TargetHostID != "" && pc.TargetTerminal != "" {
+		if host, hErr := c.Store.GetHost(ctx, pc.TargetHostID); hErr == nil {
+			target := transport.TargetFromHost(host)
+			_ = c.Transport.InterruptTerminal(ctx, target, pc.TargetTerminal)
+			_ = c.Transport.KillTerminal(ctx, target, pc.TargetTerminal)
+		}
+	}
+	ar := c.ApplyCmd(ctx, "panel_call.update", commandID, actor, map[string]any{
+		"call_id": callID,
+		"status":  domain.PanelCallCanceled,
+	})
+	if ar.Err != nil {
+		return domain.PanelCall{}, ar.Err
+	}
+	var updated domain.PanelCall
+	_ = json.Unmarshal(ar.Result, &updated)
+	return updated, nil
+}
+
+// ReconcilePanelCalls checks all waiting/blocked panel calls on the active Leader,
+// tracks OSC 7501 blocked/error states for Inbox alerts, and auto-delivers replies to source panels.
+func (c *Coordinator) ReconcilePanelCalls(ctx context.Context) error {
+	if !c.Applier.IsLeader() || c.Applier.IsWitness() {
+		return nil
+	}
+	activeCalls, err := c.Store.ListPanelCalls(ctx, 100, domain.PanelCallWaiting, domain.PanelCallBlocked)
+	if err != nil || len(activeCalls) == 0 {
+		return err
+	}
+
+	for _, pc := range activeCalls {
+		targetHost, hErr := c.Store.GetHost(ctx, pc.TargetHostID)
+		if hErr != nil {
+			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+				"call_id":       pc.ID,
+				"status":        domain.PanelCallFailed,
+				"error_message": fmt.Sprintf("target host %s not found", pc.TargetHostID),
+			})
+			continue
+		}
+		target := transport.TargetFromHost(targetHost)
+		ti, gErr := c.Transport.GetTerminal(ctx, target, pc.TargetTerminal)
+		if gErr != nil {
+			// If host is merely temporarily unreachable, keep waiting; if terminal disappeared on online host, fail.
+			if strings.Contains(gErr.Error(), "not found") {
+				_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+					"call_id":       pc.ID,
+					"status":        domain.PanelCallFailed,
+					"error_message": gErr.Error(),
+				})
+			}
+			continue
+		}
+
+		// Case 1: Target terminal exited.
+		if ti.State == "finished" {
+			if ti.ExitCode != nil && *ti.ExitCode != 0 {
+				_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+					"call_id":       pc.ID,
+					"status":        domain.PanelCallFailed,
+					"error_message": fmt.Sprintf("target terminal exited with code %d", *ti.ExitCode),
+				})
+				continue
+			}
+			c.completePanelCall(ctx, pc, targetHost, target)
+			continue
+		}
+
+		if ti.Status == nil {
+			continue
+		}
+
+		// Case 2: Target needs human intervention (blocked / error) -> surface in Mod Inbox.
+		switch ti.Status.State {
+		case "blocked", "error":
+			msg := ti.Status.Msg
+			if msg == "" {
+				msg = fmt.Sprintf("target panel reported %s", ti.Status.State)
+			}
+			if pc.Status != domain.PanelCallBlocked || pc.BlockedMessage != msg {
+				_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+					"call_id":         pc.ID,
+					"status":          domain.PanelCallBlocked,
+					"blocked_message": msg,
+				})
+			}
+		case "working":
+			if pc.Status == domain.PanelCallBlocked {
+				_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+					"call_id": pc.ID,
+					"status":  domain.PanelCallWaiting,
+				})
+			}
+		case "done":
+			if ti.Turn > pc.SentTurn || pc.SentTurn == 0 {
+				c.completePanelCall(ctx, pc, targetHost, target)
+			}
+		case "idle":
+			if ti.Turn > pc.SentTurn {
+				c.completePanelCall(ctx, pc, targetHost, target)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Coordinator) completePanelCall(ctx context.Context, pc domain.PanelCall, targetHost domain.Host, target transport.HostTarget) {
+	replyText := c.capturePanelCallOutput(ctx, pc, target)
+	errNote := ""
+
+	if pc.AutoReply && pc.SourceHostID != "" && pc.SourceTerminal != "" {
+		srcHost, err := c.Store.GetHost(ctx, pc.SourceHostID)
+		if err != nil {
+			errNote = fmt.Sprintf("source host %s unavailable; reply stored", pc.SourceHostID)
+		} else {
+			srcTarget := transport.TargetFromHost(srcHost)
+			formatted := fmt.Sprintf("[cohere-call id=%s from=%s/%s]\n%s", pc.ID, targetHost.Name, pc.TargetTerminal, replyText)
+			if _, sendErr := c.Transport.SendTerminal(ctx, srcTarget, transport.SendTerminalReq{
+				Terminal: pc.SourceTerminal,
+				Text:     formatted,
+			}); sendErr != nil {
+				// If source terminal is temporarily blocked, retry on next reconcile cycle.
+				if strings.Contains(sendErr.Error(), "blocked") {
+					return
+				}
+				errNote = fmt.Sprintf("auto-reply delivery failed: %v", sendErr)
+			}
+		}
+	}
+
+	_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+		"call_id":       pc.ID,
+		"status":        domain.PanelCallReplied,
+		"reply_text":    replyText,
+		"error_message": errNote,
+	})
+}
+
+func (c *Coordinator) capturePanelCallOutput(ctx context.Context, pc domain.PanelCall, target transport.HostTarget) string {
+	if pc.ResultFile != "" {
+		resp, err := c.Transport.Exec(ctx, target, transport.ExecReq{
+			Argv:       []string{"cat", pc.ResultFile},
+			TimeoutSec: 15,
+		})
+		if err == nil && resp.Code != nil && *resp.Code == 0 && len(resp.Stdout) > 0 {
+			return trimPanelExcerpt(string(resp.Stdout), maxPanelExcerptChars)
+		}
+	}
+	readRes, err := c.Transport.ReadTerminal(ctx, target, pc.TargetTerminal, defaultReadLines)
+	if err != nil {
+		return fmt.Sprintf("(completed; unable to read output: %v)", err)
+	}
+	trimmed := trimPanelExcerpt(readRes.Text, maxPanelExcerptChars)
+	if trimmed == "" {
+		return "(completed with empty screen output)"
+	}
+	return trimmed
+}

@@ -274,3 +274,25 @@ CREATE TABLE IF NOT EXISTS herdr_app_clients (
     last_seen_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS panel_calls (
+    id TEXT PRIMARY KEY,
+    source_host_id TEXT NOT NULL DEFAULT '',
+    source_terminal TEXT NOT NULL DEFAULT '',
+    target_host_id TEXT NOT NULL,
+    target_terminal TEXT NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    auto_reply INTEGER NOT NULL DEFAULT 1,
+    result_file TEXT NOT NULL DEFAULT '',
+    sent_turn INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    blocked_message TEXT NOT NULL DEFAULT '',
+    reply_text TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_panel_calls_status ON panel_calls(status);

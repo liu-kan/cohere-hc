@@ -1,9 +1,21 @@
 // Thin client for cohere-hc coordinator via `exec("cohere-hc", ["mod", ...])`.
 // Credentials are never embedded in Mod source or passed on the command line;
 // the cohere-hc binary reads ~/.config/cohere-hc/client.json (mode 0600) privately.
+// Compatible with both real herdr-app ExecResult ({ code, stdout, stderr }) and raw string mocks.
 
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 15000;
+
+export function unwrapExecResult(raw) {
+  if (raw && typeof raw === "object" && "stdout" in raw) {
+    if (typeof raw.code === "number" && raw.code !== 0) {
+      const detail = (raw.stderr || raw.stdout || "").trim();
+      throw new Error(detail || `command exited with code ${raw.code}`);
+    }
+    return raw.stdout;
+  }
+  return raw;
+}
 
 export class CohereClient {
   constructor(execFn, options = {}) {
@@ -16,6 +28,8 @@ export class CohereClient {
     this.lastError = null;
     this.backoffMs = BASE_BACKOFF_MS;
     this.inFlightCommands = new Map();
+    this.panels = [];
+    this.panelHostErrors = {};
     this.snapshot = {
       seq: 0,
       projects: [],
@@ -26,7 +40,14 @@ export class CohereClient {
       approvals: [],
       artifacts: [],
       attempts: [],
+      panel_calls: [],
     };
+  }
+
+  async runJSON(args) {
+    const raw = await this.execFn(this.binary, args);
+    const text = unwrapExecResult(raw);
+    return typeof text === "string" ? JSON.parse(text) : text;
   }
 
   async fetchSnapshot(projectFilter = "", limit = 100, offset = 0) {
@@ -35,8 +56,7 @@ export class CohereClient {
       args.push("--project", projectFilter);
     }
     try {
-      const raw = await this.execFn(this.binary, args);
-      const data = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const data = await this.runJSON(args);
       this.snapshot = {
         seq: data.seq || 0,
         projects: data.projects || [],
@@ -47,6 +67,7 @@ export class CohereClient {
         approvals: data.approvals || [],
         artifacts: data.artifacts || [],
         attempts: data.attempts || [],
+        panel_calls: data.panel_calls || [],
       };
       this.lastSeq = this.snapshot.seq;
       this.clusterStatus = data.cluster_status || null;
@@ -61,11 +82,38 @@ export class CohereClient {
     }
   }
 
+  async fetchPanels(hostFilter = "", includeFinished = false) {
+    const args = ["mod", "panels"];
+    if (hostFilter) {
+      args.push("--host", hostFilter);
+    }
+    if (includeFinished) {
+      args.push("--all");
+    }
+    try {
+      const data = await this.runJSON(args);
+      this.panels = data.panels || [];
+      this.panelHostErrors = data.host_errors || {};
+      if (Array.isArray(data.panel_calls)) {
+        this.snapshot.panel_calls = data.panel_calls;
+      }
+      if (data.cluster_status) {
+        this.clusterStatus = data.cluster_status;
+      }
+      this.online = true;
+      this.lastError = null;
+      this.backoffMs = BASE_BACKOFF_MS;
+      return { ok: true, panels: this.panels, panelCalls: this.snapshot.panel_calls };
+    } catch (err) {
+      this.markOffline(err);
+      return { ok: false, error: this.lastError };
+    }
+  }
+
   async pollEvents(limit = 200) {
     const args = ["mod", "events", "--since", String(this.lastSeq), "--limit", String(limit)];
     try {
-      const raw = await this.execFn(this.binary, args);
-      const data = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const data = await this.runJSON(args);
       const events = data.events || [];
       const latestSeq = data.latest_seq || this.lastSeq;
       if (data.cluster_status) {
@@ -117,7 +165,7 @@ export class CohereClient {
     this.inFlightCommands.set(dedupKey, commandId);
 
     try {
-      const raw = await this.execFn(this.binary, [
+      const data = await this.runJSON([
         "mod",
         "action",
         "--command-id",
@@ -127,13 +175,17 @@ export class CohereClient {
         "--payload",
         JSON.stringify(payload),
       ]);
-      const data = typeof raw === "string" ? JSON.parse(raw) : raw;
       this.inFlightCommands.delete(dedupKey);
       return { ok: true, commandId, response: data };
     } catch (err) {
-      this.markOffline(err);
-      // Keep commandId mapped so a retry reuses the exact same idempotent command_id!
-      return { ok: false, commandId, error: this.lastError };
+      const msg = err instanceof Error ? err.message : String(err);
+      // Only mark offline if this looks like a transport/connectivity error rather than a 4xx business rejection.
+      if (!msg.includes("coordinator HTTP 4")) {
+        this.markOffline(err);
+      } else {
+        this.inFlightCommands.delete(dedupKey);
+      }
+      return { ok: false, commandId, error: msg };
     }
   }
 

@@ -1,19 +1,66 @@
 {
-  "name": "cohere-hc",
-  "description": "Global multi-node task pool and approval inbox paired with native Herdr terminal panes",
-  "version": 1,
-  "root": {
-    "type": "split",
-    "direction": "horizontal",
-    "ratio": 0.34,
-    "first": {
-      "type": "mod",
-      "mod": "cohere-hc",
-      "title": "Cohere HC"
+  "id": "root",
+  "title": "Cohere HC",
+  "type": "row",
+  "divider": {
+    "width": 1,
+    "color": "border"
+  },
+  "children": [
+    {
+      "id": "cohere-sidebar",
+      "type": "block",
+      "size": {
+        "px": 380
+      },
+      "min": 260,
+      "max": 680,
+      "content": {
+        "mod": "cohere-hc"
+      }
     },
-    "second": {
-      "type": "terminals",
-      "title": "Terminals"
+    {
+      "id": "work",
+      "type": "column",
+      "children": [
+        {
+          "id": "tabs",
+          "type": "block",
+          "size": {
+            "px": 30
+          },
+          "content": {
+            "mod": "tabs"
+          }
+        },
+        {
+          "id": "main",
+          "type": "block",
+          "content": {
+            "tab": "active",
+            "pane": {
+              "gap": 6,
+              "radius": 6,
+              "border": {
+                "width": 1,
+                "color": "border"
+              },
+              "focus": {
+                "width": 1,
+                "color": "accent"
+              },
+              "header": {
+                "content": {
+                  "mod": "pane"
+                },
+                "height": 28,
+                "position": "top",
+                "reveal": "always"
+              }
+            }
+          }
+        }
+      ]
     }
-  }
+  ]
 }

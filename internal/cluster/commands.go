@@ -500,6 +500,34 @@ func ApplyToStore(ctx context.Context, st *store.Store, cmd LogCommand, term uin
 		}
 		return okJSON(map[string]any{"ok": true})
 
+	case "panel_call.create":
+		var pc domain.PanelCall
+		if err := json.Unmarshal(cmd.Payload, &pc); err != nil {
+			return ApplyResult{StatusCode: 400, Err: err}
+		}
+		created, err := st.CreatePanelCall(dctx, pc)
+		if err != nil {
+			return ApplyResult{StatusCode: errToHTTP(err), Err: err}
+		}
+		return okJSON(created)
+
+	case "panel_call.update":
+		var p struct {
+			CallID         string                 `json:"call_id"`
+			Status         domain.PanelCallStatus `json:"status"`
+			BlockedMessage string                 `json:"blocked_message"`
+			ReplyText      string                 `json:"reply_text"`
+			ErrorMessage   string                 `json:"error_message"`
+		}
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return ApplyResult{StatusCode: 400, Err: err}
+		}
+		updated, err := st.UpdatePanelCallState(dctx, p.CallID, p.Status, p.BlockedMessage, p.ReplyText, p.ErrorMessage)
+		if err != nil {
+			return ApplyResult{StatusCode: errToHTTP(err), Err: err}
+		}
+		return okJSON(updated)
+
 	default:
 		return ApplyResult{StatusCode: 400, Err: fmt.Errorf("unknown raft log command %q", cmd.Type)}
 	}

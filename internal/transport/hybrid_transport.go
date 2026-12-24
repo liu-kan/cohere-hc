@@ -64,6 +64,30 @@ func (h *HybridTransport) ListTerminals(ctx context.Context, target HostTarget, 
 	return tr.ListTerminals(ctx, target, labels, includeFinished)
 }
 
+func (h *HybridTransport) GetTerminal(ctx context.Context, target HostTarget, addr string) (TerminalInfo, error) {
+	tr, err := h.pick(target)
+	if err != nil {
+		return TerminalInfo{}, err
+	}
+	return tr.GetTerminal(ctx, target, addr)
+}
+
+func (h *HybridTransport) ReadTerminal(ctx context.Context, target HostTarget, addr string, lines int) (ReadTerminalResult, error) {
+	tr, err := h.pick(target)
+	if err != nil {
+		return ReadTerminalResult{}, err
+	}
+	return tr.ReadTerminal(ctx, target, addr, lines)
+}
+
+func (h *HybridTransport) SendTerminal(ctx context.Context, target HostTarget, req SendTerminalReq) (SendTerminalResult, error) {
+	tr, err := h.pick(target)
+	if err != nil {
+		return SendTerminalResult{}, err
+	}
+	return tr.SendTerminal(ctx, target, req)
+}
+
 func (h *HybridTransport) SubscribeEvents(ctx context.Context, labelFilter map[string]string) (<-chan TerminalEvent, error) {
 	merged := make(chan TerminalEvent, 128)
 	var wg sync.WaitGroup

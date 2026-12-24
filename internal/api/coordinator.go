@@ -207,6 +207,7 @@ func (c *Coordinator) StepOnce(ctx context.Context) error {
 	if err := c.Runner.Reconcile(ctx); err != nil {
 		return err
 	}
+	_ = c.ReconcilePanelCalls(ctx)
 	claims, err := c.Scheduler.Tick(ctx)
 	if err != nil {
 		return err
@@ -235,6 +236,7 @@ func (c *Coordinator) StartLoop(ctx context.Context, interval time.Duration) {
 		_, _ = c.SyncHosts(lCtx)
 		_, _ = c.Store.ResetInterruptedTransfers(lCtx)
 		_ = c.Runner.Reconcile(lCtx)
+		_ = c.ReconcilePanelCalls(lCtx)
 
 		// Live hc events stream (local + SSH peers).
 		go func() {

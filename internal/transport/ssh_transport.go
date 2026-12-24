@@ -205,6 +205,12 @@ func (s *SSHDirectTransport) RunTerminal(ctx context.Context, target HostTarget,
 	if len(req.Env) > 0 {
 		params["env"] = req.Env
 	}
+	if req.OutliveParent {
+		params["outlive_parent"] = true
+	}
+	if req.NoParent {
+		params["no_parent"] = true
+	}
 
 	var res struct {
 		Address string            `json:"address"`
@@ -386,6 +392,51 @@ func parseHCEventLine(line, hostID string) (TerminalEvent, bool) {
 		ev.Reason = d.Reason
 	}
 	return ev, true
+}
+
+func (s *SSHDirectTransport) GetTerminal(ctx context.Context, target HostTarget, addr string) (TerminalInfo, error) {
+	var res TerminalInfo
+	if err := s.callRPC(ctx, target, "terminal.get", map[string]any{
+		"terminal": addr,
+	}, &res); err != nil {
+		return TerminalInfo{}, err
+	}
+	return res, nil
+}
+
+func (s *SSHDirectTransport) ReadTerminal(ctx context.Context, target HostTarget, addr string, lines int) (ReadTerminalResult, error) {
+	if lines < 0 {
+		lines = 0
+	}
+	var res ReadTerminalResult
+	if err := s.callRPC(ctx, target, "terminal.read", map[string]any{
+		"terminal": addr,
+		"lines":    lines,
+	}, &res); err != nil {
+		return ReadTerminalResult{}, err
+	}
+	return res, nil
+}
+
+func (s *SSHDirectTransport) SendTerminal(ctx context.Context, target HostTarget, req SendTerminalReq) (SendTerminalResult, error) {
+	if strings.TrimSpace(req.Terminal) == "" {
+		return SendTerminalResult{}, errors.New("SendTerminal requires terminal address")
+	}
+	params := map[string]any{
+		"terminal": req.Terminal,
+		"text":     req.Text,
+	}
+	if req.IfStatus != "" {
+		params["if"] = req.IfStatus
+	}
+	if req.Force {
+		params["force"] = true
+	}
+	var res SendTerminalResult
+	if err := s.callRPC(ctx, target, "terminal.send", params, &res); err != nil {
+		return SendTerminalResult{}, err
+	}
+	return res, nil
 }
 
 func (s *SSHDirectTransport) InterruptTerminal(ctx context.Context, target HostTarget, addr string) error {
