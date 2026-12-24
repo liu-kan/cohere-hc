@@ -4,16 +4,16 @@
   "focusable": true,
   "palette": [
     {
-      "title": "Cohere HC: Toggle Sidebar",
-      "command": "layout.toggle",
-      "args": { "id": "cohere-hc" },
-      "words": "cohere toggle show hide close sidebar panel"
-    },
-    {
-      "title": "Cohere HC: Open Overlay",
+      "title": "Cohere HC: Open / Toggle Overlay",
       "command": "mod.open",
       "args": { "name": "cohere-hc" },
-      "words": "cohere open popup overlay panel"
+      "words": "cohere open close toggle popup overlay panel sidebar"
+    },
+    {
+      "title": "Cohere HC: Switch to Cohere Layout",
+      "command": "layout.switch",
+      "args": { "name": "cohere-hc" },
+      "words": "cohere layout workspace"
     },
     {
       "title": "Cohere HC: Refresh Panels & Inbox",

@@ -33,14 +33,14 @@ const AGENT_PRESETS = [
   { id: "shell", label: "Shell", argv: ["sh"] },
 ];
 
-function findModBlockId(node, modName) {
+function findModBlock(node, modName) {
   if (!node || typeof node !== "object") return null;
   if (node.content && typeof node.content === "object" && node.content.mod === modName && node.id) {
-    return node.id;
+    return node;
   }
   if (Array.isArray(node.children)) {
     for (const child of node.children) {
-      const hit = findModBlockId(child, modName);
+      const hit = findModBlock(child, modName);
       if (hit) return hit;
     }
   }
@@ -263,11 +263,11 @@ export default class CohereHCMod extends View {
       run("pane.close", { pane: p.pane });
       return;
     }
-    const blockId = findModBlockId(layout(), "cohere-hc") || "cohere-hc";
+    const blockId = findModBlock(layout(), "cohere-hc")?.id || "cohere-hc";
     run("layout.hide", { id: blockId });
     notify({
       title: "Cohere HC 面板已隐藏",
-      body: `点此恢复，或在命令面板搜索 Cohere HC（也可执行 herdr-app do layout.show --id ${blockId}）`,
+      body: `点此恢复，或用命令面板打开 Cohere HC: Open Overlay 再点「恢复侧栏」（id: ${blockId}）`,
       level: "info",
       timeout: 5000,
       action: { name: "layout.show", args: { id: blockId } },
@@ -281,8 +281,10 @@ export default class CohereHCMod extends View {
         ? t.working
         : t.done;
 
+    const p = props();
     const win = herdrWindow();
-    const isOverlay = Boolean(props()?.overlay);
+    const isOverlay = Boolean(p?.overlay);
+    const dockedBlock = isOverlay ? findModBlock(layout(), "cohere-hc") : null;
     const needsMacTrafficLightPad =
       !isOverlay &&
       win?.platform === "macos" &&
@@ -315,6 +317,14 @@ export default class CohereHCMod extends View {
             h_flex()
               .items_center()
               .gap(4)
+              .when(dockedBlock?.id, (row) =>
+                row.child(
+                  this.pillButton(t, "btn-restore-dock", "恢复侧栏", () => {
+                    run("layout.show", { id: dockedBlock.id });
+                    if (p?.overlay) closeOverlay(p.overlay);
+                  })
+                )
+              )
               .child(
                 this.pillButton(t, "btn-refresh", "刷新", (_e, cx) => {
                   cx.spawn(async (cx) => {
