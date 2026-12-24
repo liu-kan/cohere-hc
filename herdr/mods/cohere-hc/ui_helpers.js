@@ -1,6 +1,8 @@
 // Pure UI view-model helpers for cohere-hc Herdr Mod.
 // Zero gpui-kit / herdr static imports so every helper is unit-testable with `node --test`.
 
+import { tr } from "./i18n.js";
+
 const HOST_DOT_PALETTE = [
   "#F472B6", // rose-pink
   "#84CC16", // lime
@@ -93,6 +95,68 @@ export function withAlpha(hexColor, alphaHex = "ff", fallback = "#888888") {
 }
 
 /**
+ * Returns true when the given hex color is visually light (perceived luminance > 0.56).
+ */
+export function isLightHexColor(hexColor) {
+  const raw = typeof hexColor === "string" ? hexColor.trim() : "";
+  const body = raw.startsWith("#") ? raw.slice(1) : "";
+  let rgb = "";
+  if (/^[0-9a-f]{3}$/i.test(body)) {
+    rgb = body
+      .split("")
+      .map((ch) => ch + ch)
+      .join("");
+  } else if (/^[0-9a-f]{6}$/i.test(body) || /^[0-9a-f]{8}$/i.test(body)) {
+    rgb = body.slice(0, 6);
+  } else {
+    return false;
+  }
+  const r = parseInt(rgb.slice(0, 2), 16);
+  const g = parseInt(rgb.slice(2, 4), 16);
+  const b = parseInt(rgb.slice(4, 6), 16);
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.56;
+}
+
+/** Detects whether the active Herdr theme() is a light theme (e.g. `paper`). */
+export function isLightTheme(t = {}) {
+  const bg = t?.surface || t?.canvas || t?.background || "#16181C";
+  return isLightHexColor(bg);
+}
+
+const NATIVE_SETTINGS_MODS = new Set(["sheet-side", "workspace-chrome", "win98"]);
+
+function hasVisibleMod(node, modSet) {
+  if (!node || typeof node !== "object" || node.hidden) return false;
+  if (node.content && typeof node.content === "object" && modSet.has(node.content.mod)) {
+    return true;
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      if (hasVisibleMod(child, modSet)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Shows the Herdr App settings button (`app.settings`) ONLY when Cohere HC runs in an
+ * exclusive layout without Herdr's native sidebar settings chrome (e.g. `cohere-hc` layout
+ * or a clone/custom layout that lacks `sheet-side` / `workspace-chrome` / `win98`).
+ */
+export function shouldShowAppSettingsButton(activeLayoutName, layoutTree = null, modProps = null) {
+  if (modProps?.overlay || modProps?.pane) return false;
+  const name = String(activeLayoutName || "").trim();
+  if (name === "cohere-hc" || layoutTree?.cloned_from?.name === "cohere-hc") {
+    return true;
+  }
+  if (layoutTree && typeof layoutTree === "object") {
+    return hasVisibleMod(layoutTree, new Set(["cohere-hc"])) && !hasVisibleMod(layoutTree, NATIVE_SETTINGS_MODS);
+  }
+  return false;
+}
+
+/**
  * Dynamically resolves panel boundary & divider colors from Herdr's active theme()
  * and live layout() tree so cards/hairlines match Herdr's native pane dividers 1:1.
  */
@@ -147,7 +211,7 @@ function matchBrandToken(text) {
 }
 
 /** Classifies a panel into a visual Agent brand tile using live herdr-app metadata & backend fields. */
-export function classifyAgentBrand(panel, liveMeta = null) {
+export function classifyAgentBrand(panel, liveMeta = null, lang = "zh") {
   const candidates = [
     liveMeta?.app,
     liveMeta?.program?.key,
@@ -164,7 +228,7 @@ export function classifyAgentBrand(panel, liveMeta = null) {
       return AGENT_BRANDS[key];
     }
   }
-  return AGENT_BRANDS.terminal;
+  return { ...AGENT_BRANDS.terminal, label: tr(lang, "brand_terminal") };
 }
 
 /** Classifies a host node into macos / gpu / linux visual identity for Host Cards & Detail view. */
@@ -185,6 +249,7 @@ export function classifyHostKind(host) {
       kind: "macos",
       iconPath: "mods/cohere-hc/icons/host-macos.svg",
       bannerTint: "#3B3759",
+      lightBannerBg: "#EEF2FF",
       accent: "#A78BFA",
     };
   }
@@ -193,6 +258,7 @@ export function classifyHostKind(host) {
       kind: "gpu",
       iconPath: "mods/cohere-hc/icons/host-gpu.svg",
       bannerTint: "#1E3A34",
+      lightBannerBg: "#ECFDF5",
       accent: "#34D399",
     };
   }
@@ -200,6 +266,7 @@ export function classifyHostKind(host) {
     kind: "linux",
     iconPath: "mods/cohere-hc/icons/host-linux.svg",
     bannerTint: "#402620",
+    lightBannerBg: "#FFF7ED",
     accent: "#FB923C",
   };
 }
@@ -232,16 +299,16 @@ export function formatPanelTitle(panel, brand = AGENT_BRANDS.terminal) {
 }
 
 /** Concise localized panel status word. */
-export function formatStatusLabel(panel) {
-  if (!panel) return "终端";
-  if (panel.state === "finished") return "已结束";
+export function formatStatusLabel(panel, lang = "zh") {
+  if (!panel) return tr(lang, "status_live");
+  if (panel.state === "finished") return tr(lang, "status_finished");
   const osc = String(panel.osc_state || "").toLowerCase();
-  if (osc === "blocked") return "待确认";
-  if (osc === "error") return "异常";
-  if (osc === "working") return "运行中";
-  if (osc === "done") return "已完成";
-  if (osc === "idle") return "空闲";
-  return "终端";
+  if (osc === "blocked") return tr(lang, "status_blocked");
+  if (osc === "error") return tr(lang, "status_error");
+  if (osc === "working") return tr(lang, "status_working");
+  if (osc === "done") return tr(lang, "status_done");
+  if (osc === "idle") return tr(lang, "status_idle");
+  return tr(lang, "status_live");
 }
 
 /** Shortens /Users/<name>/... or /home/<name>/... (or explicit homeDir) to ~/... */
@@ -266,43 +333,47 @@ export function formatCompactPath(cwd, homeDir = "") {
 }
 
 /** Concise localized transport label for host cards & detail view. */
-export function formatTransportLabel(host) {
+export function formatTransportLabel(host, lang = "zh") {
   const mode = String(host?.transport_mode || "").toLowerCase();
-  if (mode === "reverse_hc") return "反向桥接";
+  if (mode === "reverse_hc") return tr(lang, "transport_reverse");
   if (mode === "ssh_hc") {
-    return host?.ssh_port ? `SSH :${host.ssh_port}` : "SSH 直连";
+    return host?.ssh_port ? tr(lang, "transport_ssh_port", { port: host.ssh_port }) : tr(lang, "transport_ssh");
   }
   if (mode === "hc_machine") {
-    return host?.hc_machine_name ? `HC · ${host.hc_machine_name}` : "HC 节点";
+    return host?.hc_machine_name
+      ? tr(lang, "transport_hc_named", { name: host.hc_machine_name })
+      : tr(lang, "transport_hc");
   }
   if (host?.ssh_target) {
-    return host?.ssh_port ? `SSH :${host.ssh_port}` : "SSH 直连";
+    return host?.ssh_port ? tr(lang, "transport_ssh_port", { port: host.ssh_port }) : tr(lang, "transport_ssh");
   }
-  return "本机直连";
+  return tr(lang, "transport_local");
 }
 
 /** Compact cluster status badge for the single-row brand header. */
-export function formatClusterPill(vm) {
+export function formatClusterPill(vm, lang = "zh") {
   if (!vm?.online) {
-    return { text: "离线", state: "offline" };
+    return { text: tr(lang, "cluster_offline"), state: "offline" };
   }
   if (!vm.hasQuorum) {
-    return { text: "无多数派 · 只读", state: "degraded" };
+    return { text: tr(lang, "cluster_no_quorum"), state: "degraded" };
   }
   const cst = vm.clusterStatus;
   if (cst && cst.mode === "cluster") {
     const peerCount = Array.isArray(cst.peers) ? cst.peers.length : 0;
     const leader = cst.leader_id || "?";
     return {
-      text: peerCount > 0 ? `Leader ${leader} · ${peerCount} 节点` : `Leader ${leader}`,
+      text: peerCount > 0
+        ? tr(lang, "cluster_leader_peers", { leader, count: peerCount })
+        : tr(lang, "cluster_leader_only", { leader }),
       state: "online",
     };
   }
-  return { text: "单机在线", state: "online" };
+  return { text: tr(lang, "cluster_single_online"), state: "online" };
 }
 
 /** Aggregates live panels, RTT, brand distribution, and slot/resource utilization for a host. */
-export function summarizeHostActivity(host, panels = [], clusterStatus = null, liveMetaMap = null) {
+export function summarizeHostActivity(host, panels = [], clusterStatus = null, liveMetaMap = null, lang = "zh") {
   const hostPanels = (panels || []).filter((p) => p.host_id === host?.id && p.state !== "finished");
   let workingCount = 0;
   let doneCount = 0;
@@ -320,7 +391,7 @@ export function summarizeHostActivity(host, panels = [], clusterStatus = null, l
     else shellCount++;
 
     const liveMeta = liveMetaMap ? liveMetaMap.get(`${p.host_id}:${p.address}`) || null : null;
-    const brand = classifyAgentBrand(p, liveMeta);
+    const brand = classifyAgentBrand(p, liveMeta, lang);
     const prev = brandCounts.get(brand.id) || { id: brand.id, label: brand.label, accent: brand.accent, iconPath: brand.iconPath, count: 0 };
     prev.count++;
     brandCounts.set(brand.id, prev);

@@ -29,6 +29,11 @@
       "title": "Cohere HC: Approval Inbox",
       "command": "cohere-hc.tab_inbox",
       "words": "cohere inbox approvals"
+    },
+    {
+      "title": "Cohere HC: Language / 界面语言...",
+      "command": "cohere-hc.choose_language",
+      "words": "cohere language locale i18n english chinese zh en system 语言 中文 英文 界面"
     }
   ]
 }

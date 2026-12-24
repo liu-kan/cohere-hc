@@ -21,12 +21,28 @@ import {
   nextCommand,
   setBadge,
   home,
+  shared,
+  setShared,
+  openOverlay,
 } from "herdr";
 import { createModController } from "./controller.js";
 import { formatBytes } from "./cards.js";
 import {
+  SHARED_LANG_PREF_KEY,
+  SHARED_SYS_LANG_KEY,
+  parseAppleLanguagesFirst,
+  normalizeLocaleToLang,
+  detectRuntimeIntlLocale,
+  normalizeLangPref,
+  resolveEffectiveLang,
+  tr,
+} from "./i18n.js";
+import {
   withAlpha,
   resolveThemeBorders,
+  isLightHexColor,
+  isLightTheme,
+  shouldShowAppSettingsButton,
   hostDotColor,
   classifyAgentBrand,
   classifyHostKind,
@@ -50,25 +66,25 @@ const AGENT_PRESETS = [
 ];
 
 const PRIMARY_TABS = [
-  { id: "panels", label: "会话" },
-  { id: "hosts", label: "主机" },
-  { id: "inbox", label: "审批" },
-  { id: "tasks", label: "任务" },
+  { id: "panels", labelKey: "tab_panels" },
+  { id: "hosts", labelKey: "tab_hosts" },
+  { id: "inbox", labelKey: "tab_inbox" },
+  { id: "tasks", labelKey: "tab_tasks" },
 ];
 
-const GROUP_DISPLAY_TITLES = {
-  needs_attention: "待处理",
-  done: "已完成",
-  working: "运行中",
-  idle: "空闲",
-  live: "终端",
-  finished: "已结束",
+const GROUP_DISPLAY_TITLE_KEYS = {
+  needs_attention: "group_needs_attention",
+  done: "group_done",
+  working: "group_working",
+  idle: "group_idle",
+  live: "group_live",
+  finished: "group_finished",
 };
 
 const SCHED_OPTIONS = [
-  { id: "overflow", short: "常驻优先", label: "常驻优先" },
-  { id: "normal", short: "平等", label: "平等调度" },
-  { id: "manual_only", short: "仅协同", label: "仅面板协同" },
+  { id: "overflow", shortKey: "sched_overflow_short", labelKey: "sched_overflow_label" },
+  { id: "normal", shortKey: "sched_normal_short", labelKey: "sched_normal_label" },
+  { id: "manual_only", shortKey: "sched_manual_short", labelKey: "sched_manual_label" },
 ];
 
 function findModBlock(node, modName) {
@@ -86,11 +102,124 @@ function findModBlock(node, modName) {
 }
 
 export default class CohereHCMod extends View {
+  getLangPref() {
+    return normalizeLangPref(shared(SHARED_LANG_PREF_KEY));
+  }
+
+  getDetectedSysLang() {
+    return (
+      normalizeLocaleToLang(shared(SHARED_SYS_LANG_KEY)) ||
+      this.detectedSysLang ||
+      normalizeLocaleToLang(detectRuntimeIntlLocale()) ||
+      "en"
+    );
+  }
+
+  currentLang() {
+    return resolveEffectiveLang({
+      pref: this.getLangPref(),
+      systemLang: this.getDetectedSysLang(),
+      intlLocale: detectRuntimeIntlLocale(),
+    });
+  }
+
+  createTextStates(lang, values = null) {
+    this.textStatesLang = lang;
+    this.spawnNameState = InputState.new({ placeholder: tr(lang, "spawn_ph_name"), value: values?.spawnName || "" });
+    this.spawnCwdState = InputState.new({ placeholder: tr(lang, "spawn_ph_cwd"), value: values?.spawnCwd || "" });
+    this.spawnPromptState = TextareaState.new({ placeholder: tr(lang, "spawn_ph_prompt"), value: values?.spawnPrompt || "", rows: 2 });
+    this.composerTextState = TextareaState.new({ placeholder: tr(lang, "comp_ph_text"), value: values?.composerText || "", rows: 3 });
+    this.composerResultFileState = InputState.new({ placeholder: tr(lang, "comp_ph_result_file"), value: values?.composerResultFile || "" });
+    this.renameHostState = InputState.new({ placeholder: tr(lang, "ph_rename_host"), value: values?.renameHost || "" });
+    this.renamePanelState = InputState.new({ placeholder: tr(lang, "ph_rename_panel"), value: values?.renamePanel || "" });
+  }
+
+  releaseTextStates() {
+    this.spawnNameState?.release();
+    this.spawnCwdState?.release();
+    this.spawnPromptState?.release();
+    this.composerTextState?.release();
+    this.composerResultFileState?.release();
+    this.renameHostState?.release();
+    this.renamePanelState?.release();
+    this.spawnNameState = null;
+    this.spawnCwdState = null;
+    this.spawnPromptState = null;
+    this.composerTextState = null;
+    this.composerResultFileState = null;
+    this.renameHostState = null;
+    this.renamePanelState = null;
+  }
+
+  rebuildTextStatesForLang(lang) {
+    if (this.isLanguageDialog || this.textStatesLang === lang) return;
+    const values = {
+      spawnName: this.spawnNameState?.value?.() || "",
+      spawnCwd: this.spawnCwdState?.value?.() || "",
+      spawnPrompt: this.spawnPromptState?.value?.() || "",
+      composerText: this.composerTextState?.value?.() || "",
+      composerResultFile: this.composerResultFileState?.value?.() || "",
+      renameHost: this.renameHostState?.value?.() || "",
+      renamePanel: this.renamePanelState?.value?.() || "",
+    };
+    this.releaseTextStates();
+    this.createTextStates(lang, values);
+  }
+
+  detectSystemLanguageAsync(cx) {
+    cx.spawn(async (cx) => {
+      let rawLocale = "";
+      try {
+        const plat = herdrWindow()?.platform || "";
+        if (plat === "macos") {
+          const res = await exec("/usr/bin/defaults", ["read", "-g", "AppleLanguages"]).catch(() => null);
+          if (res && res.code === 0 && res.stdout) {
+            rawLocale = parseAppleLanguagesFirst(res.stdout);
+          }
+          if (!rawLocale) {
+            const envRes = await exec("/bin/sh", ["-c", 'printf "%s" "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"']).catch(() => null);
+            if (envRes && envRes.code === 0) rawLocale = envRes.stdout || "";
+          }
+        } else if (plat === "windows") {
+          const res = await exec("powershell", ["-NoProfile", "-Command", "(Get-UICulture).Name"]).catch(() => null);
+          if (res && res.code === 0) rawLocale = (res.stdout || "").trim();
+        } else {
+          const res = await exec("/bin/sh", ["-c", 'printf "%s" "${LC_ALL:-${LC_MESSAGES:-${LANGUAGE:-${LANG:-}}}}"']).catch(() => null);
+          if (res && res.code === 0) rawLocale = res.stdout || "";
+        }
+      } catch {
+        // Fallback cleanly to runtime Intl locale / "en"
+      }
+      const detected = normalizeLocaleToLang(rawLocale) || normalizeLocaleToLang(detectRuntimeIntlLocale()) || "en";
+      this.detectedSysLang = detected;
+      if (shared(SHARED_SYS_LANG_KEY) !== detected) {
+        setShared(SHARED_SYS_LANG_KEY, detected);
+      }
+      if (!this.isLanguageDialog && this.ctrl) {
+        const effective = this.currentLang();
+        this.ctrl.setLang(effective);
+        this.rebuildTextStatesForLang(effective);
+      }
+      cx.notify();
+    });
+  }
+
   init(_props, cx) {
     this.focusHandle = cx.focus_handle();
     this.pollTask = null;
     this.pollInFlight = false;
     this.lastBadge = null;
+    this.detectedSysLang = normalizeLocaleToLang(shared(SHARED_SYS_LANG_KEY)) || normalizeLocaleToLang(detectRuntimeIntlLocale()) || "en";
+    this.isLanguageDialog = _props?.view === "language_picker";
+
+    if (this.isLanguageDialog) {
+      if (!checking() && !shared(SHARED_SYS_LANG_KEY)) {
+        this.detectSystemLanguageAsync(cx);
+      }
+      return;
+    }
+
+    const initialLang = this.currentLang();
 
     // Navigation & filter state
     this.selectedPanelKey = null;
@@ -105,22 +234,16 @@ export default class CohereHCMod extends View {
     this.spawnHostId = "";
     this.spawnPreset = "claude";
     this.spawnInSpace = true;
-    this.spawnNameState = InputState.new({ placeholder: "面板名称 (可选，如 reviewer)" });
-    this.spawnCwdState = InputState.new({ placeholder: "工作目录 (可选)" });
-    this.spawnPromptState = TextareaState.new({ placeholder: "初始提示词 (可选)", rows: 2 });
 
     // Per-panel active composer: null | { mode: "send" | "call" | "handoff", hostId, address, hostName }
     this.activeComposer = null;
     this.composerIfIdle = false;
     this.composerAutoReply = true;
-    this.composerTextState = TextareaState.new({ placeholder: "输入指令或子任务提示词...", rows: 3 });
-    this.composerResultFileState = InputState.new({ placeholder: "目标机结果文件路径 (可选)" });
 
     // Inline rename states (created once in init, released in close)
     this.renamingHostId = null;
-    this.renameHostState = InputState.new({ placeholder: "输入新主机名称 (如 gpu-node)" });
     this.renamingPanelKey = null;
-    this.renamePanelState = InputState.new({ placeholder: "输入面板名称 (留空恢复默认)" });
+    this.createTextStates(initialLang);
 
     // Expanded screen previews & collapsed session groups
     this.expandedPreviews = new Set();
@@ -128,6 +251,7 @@ export default class CohereHCMod extends View {
 
     this.ctrl = createModController({
       checking,
+      lang: initialLang,
       exec: (bin, args) => exec(bin, args),
       hc: (args) => hc(args),
       run: (cmd, args) => run(cmd, args),
@@ -142,6 +266,7 @@ export default class CohereHCMod extends View {
 
     if (checking()) return;
 
+    this.detectSystemLanguageAsync(cx);
     this.syncLocalHostBindings(cx);
     this.startPolling(cx);
 
@@ -160,6 +285,18 @@ export default class CohereHCMod extends View {
         } else if (cmd === "tab_inbox") {
           this.ctrl.setActiveTab("inbox");
           cx.notify();
+        } else if (cmd === "choose_language") {
+          openOverlay({
+            mod: "cohere-hc",
+            props: { view: "language_picker" },
+            kind: "dialog",
+            width: 320,
+          });
+        } else if (cmd === "sync_language") {
+          const nextLang = this.currentLang();
+          this.ctrl.setLang(nextLang);
+          this.rebuildTextStatesForLang(nextLang);
+          cx.notify();
         }
       }
     });
@@ -170,13 +307,9 @@ export default class CohereHCMod extends View {
       this.pollTask.cancel();
       this.pollTask = null;
     }
-    this.spawnNameState?.release();
-    this.spawnCwdState?.release();
-    this.spawnPromptState?.release();
-    this.composerTextState?.release();
-    this.composerResultFileState?.release();
-    this.renameHostState?.release();
-    this.renamePanelState?.release();
+    if (!this.isLanguageDialog) {
+      this.releaseTextStates();
+    }
   }
 
   syncLocalHostBindings(cx) {
@@ -249,6 +382,7 @@ export default class CohereHCMod extends View {
 
   palette(t) {
     const borders = resolveThemeBorders(t, checking() ? null : layout());
+    const isLight = isLightTheme(t);
     const warm = t.working || "#E5B48C";
     const emerald = t.done || "#34D399";
     const coral = t.blocked || "#F87171";
@@ -289,6 +423,7 @@ export default class CohereHCMod extends View {
       input,
       solid,
       solidFg,
+      isLight,
     };
   }
 
@@ -456,7 +591,9 @@ export default class CohereHCMod extends View {
           ? withAlpha(p.warm, "22")
           : p.raised;
     const fg = primary
-      ? "#181512"
+      ? isLightHexColor(p.warm)
+        ? "#181512"
+        : "#FFFFFF"
       : danger
         ? p.coral
         : active
@@ -531,25 +668,29 @@ export default class CohereHCMod extends View {
     }
     const blockId = findModBlock(layout(), "cohere-hc")?.id || "cohere-hc";
     run("layout.hide", { id: blockId });
+    const lang = this.currentLang();
     notify({
-      title: "Cohere HC 面板已隐藏",
-      body: `点此恢复，或用命令面板打开 Cohere HC: Open / Toggle Overlay 再点「恢复侧栏」（id: ${blockId}）`,
+      title: tr(lang, "dock_hidden_title"),
+      body: tr(lang, "dock_hidden_body", { id: blockId }),
       level: "info",
       timeout: 5000,
       action: { name: "layout.show", args: { id: blockId } },
     });
   }
 
-  renderHeader(t, vm) {
+  renderHeader(t, vm, lang) {
     const p = this.palette(t);
-    const pill = formatClusterPill(vm);
+    const pill = formatClusterPill(vm, lang);
     const statusDotColor =
       pill.state === "online" ? p.emerald : pill.state === "degraded" ? p.warm : p.coral;
 
     const pr = props();
     const win = herdrWindow();
     const isOverlay = Boolean(pr?.overlay);
-    const dockedBlock = isOverlay ? findModBlock(layout(), "cohere-hc") : null;
+    const liveLayout = checking() ? null : layout();
+    const activeLayoutName = checking() ? "" : String(shared("layout") || "");
+    const showSettingsBtn = shouldShowAppSettingsButton(activeLayoutName, liveLayout, pr);
+    const dockedBlock = isOverlay ? findModBlock(liveLayout, "cohere-hc") : null;
     const needsMacTrafficLightPad =
       !isOverlay &&
       win?.platform === "macos" &&
@@ -636,7 +777,7 @@ export default class CohereHCMod extends View {
                   this.actionButton(
                     t,
                     "btn-restore-dock",
-                    "恢复侧栏",
+                    tr(lang, "restore_dock"),
                     () => {
                       run("layout.show", { id: dockedBlock.id });
                       if (pr?.overlay) closeOverlay(pr.overlay);
@@ -739,7 +880,7 @@ export default class CohereHCMod extends View {
                         .font_semibold()
                         .whitespace_nowrap()
                         .text_color(active ? p.fg : p.muted)
-                        .child(tab.label)
+                        .child(tr(lang, tab.labelKey))
                     )
                     .when(count > 0, (row) =>
                       row.child(
@@ -763,6 +904,27 @@ export default class CohereHCMod extends View {
                     .bg(active ? p.activeUnderline : withAlpha(p.fg, "00"))
                 );
             })
+          )
+          .when(showSettingsBtn, (bar) =>
+            bar.child(
+              div()
+                .id("btn-herdr-settings")
+                .mb(3)
+                .w(24)
+                .h(24)
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded(5)
+                .bg(withAlpha(p.raised, "55"))
+                .cursor_pointer()
+                .hover((s) => s.bg(p.hover))
+                .on_click(() => {
+                  run("app.settings");
+                })
+                .child(svg("mods/cohere-hc/icons/ic-settings.svg").w(13).h(13).text_color(p.muted))
+            )
           )
       );
   }
@@ -806,7 +968,7 @@ export default class CohereHCMod extends View {
       );
   }
 
-  renderSpawnDrawer(t, vm) {
+  renderSpawnDrawer(t, vm, lang) {
     if (!this.showSpawnForm) return null;
     const p = this.palette(t);
     const onlineHosts = (vm.hosts || []).filter((h) => h.online);
@@ -830,13 +992,13 @@ export default class CohereHCMod extends View {
               .items_center()
               .gap(6)
               .child(svg("mods/cohere-hc/icons/ic-sparkle.svg").w(13).h(13).text_color(p.warm))
-              .child(div().text_size(12).font_semibold().text_color(p.fg).child("新建跨节点 Agent 会话"))
+              .child(div().text_size(12).font_semibold().text_color(p.fg).child(tr(lang, "spawn_title")))
           )
           .child(
             this.actionButton(
               t,
               "btn-close-spawn",
-              "收起",
+              tr(lang, "btn_collapse"),
               (_e, cx) => {
                 this.showSpawnForm = false;
                 cx.notify();
@@ -849,7 +1011,7 @@ export default class CohereHCMod extends View {
         v_flex()
           .w_full()
           .gap(5)
-          .child(div().text_size(10).font_medium().text_color(p.muted).child("目标主机"))
+          .child(div().text_size(10).font_medium().text_color(p.muted).child(tr(lang, "spawn_target_host")))
           .child(
             h_flex()
               .w_full()
@@ -870,7 +1032,7 @@ export default class CohereHCMod extends View {
                         hostDotColor(h.name || h.id)
                       )
                     )
-                  : [div().text_size(11).text_color(p.coral).child("暂无在线主机，请先到「主机」页接入")]
+                  : [div().text_size(11).text_color(p.coral).child(tr(lang, "spawn_no_online_hosts"))]
               )
           )
       )
@@ -878,7 +1040,7 @@ export default class CohereHCMod extends View {
         v_flex()
           .w_full()
           .gap(5)
-          .child(div().text_size(10).font_medium().text_color(p.muted).child("Agent 类型"))
+          .child(div().text_size(10).font_medium().text_color(p.muted).child(tr(lang, "spawn_agent_type")))
           .child(
             h_flex()
               .w_full()
@@ -939,7 +1101,7 @@ export default class CohereHCMod extends View {
                 this.actionButton(
                   t,
                   "btn-use-focused-cwd",
-                  "当前目录",
+                  tr(lang, "btn_current_cwd"),
                   (_e, cx) => {
                     const cwd = focused()?.cwd || "";
                     if (cwd) this.spawnCwdState.set_value(cwd);
@@ -973,7 +1135,7 @@ export default class CohereHCMod extends View {
             this.filterPill(
               t,
               "btn-toggle-space",
-              this.spawnInSpace ? "在当前 Space 显示" : "仅后台启动",
+              this.spawnInSpace ? tr(lang, "spawn_show_in_space") : tr(lang, "spawn_bg_only"),
               this.spawnInSpace,
               (_e, cx) => {
                 this.spawnInSpace = !this.spawnInSpace;
@@ -986,7 +1148,7 @@ export default class CohereHCMod extends View {
             this.actionButton(
               t,
               "btn-confirm-spawn",
-              "启动 Agent",
+              tr(lang, "btn_launch_agent"),
               (_e, cx) => {
                 const preset = AGENT_PRESETS.find((pr) => pr.id === this.spawnPreset) || AGENT_PRESETS[0];
                 const f = focused();
@@ -1004,7 +1166,11 @@ export default class CohereHCMod extends View {
                     this.showSpawnForm = false;
                     this.spawnNameState.set_value("");
                     this.spawnPromptState.set_value("");
-                    notify({ title: "Agent 会话已启动", body: `${req.name || preset.label} on ${chosenHost}`, level: "success" });
+                    notify({
+                      title: tr(lang, "toast_spawn_ok_title"),
+                      body: tr(lang, "toast_spawn_ok_body", { name: req.name || preset.label, host: chosenHost }),
+                      level: "success",
+                    });
                   }
                   cx.notify();
                 });
@@ -1015,18 +1181,22 @@ export default class CohereHCMod extends View {
       );
   }
 
-  renderComposer(t, vm, panel) {
+  renderComposer(t, vm, panel, lang) {
     const comp = this.activeComposer;
     if (!comp || comp.hostId !== panel.host_id || comp.address !== panel.address) return null;
     const p = this.palette(t);
 
     const isCall = comp.mode === "call";
     const isHandoff = comp.mode === "handoff";
+    const targetName = panel.name || panel.address;
+    const replySuffix = vm.selectedSource
+      ? tr(lang, "comp_call_reply_suffix", { addr: vm.selectedSource.address })
+      : "";
     const title = isCall
-      ? `调用 ${panel.name || panel.address}${vm.selectedSource ? ` · 完成后回传 ${vm.selectedSource.address}` : ""}`
+      ? tr(lang, "comp_call_title", { target: targetName, replySuffix })
       : isHandoff
-        ? `转交上下文 -> ${panel.name || panel.address}`
-        : `发送消息 -> ${panel.name || panel.address}`;
+        ? tr(lang, "comp_handoff_title", { target: targetName })
+        : tr(lang, "comp_send_title", { target: targetName });
 
     return v_flex()
       .w_full()
@@ -1046,7 +1216,7 @@ export default class CohereHCMod extends View {
             this.actionButton(
               t,
               "btn-close-comp",
-              "取消",
+              tr(lang, "btn_cancel"),
               (_e, cx) => {
                 this.composerTextState.blur();
                 this.activeComposer = null;
@@ -1097,7 +1267,7 @@ export default class CohereHCMod extends View {
                 this.filterPill(
                   t,
                   "btn-comp-ifidle",
-                  this.composerIfIdle ? "仅 idle 发送" : "立即发送",
+                  this.composerIfIdle ? tr(lang, "comp_if_idle") : tr(lang, "comp_send_now"),
                   this.composerIfIdle,
                   (_e, cx) => {
                     this.composerIfIdle = !this.composerIfIdle;
@@ -1111,7 +1281,7 @@ export default class CohereHCMod extends View {
                   this.filterPill(
                     t,
                     "btn-comp-autoreply",
-                    this.composerAutoReply ? "自动回传" : "不回传",
+                    this.composerAutoReply ? tr(lang, "comp_auto_reply") : tr(lang, "comp_no_reply"),
                     this.composerAutoReply,
                     (_e, cx) => {
                       this.composerAutoReply = !this.composerAutoReply;
@@ -1126,11 +1296,11 @@ export default class CohereHCMod extends View {
             this.actionButton(
               t,
               "btn-comp-submit",
-              isCall ? "派发调用" : isHandoff ? "确认转交" : "发送",
+              isCall ? tr(lang, "btn_dispatch_call") : isHandoff ? tr(lang, "btn_confirm_handoff") : tr(lang, "btn_send"),
               (_e, cx) => {
                 const text = this.composerTextState.value().trim();
                 if (!text && !isHandoff) {
-                  this.ctrl.setNotice("error", "请输入要发送的内容");
+                  this.ctrl.setNotice("error", tr(lang, "notice_empty_msg"));
                   cx.notify();
                   return;
                 }
@@ -1205,7 +1375,7 @@ export default class CohereHCMod extends View {
     return svg("mods/cohere-hc/icons/ic-idle.svg").w(14).h(14).flex_shrink_0().text_color(withAlpha(p.muted, "aa"));
   }
 
-  renderPanelRow(t, vm, panel, idx, liveMaps, userHome) {
+  renderPanelRow(t, vm, panel, idx, liveMaps, userHome, lang) {
     const p = this.palette(t);
     const key = `${panel.host_id}:${panel.address}`;
     const isExpanded = this.selectedPanelKey === key;
@@ -1218,9 +1388,9 @@ export default class CohereHCMod extends View {
     const showPreview = this.expandedPreviews.has(key);
 
     const live = this.resolveLiveMeta(panel, liveMaps);
-    const brand = classifyAgentBrand(panel, live?.meta);
+    const brand = classifyAgentBrand(panel, live?.meta, lang);
     const displayTitle = formatPanelTitle(panel, brand);
-    const statusLabel = formatStatusLabel(panel);
+    const statusLabel = formatStatusLabel(panel, lang);
     const stCol = this.statusColor(t, panel.state === "finished" ? "finished" : panel.osc_state || "live");
     const rawCwd = live?.meta?.cwd || panel.cwd || "";
     const shortCwd = formatCompactPath(rawCwd, userHome);
@@ -1421,7 +1591,7 @@ export default class CohereHCMod extends View {
                   this.actionButton(
                     t,
                     `p-call-${key}`,
-                    "调用",
+                    tr(lang, "act_call"),
                     (_e, cx) => {
                       this.openComposer("call", panel);
                       cx.notify();
@@ -1433,7 +1603,7 @@ export default class CohereHCMod extends View {
                   this.actionButton(
                     t,
                     `p-focus-${key}`,
-                    "聚焦",
+                    tr(lang, "act_focus"),
                     (_e, cx) => {
                       cx.spawn(async (cx) => {
                         await this.ctrl.focusPanel(panel, "auto");
@@ -1447,7 +1617,7 @@ export default class CohereHCMod extends View {
                   this.actionButton(
                     t,
                     `p-read-${key}`,
-                    showPreview ? "收起" : "预览",
+                    showPreview ? tr(lang, "act_hide_preview") : tr(lang, "act_preview"),
                     (_e, cx) => {
                       if (showPreview) {
                         this.expandedPreviews.delete(key);
@@ -1467,7 +1637,7 @@ export default class CohereHCMod extends View {
                   this.actionButton(
                     t,
                     `p-send-${key}`,
-                    "发消息",
+                    tr(lang, "act_send"),
                     (_e, cx) => {
                       this.openComposer("send", panel);
                       cx.notify();
@@ -1507,7 +1677,7 @@ export default class CohereHCMod extends View {
                           this.ctrl.setSourcePanel(isSrc ? null : panel);
                           cx.notify();
                         })
-                        .child(isSrc ? "★ 当前源" : "设为源")
+                        .child(isSrc ? tr(lang, "act_is_src") : tr(lang, "act_set_src"))
                     )
                     .when(Boolean(vm.selectedSource && !isSrc), (bar) =>
                       bar.child(
@@ -1525,7 +1695,7 @@ export default class CohereHCMod extends View {
                             this.openComposer("handoff", panel);
                             cx.notify();
                           })
-                          .child("转交上下文")
+                          .child(tr(lang, "act_handoff"))
                       )
                     )
                     .when(panel.state !== "finished", (bar) =>
@@ -1551,7 +1721,7 @@ export default class CohereHCMod extends View {
                             }
                             cx.notify();
                           })
-                          .child(isRenaming ? "收起改名" : "改名")
+                          .child(isRenaming ? tr(lang, "act_close_rename") : tr(lang, "act_rename"))
                       )
                     )
                     .child(
@@ -1571,7 +1741,7 @@ export default class CohereHCMod extends View {
                             cx.notify();
                           });
                         })
-                        .child("中断")
+                        .child(tr(lang, "act_interrupt"))
                     )
                 )
                 .child(
@@ -1594,7 +1764,7 @@ export default class CohereHCMod extends View {
                       });
                     })
                     .child(svg("mods/cohere-hc/icons/ic-close.svg").w(10).h(10).text_color(p.coral))
-                    .child(div().text_size(11).font_medium().text_color(p.coral).child("结束"))
+                    .child(div().text_size(11).font_medium().text_color(p.coral).child(tr(lang, "act_kill")))
                 )
             )
             .when(isRenaming, (col) =>
@@ -1620,7 +1790,7 @@ export default class CohereHCMod extends View {
                     this.actionButton(
                       t,
                       `p-rename-save-${key}`,
-                      "保存",
+                      tr(lang, "btn_save"),
                       (_e, cx) => {
                         const nextName = this.renamePanelState.value().trim();
                         this.renamePanelState.blur();
@@ -1637,7 +1807,7 @@ export default class CohereHCMod extends View {
                     this.actionButton(
                       t,
                       `p-rename-cancel-${key}`,
-                      "取消",
+                      tr(lang, "btn_cancel"),
                       (_e, cx) => {
                         this.renamePanelState.blur();
                         this.renamingPanelKey = null;
@@ -1649,18 +1819,24 @@ export default class CohereHCMod extends View {
               )
             )
             .when(showPreview, (col) => {
-              const text = preview?.text ? preview.text.slice(-1600) : "(加载中或屏幕为空...)";
+              const text = preview?.text ? preview.text.slice(-1600) : tr(lang, "preview_empty");
               return col.child(
                 v_flex()
                   .w_full()
                   .max_h(180)
                   .p(8)
                   .rounded(6)
-                  .bg("#0D0F13")
+                  .bg(p.isLight ? t.background || "#F8FAFC" : "#0D0F13")
                   .border_1()
                   .border_color(p.borderCard)
                   .overflow_y_scrollbar()
-                  .child(div().text_size(11).line_height(1.4).text_color("#D1D5DB").child(text))
+                  .child(
+                    div()
+                      .text_size(11)
+                      .line_height(1.4)
+                      .text_color(p.isLight ? p.fg : "#D1D5DB")
+                      .child(text)
+                  )
               );
             })
             .when(
@@ -1669,13 +1845,13 @@ export default class CohereHCMod extends View {
                   this.activeComposer.hostId === panel.host_id &&
                   this.activeComposer.address === panel.address
               ),
-              (col) => col.child(this.renderComposer(t, vm, panel))
+              (col) => col.child(this.renderComposer(t, vm, panel, lang))
             )
         )
       );
   }
 
-  renderPanelsTab(t, vm) {
+  renderPanelsTab(t, vm, lang) {
     const p = this.palette(t);
     const f = focused();
     const userHome = home() || "";
@@ -1697,7 +1873,7 @@ export default class CohereHCMod extends View {
         .flex_wrap()
         .items_center()
         .child(
-          this.filterPill(t, "pf-all", `全部 ${counts.all}`, this.panelFilter === "all", (_e, cx) => {
+          this.filterPill(t, "pf-all", tr(lang, "filter_all", { count: counts.all }), this.panelFilter === "all", (_e, cx) => {
             this.panelFilter = "all";
             cx.notify();
           })
@@ -1707,7 +1883,7 @@ export default class CohereHCMod extends View {
             this.filterPill(
               t,
               "pf-attention",
-              `待处理 ${counts.attention}`,
+              tr(lang, "filter_attention", { count: counts.attention }),
               this.panelFilter === "attention",
               (_e, cx) => {
                 this.panelFilter = "attention";
@@ -1721,7 +1897,7 @@ export default class CohereHCMod extends View {
           this.filterPill(
             t,
             "pf-working",
-            `运行中 ${counts.working}`,
+            tr(lang, "filter_working", { count: counts.working }),
             this.panelFilter === "working",
             (_e, cx) => {
               this.panelFilter = "working";
@@ -1734,7 +1910,7 @@ export default class CohereHCMod extends View {
           this.filterPill(
             t,
             "pf-done",
-            `已完成 ${counts.done}`,
+            tr(lang, "filter_done", { count: counts.done }),
             this.panelFilter === "done",
             (_e, cx) => {
               this.panelFilter = "done";
@@ -1775,7 +1951,12 @@ export default class CohereHCMod extends View {
                     .font_medium()
                     .text_color(p.warm)
                     .truncate()
-                    .child(`源: ${vm.selectedSource.host_name} · ${vm.selectedSource.name || vm.selectedSource.address}`)
+                    .child(
+                      tr(lang, "src_active", {
+                        host: vm.selectedSource.host_name,
+                        name: vm.selectedSource.name || vm.selectedSource.address,
+                      })
+                    )
                 )
                 .child(
                   div()
@@ -1802,7 +1983,7 @@ export default class CohereHCMod extends View {
                 .on_click((_e, cx) => {
                   const term = f?.terminal;
                   if (!term) {
-                    this.ctrl.setNotice("error", "当前没有聚焦的终端面板");
+                    this.ctrl.setNotice("error", tr(lang, "notice_no_focused_term"));
                     cx.notify();
                     return;
                   }
@@ -1810,15 +1991,18 @@ export default class CohereHCMod extends View {
                   const matched = (vm.panels || []).find((pn) => pn.address === term || pn.address === bare);
                   if (matched) {
                     this.ctrl.setSourcePanel(matched);
-                    this.ctrl.setNotice("info", `已设源面板: ${matched.host_name}/${matched.name || matched.address}`);
+                    this.ctrl.setNotice(
+                      "info",
+                      tr(lang, "notice_src_set", { label: `${matched.host_name}/${matched.name || matched.address}` })
+                    );
                   } else {
                     this.ctrl.setSourcePanel({ host_id: vm.hosts[0]?.id || "", host_name: "local", address: bare });
-                    this.ctrl.setNotice("info", `已设源面板: ${term}`);
+                    this.ctrl.setNotice("info", tr(lang, "notice_src_set", { label: term }));
                   }
                   cx.notify();
                 })
                 .child(svg("mods/cohere-hc/icons/ic-pin.svg").w(10).h(10).text_color(p.muted))
-                .child(div().text_size(11).text_color(p.muted).child("取当前聚焦为源"))
+                .child(div().text_size(11).text_color(p.muted).child(tr(lang, "src_pick_focused")))
         )
         .when(Boolean(this.panelHostFilter), (row) =>
           row.child(
@@ -1841,14 +2025,18 @@ export default class CohereHCMod extends View {
                 div()
                   .text_size(11)
                   .text_color(p.sky)
-                  .child(`节点: ${hostNameMap.get(this.panelHostFilter) || this.panelHostFilter.slice(0, 8)}`)
+                  .child(
+                    tr(lang, "host_filter_chip", {
+                      name: hostNameMap.get(this.panelHostFilter) || this.panelHostFilter.slice(0, 8),
+                    })
+                  )
               )
               .child(svg("mods/cohere-hc/icons/ic-close.svg").w(10).h(10).text_color(p.sky))
           )
         )
     );
 
-    const spawnDrawer = this.renderSpawnDrawer(t, vm);
+    const spawnDrawer = this.renderSpawnDrawer(t, vm, lang);
     if (spawnDrawer) items.push(spawnDrawer);
 
     // Partial host fetch warning (compact)
@@ -1864,7 +2052,7 @@ export default class CohereHCMod extends View {
           .bg(withAlpha(p.warm, "16"))
           .border_1()
           .border_color(withAlpha(p.warm, "44"))
-          .child(div().text_size(11).font_semibold().text_color(p.warm).child("部分节点面板拉取失败"))
+          .child(div().text_size(11).font_semibold().text_color(p.warm).child(tr(lang, "partial_fetch_err")))
           .children(
             hostErrEntries.map(([hid, msg]) =>
               div()
@@ -1894,10 +2082,10 @@ export default class CohereHCMod extends View {
               .text_color(p.muted)
               .child(
                 !vm.online
-                  ? "协调端离线，请检查 cohere-hc coord serve。"
+                  ? tr(lang, "empty_offline")
                   : vm.panelCount === 0
-                    ? "暂无在线会话，点击右上角 + 在任意节点启动 Agent。"
-                    : "当前筛选条件下没有会话。"
+                    ? tr(lang, "empty_no_panels")
+                    : tr(lang, "empty_filtered_panels")
               )
           )
           .when(this.panelFilter !== "all" || Boolean(this.panelHostFilter), (box) =>
@@ -1905,7 +2093,7 @@ export default class CohereHCMod extends View {
               this.actionButton(
                 t,
                 "btn-reset-filters",
-                "显示全部会话",
+                tr(lang, "btn_show_all_panels"),
                 (_e, cx) => {
                   this.panelFilter = "all";
                   this.panelHostFilter = "";
@@ -1922,7 +2110,9 @@ export default class CohereHCMod extends View {
     for (const group of filteredGroups) {
       const isCollapsed = this.collapsedPanelGroups.has(group.id);
       const accentColor = this.statusColor(t, group.statusKey);
-      const groupTitle = GROUP_DISPLAY_TITLES[group.id] || group.label;
+      const groupTitle = GROUP_DISPLAY_TITLE_KEYS[group.id]
+        ? tr(lang, GROUP_DISPLAY_TITLE_KEYS[group.id])
+        : group.label;
 
       items.push(
         v_flex()
@@ -1972,7 +2162,7 @@ export default class CohereHCMod extends View {
                 .overflow_hidden()
                 .children(
                   group.panels.map((panel, idx) =>
-                    this.renderPanelRow(t, vm, panel, idx, liveMaps, userHome)
+                    this.renderPanelRow(t, vm, panel, idx, liveMaps, userHome, lang)
                   )
                 )
             )
@@ -1993,7 +2183,7 @@ export default class CohereHCMod extends View {
               .text_size(11)
               .font_semibold()
               .text_color(p.muted)
-              .child(`跨面板调用记录 · ${vm.panelCalls.length}`)
+              .child(tr(lang, "call_ledger_title", { count: vm.panelCalls.length }))
           )
           .child(
             v_flex()
@@ -2042,10 +2232,22 @@ export default class CohereHCMod extends View {
                     )
                     .child(div().text_size(11).text_color(p.muted).truncate().child(call.prompt || ""))
                     .when(Boolean(call.blocked_message), (el) =>
-                      el.child(div().text_size(10).text_color(p.coral).truncate().child(`阻塞: ${call.blocked_message}`))
+                      el.child(
+                        div()
+                          .text_size(10)
+                          .text_color(p.coral)
+                          .truncate()
+                          .child(tr(lang, "call_blocked_prefix", { msg: call.blocked_message }))
+                      )
                     )
                     .when(Boolean(call.reply_text), (el) =>
-                      el.child(div().text_size(10).text_color(p.emerald).truncate().child(`回传: ${call.reply_text.slice(0, 140)}`))
+                      el.child(
+                        div()
+                          .text_size(10)
+                          .text_color(p.emerald)
+                          .truncate()
+                          .child(tr(lang, "call_reply_prefix", { text: call.reply_text.slice(0, 140) }))
+                      )
                     )
                     .when(active, (el) =>
                       el.child(
@@ -2056,7 +2258,7 @@ export default class CohereHCMod extends View {
                             this.actionButton(
                               t,
                               `call-jump-${call.id}`,
-                              "跳转目标",
+                              tr(lang, "btn_jump_target"),
                               (_e, cx) => {
                                 cx.spawn(async (cx) => {
                                   await this.ctrl.focusPanel({ host_id: call.target_host_id, address: call.target_terminal }, "auto");
@@ -2070,7 +2272,7 @@ export default class CohereHCMod extends View {
                             this.actionButton(
                               t,
                               `call-cancel-${call.id}`,
-                              "取消",
+                              tr(lang, "btn_cancel"),
                               (_e, cx) => {
                                 cx.spawn(async (cx) => {
                                   await this.ctrl.cancelPanelCall(call.id, false);
@@ -2091,11 +2293,11 @@ export default class CohereHCMod extends View {
     return items;
   }
 
-  renderHostCard(t, vm, h, liveMaps, hostLiveMeta) {
+  renderHostCard(t, vm, h, liveMaps, hostLiveMeta, lang) {
     const p = this.palette(t);
     const kind = classifyHostKind(h);
-    const stats = summarizeHostActivity(h, vm.panels, vm.clusterStatus, hostLiveMeta);
-    const transportLabel = formatTransportLabel(h);
+    const stats = summarizeHostActivity(h, vm.panels, vm.clusterStatus, hostLiveMeta, lang);
+    const transportLabel = formatTransportLabel(h, lang);
     const effectiveMode = h.schedule_mode || (h.ephemeral ? "overflow" : "normal");
     const modeObj = SCHED_OPTIONS.find((o) => o.id === effectiveMode) || SCHED_OPTIONS[1];
     const shortId = (h.id || "").slice(0, 8);
@@ -2107,9 +2309,9 @@ export default class CohereHCMod extends View {
 
     const statusBadgeText = h.online
       ? stats.rttMs !== null
-        ? `在线 · ${stats.rttMs} ms · ${transportLabel}`
-        : `在线 · ${transportLabel}`
-      : `离线 · ${transportLabel}`;
+        ? tr(lang, "host_online_rtt", { rtt: stats.rttMs, transport: transportLabel })
+        : tr(lang, "host_online", { transport: transportLabel })
+      : tr(lang, "host_offline", { transport: transportLabel });
     const statusCol = h.online ? p.emerald : p.coral;
 
     return v_flex()
@@ -2128,12 +2330,12 @@ export default class CohereHCMod extends View {
         cx.notify();
       })
       .child(
-        // Upper atmospheric banner zone (Photo 3 style)
+        // Upper atmospheric banner zone (dark unchanged; light uses clean pastel wash)
         v_flex()
           .w_full()
           .p(10)
           .gap(10)
-          .bg(withAlpha(kind.bannerTint, "aa"))
+          .bg(p.isLight ? kind.lightBannerBg : withAlpha(kind.bannerTint, "aa"))
           .child(
             h_flex()
               .w_full()
@@ -2151,10 +2353,10 @@ export default class CohereHCMod extends View {
                       .gap(5)
                       .px(8)
                       .py(3)
-                      .rounded_full()
-                      .bg("#0F1419cc")
+                      .rounded(6)
+                      .bg(p.isLight ? "#FFFFFFe6" : "#0F1419cc")
                       .border_1()
-                      .border_color(withAlpha(statusCol, "44"))
+                      .border_color(withAlpha(statusCol, p.isLight ? "48" : "44"))
                       .child(div().w(6).h(6).rounded_full().flex_shrink_0().bg(statusCol))
                       .child(
                         div()
@@ -2169,19 +2371,19 @@ export default class CohereHCMod extends View {
                     h_flex()
                       .items_center()
                       .gap(4)
-                      .child(div().text_size(10).text_color(withAlpha(p.fg, "aa")).child("轻点查看节点详情与监控"))
+                      .child(div().text_size(10).text_color(withAlpha(p.fg, "aa")).child(tr(lang, "host_card_hint")))
                       .child(svg("mods/cohere-hc/icons/ic-chevron-right.svg").w(10).h(10).text_color(withAlpha(p.fg, "88")))
                   )
               )
               .child(
-                // Right dark mini-terminal telemetry widget (Photo 3 preview card)
+                // Right mini-terminal telemetry widget (dark unchanged; light uses frosted paper card)
                 v_flex()
                   .w(122)
                   .flex_shrink_0()
                   .p(7)
                   .gap(3)
                   .rounded(6)
-                  .bg("#0C0E12e6")
+                  .bg(p.isLight ? "#FFFFFFf2" : "#0C0E12e6")
                   .border_1()
                   .border_color(p.borderCard)
                   .child(
@@ -2195,21 +2397,29 @@ export default class CohereHCMod extends View {
                   .child(
                     div()
                       .text_size(10)
-                      .text_color("#9CA3AF")
+                      .text_color(p.isLight ? p.muted : "#9CA3AF")
                       .truncate()
                       .child(`$ panels ${stats.totalPanels}`)
                   )
                   .child(
                     div()
                       .text_size(10)
-                      .text_color(stats.workingCount > 0 ? "#FBBF24" : "#34D399")
+                      .text_color(
+                        p.isLight
+                          ? stats.workingCount > 0
+                            ? "#B45309"
+                            : "#059669"
+                          : stats.workingCount > 0
+                            ? "#FBBF24"
+                            : "#34D399"
+                      )
                       .truncate()
                       .child(`  ${stats.workingCount} run · ${stats.doneCount} done`)
                   )
                   .child(
                     div()
                       .text_size(10)
-                      .text_color("#CBD5E1")
+                      .text_color(p.isLight ? p.fg : "#CBD5E1")
                       .truncate()
                       .child(`$ slots  ${h.used_resources?.slots || 0}/${h.total_resources?.slots || 0}`)
                   )
@@ -2280,7 +2490,7 @@ export default class CohereHCMod extends View {
                   .border_color(p.borderCard)
                   .text_size(10)
                   .text_color(p.muted)
-                  .child(modeObj.short)
+                  .child(tr(lang, modeObj.shortKey))
               )
               .child(
                 div()
@@ -2289,16 +2499,16 @@ export default class CohereHCMod extends View {
                   .rounded(6)
                   .bg(h.ephemeral ? withAlpha(p.warm, "22") : p.raised)
                   .border_1()
-                  .border_color(h.ephemeral ? withAlpha(p.warm, "55") : withAlpha(p.border, "aa"))
+                  .border_color(h.ephemeral ? withAlpha(p.warm, "55") : p.borderCard)
                   .text_size(10)
                   .text_color(h.ephemeral ? p.warm : p.muted)
-                  .child(h.ephemeral ? "临时" : "常驻")
+                  .child(h.ephemeral ? tr(lang, "host_role_ephem") : tr(lang, "host_role_perm"))
               )
           )
       );
   }
 
-  renderGaugeBar(t, label, used, total, pct, color) {
+  renderGaugeBar(t, label, used, total, pct, color, lang) {
     const p = this.palette(t);
     return v_flex()
       .w_full()
@@ -2313,7 +2523,7 @@ export default class CohereHCMod extends View {
             div()
               .text_size(11)
               .text_color(p.muted)
-              .child(total > 0 ? `${used} / ${total} (${pct}%)` : "未配置")
+              .child(total > 0 ? `${used} / ${total} (${pct}%)` : tr(lang, "gauge_unconfigured"))
           )
       )
       .child(
@@ -2329,11 +2539,11 @@ export default class CohereHCMod extends View {
       );
   }
 
-  renderHostDetail(t, vm, h, hostLiveMeta) {
+  renderHostDetail(t, vm, h, hostLiveMeta, lang) {
     const p = this.palette(t);
     const kind = classifyHostKind(h);
-    const stats = summarizeHostActivity(h, vm.panels, vm.clusterStatus, hostLiveMeta);
-    const transportLabel = formatTransportLabel(h);
+    const stats = summarizeHostActivity(h, vm.panels, vm.clusterStatus, hostLiveMeta, lang);
+    const transportLabel = formatTransportLabel(h, lang);
     const effectiveMode = h.schedule_mode || (h.ephemeral ? "overflow" : "normal");
     const isRenaming = this.renamingHostId === h.id;
     const statusCol = h.online ? p.emerald : p.coral;
@@ -2368,7 +2578,7 @@ export default class CohereHCMod extends View {
               cx.notify();
             })
             .child(svg("mods/cohere-hc/icons/ic-chevron-left.svg").w(12).h(12).text_color(p.fg))
-            .child(div().text_size(11).font_medium().text_color(p.fg).child("返回主机列表"))
+            .child(div().text_size(11).font_medium().text_color(p.fg).child(tr(lang, "btn_host_back")))
         )
         .child(
           div()
@@ -2379,7 +2589,7 @@ export default class CohereHCMod extends View {
             .text_size(10)
             .font_medium()
             .text_color(h.ephemeral ? p.warm : p.muted)
-            .child(h.ephemeral ? "临时节点" : "常驻节点")
+            .child(h.ephemeral ? tr(lang, "host_role_ephem_full") : tr(lang, "host_role_perm_full"))
         )
     );
 
@@ -2419,9 +2629,9 @@ export default class CohereHCMod extends View {
                         .child(
                           h.online
                             ? stats.rttMs !== null
-                              ? `在线 · ${stats.rttMs} ms · ${transportLabel}`
-                              : `在线 · ${transportLabel}`
-                            : `离线 · ${transportLabel}`
+                              ? tr(lang, "host_online_rtt", { rtt: stats.rttMs, transport: transportLabel })
+                              : tr(lang, "host_online", { transport: transportLabel })
+                            : tr(lang, "host_offline", { transport: transportLabel })
                         )
                     )
                 )
@@ -2436,7 +2646,7 @@ export default class CohereHCMod extends View {
               this.actionButton(
                 t,
                 `hd-spawn-${h.id}`,
-                "新建",
+                tr(lang, "hd_new"),
                 (_e, cx) => {
                   this.spawnHostId = h.id;
                   this.showSpawnForm = true;
@@ -2450,7 +2660,7 @@ export default class CohereHCMod extends View {
               this.actionButton(
                 t,
                 `hd-panels-${h.id}`,
-                `会话 ${stats.totalPanels}`,
+                tr(lang, "hd_sessions", { count: stats.totalPanels }),
                 (_e, cx) => {
                   this.panelHostFilter = h.id;
                   this.panelFilter = "all";
@@ -2464,7 +2674,7 @@ export default class CohereHCMod extends View {
               this.actionButton(
                 t,
                 `hd-ephem-${h.id}`,
-                h.ephemeral ? "设常驻" : "设临时",
+                h.ephemeral ? tr(lang, "hd_set_perm") : tr(lang, "hd_set_ephem"),
                 (_e, cx) => {
                   const nextEphem = !h.ephemeral;
                   cx.spawn(async (cx) => {
@@ -2482,7 +2692,7 @@ export default class CohereHCMod extends View {
               this.actionButton(
                 t,
                 `hd-rename-${h.id}`,
-                isRenaming ? "收起" : "改名",
+                isRenaming ? tr(lang, "btn_collapse") : tr(lang, "act_rename"),
                 (_e, cx) => {
                   if (isRenaming) {
                     this.renameHostState.blur();
@@ -2521,7 +2731,7 @@ export default class CohereHCMod extends View {
                 this.actionButton(
                   t,
                   `host-rename-save-${h.id}`,
-                  "保存",
+                  tr(lang, "btn_save"),
                   (_e, cx) => {
                     const nextName = this.renameHostState.value().trim();
                     this.renameHostState.blur();
@@ -2538,7 +2748,7 @@ export default class CohereHCMod extends View {
                 this.actionButton(
                   t,
                   `host-rename-cancel-${h.id}`,
-                  "取消",
+                  tr(lang, "btn_cancel"),
                   (_e, cx) => {
                     this.renameHostState.blur();
                     this.renamingHostId = null;
@@ -2561,7 +2771,7 @@ export default class CohereHCMod extends View {
         .bg(p.surface)
         .border_1()
         .border_color(p.borderCard)
-        .child(div().text_size(11).font_semibold().text_color(p.muted).child("调度策略"))
+        .child(div().text_size(11).font_semibold().text_color(p.muted).child(tr(lang, "hd_sched_policy")))
         .child(
           h_flex()
             .w_full()
@@ -2601,7 +2811,7 @@ export default class CohereHCMod extends View {
                       })
                   )
                   .when(!vm.writesEnabled, (el) => el.opacity(0.45))
-                  .child(opt.label);
+                  .child(tr(lang, opt.labelKey));
               })
             )
         )
@@ -2622,7 +2832,7 @@ export default class CohereHCMod extends View {
             .w_full()
             .items_center()
             .justify_between()
-            .child(div().text_size(11).font_semibold().text_color(p.muted).child("Agent 会话分布"))
+            .child(div().text_size(11).font_semibold().text_color(p.muted).child(tr(lang, "hd_agent_breakdown")))
             .child(
               div()
                 .px(6)
@@ -2631,7 +2841,7 @@ export default class CohereHCMod extends View {
                 .bg(p.raised)
                 .text_size(10)
                 .text_color(p.fg)
-                .child(`${stats.totalPanels} 个活跃`)
+                .child(tr(lang, "hd_active_count", { count: stats.totalPanels }))
             )
         )
         .child(
@@ -2656,7 +2866,7 @@ export default class CohereHCMod extends View {
                               .child(div().w(7).h(7).rounded_full().bg(b.accent))
                               .child(div().text_size(11).font_medium().text_color(p.fg).child(b.label))
                           )
-                          .child(div().text_size(11).text_color(p.muted).child(`${b.count} 会话 · ${b.pct}%`))
+                          .child(div().text_size(11).text_color(p.muted).child(`${b.count} · ${b.pct}%`))
                       )
                       .child(
                         div()
@@ -2669,7 +2879,7 @@ export default class CohereHCMod extends View {
                       )
                   )
                 )
-            : div().text_size(11).text_color(p.dim).child("该节点暂无活跃会话。")
+            : div().text_size(11).text_color(p.dim).child(tr(lang, "hd_no_active_sessions"))
         )
     );
 
@@ -2690,25 +2900,31 @@ export default class CohereHCMod extends View {
             .w_full()
             .items_center()
             .justify_between()
-            .child(div().text_size(11).font_semibold().text_color(p.muted).child("节点资源与连接监控"))
-            .child(div().text_size(10).text_color(p.dim).child(`运行 ${stats.workingCount} · 待处理 ${stats.blockedCount}`))
+            .child(div().text_size(11).font_semibold().text_color(p.muted).child(tr(lang, "hd_telemetry")))
+            .child(
+              div()
+                .text_size(10)
+                .text_color(p.dim)
+                .child(tr(lang, "hd_telemetry_summary", { run: stats.workingCount, blocked: stats.blockedCount }))
+            )
         )
-        .child(this.renderGaugeBar(t, "执行槽位 Slots", usd.slots || 0, tot.slots || 0, stats.slotPct, p.warm))
+        .child(this.renderGaugeBar(t, tr(lang, "gauge_slots"), usd.slots || 0, tot.slots || 0, stats.slotPct, p.warm, lang))
         .when(Boolean(tot.cpu > 0), (el) =>
-          el.child(this.renderGaugeBar(t, "CPU 核心", usd.cpu || 0, tot.cpu || 0, stats.cpuPct, p.sky))
+          el.child(this.renderGaugeBar(t, tr(lang, "gauge_cpu"), usd.cpu || 0, tot.cpu || 0, stats.cpuPct, p.sky, lang))
         )
         .when(Boolean(tot.gpu > 0), (el) =>
-          el.child(this.renderGaugeBar(t, "GPU 卡数", usd.gpu || 0, tot.gpu || 0, stats.gpuPct, p.emerald))
+          el.child(this.renderGaugeBar(t, tr(lang, "gauge_gpu"), usd.gpu || 0, tot.gpu || 0, stats.gpuPct, p.emerald, lang))
         )
         .when(Boolean(tot.memory_mb > 0), (el) =>
           el.child(
             this.renderGaugeBar(
               t,
-              "内存 (MB)",
+              tr(lang, "gauge_mem"),
               usd.memory_mb || 0,
               tot.memory_mb || 0,
               stats.memPct,
-              "#A78BFA"
+              "#A78BFA",
+              lang
             )
           )
         )
@@ -2728,7 +2944,7 @@ export default class CohereHCMod extends View {
                     .flex_1()
                     .min_w_0()
                     .gap(1)
-                    .child(div().text_size(10).text_color(p.dim).child("连接通道"))
+                    .child(div().text_size(10).text_color(p.dim).child(tr(lang, "meta_transport")))
                     .child(div().text_size(11).font_medium().text_color(p.fg).truncate().child(transportLabel))
                 )
                 .child(
@@ -2736,7 +2952,7 @@ export default class CohereHCMod extends View {
                     .flex_1()
                     .min_w_0()
                     .gap(1)
-                    .child(div().text_size(10).text_color(p.dim).child("Core ID"))
+                    .child(div().text_size(10).text_color(p.dim).child(tr(lang, "meta_core_id")))
                     .child(div().text_size(11).font_medium().text_color(p.fg).truncate().child((h.id || "").slice(0, 12)))
                 )
             )
@@ -2749,7 +2965,7 @@ export default class CohereHCMod extends View {
                     .flex_1()
                     .min_w_0()
                     .gap(1)
-                    .child(div().text_size(10).text_color(p.dim).child("HC 版本"))
+                    .child(div().text_size(10).text_color(p.dim).child(tr(lang, "meta_hc_version")))
                     .child(div().text_size(11).font_medium().text_color(p.fg).truncate().child(h.hc_version || "—"))
                 )
                 .child(
@@ -2757,7 +2973,7 @@ export default class CohereHCMod extends View {
                     .flex_1()
                     .min_w_0()
                     .gap(1)
-                    .child(div().text_size(10).text_color(p.dim).child("测量 RTT"))
+                    .child(div().text_size(10).text_color(p.dim).child(tr(lang, "meta_rtt")))
                     .child(
                       div()
                         .text_size(11)
@@ -2773,7 +2989,7 @@ export default class CohereHCMod extends View {
     return items;
   }
 
-  renderHostsTab(t, vm) {
+  renderHostsTab(t, vm, lang) {
     const p = this.palette(t);
     const liveMaps = this.buildLiveMetaMaps();
     const hostLiveMeta = this.buildHostLiveMetaMap(vm.panels, liveMaps);
@@ -2782,7 +2998,7 @@ export default class CohereHCMod extends View {
     if (this.selectedHostId) {
       const target = (vm.hosts || []).find((h) => h.id === this.selectedHostId);
       if (target) {
-        return this.renderHostDetail(t, vm, target, hostLiveMeta);
+        return this.renderHostDetail(t, vm, target, hostLiveMeta, lang);
       }
       this.selectedHostId = null;
     }
@@ -2808,26 +3024,26 @@ export default class CohereHCMod extends View {
         .gap(6)
         .flex_wrap()
         .child(
-          this.filterPill(t, "hf-all", `全部 ${allHosts.length}`, this.hostFilter === "all", (_e, cx) => {
+          this.filterPill(t, "hf-all", tr(lang, "filter_all", { count: allHosts.length }), this.hostFilter === "all", (_e, cx) => {
             this.hostFilter = "all";
             cx.notify();
           })
         )
         .child(
-          this.filterPill(t, "hf-online", `在线 ${onlineCount}`, this.hostFilter === "online", (_e, cx) => {
+          this.filterPill(t, "hf-online", tr(lang, "filter_online", { count: onlineCount }), this.hostFilter === "online", (_e, cx) => {
             this.hostFilter = "online";
             cx.notify();
           }, p.emerald)
         )
         .child(
-          this.filterPill(t, "hf-perm", `常驻 ${permCount}`, this.hostFilter === "permanent", (_e, cx) => {
+          this.filterPill(t, "hf-perm", tr(lang, "filter_permanent", { count: permCount }), this.hostFilter === "permanent", (_e, cx) => {
             this.hostFilter = "permanent";
             cx.notify();
           })
         )
         .when(ephemCount > 0 || this.hostFilter === "ephemeral", (row) =>
           row.child(
-            this.filterPill(t, "hf-ephem", `临时 ${ephemCount}`, this.hostFilter === "ephemeral", (_e, cx) => {
+            this.filterPill(t, "hf-ephem", tr(lang, "filter_ephemeral", { count: ephemCount }), this.hostFilter === "ephemeral", (_e, cx) => {
               this.hostFilter = "ephemeral";
               cx.notify();
             }, p.warm)
@@ -2856,15 +3072,15 @@ export default class CohereHCMod extends View {
                   .flex_1()
                   .min_w_0()
                   .gap(2)
-                  .child(div().text_size(12).font_semibold().text_color(p.fg).child("本机尚未接入协调网络"))
-                  .child(div().text_size(11).text_color(p.muted).child("免开 sshd 反向桥接，开机自动上线、合盖离线"))
+                  .child(div().text_size(12).font_semibold().text_color(p.fg).child(tr(lang, "local_onboard_title")))
+                  .child(div().text_size(11).text_color(p.muted).child(tr(lang, "local_onboard_desc")))
               )
           )
           .child(
             this.actionButton(
               t,
               "btn-connect-local-worker",
-              "一键接入本机 Agent",
+              tr(lang, "btn_connect_local"),
               (_e, cx) => {
                 cx.spawn(async (cx) => {
                   await this.ctrl.connectLocalWorker({
@@ -2893,19 +3109,19 @@ export default class CohereHCMod extends View {
           .border_color(p.borderCard)
           .text_size(12)
           .text_color(p.muted)
-          .child(allHosts.length === 0 ? "暂无已注册主机节点。" : "当前筛选条件下没有匹配主机。")
+          .child(allHosts.length === 0 ? tr(lang, "empty_no_hosts") : tr(lang, "empty_filtered_hosts"))
       );
       return items;
     }
 
     for (const h of filteredHosts) {
-      items.push(this.renderHostCard(t, vm, h, liveMaps, hostLiveMeta));
+      items.push(this.renderHostCard(t, vm, h, liveMaps, hostLiveMeta, lang));
     }
 
     return items;
   }
 
-  renderInboxTab(t, vm) {
+  renderInboxTab(t, vm, lang) {
     const p = this.palette(t);
     if (vm.cards.length === 0) {
       return [
@@ -2919,8 +3135,8 @@ export default class CohereHCMod extends View {
           .border_1()
           .border_color(p.borderCard)
           .child(svg("mods/cohere-hc/icons/ic-check.svg").w(20).h(20).text_color(p.emerald))
-          .child(div().text_size(12).font_semibold().text_color(p.fg).child("收件箱已清空"))
-          .child(div().text_size(11).text_color(p.muted).child("当前没有待审批任务或阻塞提醒。")),
+          .child(div().text_size(12).font_semibold().text_color(p.fg).child(tr(lang, "inbox_empty_title")))
+          .child(div().text_size(11).text_color(p.muted).child(tr(lang, "inbox_empty_desc"))),
       ];
     }
     return vm.cards.map((card) => {
@@ -2980,7 +3196,7 @@ export default class CohereHCMod extends View {
     });
   }
 
-  renderTasksAndArtifactsTab(t, vm) {
+  renderTasksAndArtifactsTab(t, vm, lang) {
     const p = this.palette(t);
     const showingArtifacts = vm.activeTab === "artifacts" || this.tasksSubTab === "artifacts";
     const items = [];
@@ -3014,7 +3230,7 @@ export default class CohereHCMod extends View {
               this.ctrl.setActiveTab("tasks");
               cx.notify();
             })
-            .child(`调度任务 · ${vm.tasks.length}`)
+            .child(tr(lang, "subtab_tasks", { count: vm.tasks.length }))
         )
         .child(
           div()
@@ -3035,7 +3251,7 @@ export default class CohereHCMod extends View {
               this.ctrl.setActiveTab("tasks");
               cx.notify();
             })
-            .child(`验证产物 · ${vm.artifacts.length}`)
+            .child(tr(lang, "subtab_artifacts", { count: vm.artifacts.length }))
         )
     );
 
@@ -3051,7 +3267,7 @@ export default class CohereHCMod extends View {
             .border_color(p.borderCard)
             .text_size(12)
             .text_color(p.muted)
-            .child("暂无已验证产物。")
+            .child(tr(lang, "empty_no_artifacts"))
         );
         return items;
       }
@@ -3077,7 +3293,13 @@ export default class CohereHCMod extends View {
                     .text_size(10)
                     .text_color(p.muted)
                     .truncate()
-                    .child(`${formatBytes(a.size_bytes)} · sha256:${(a.sha256 || "").slice(0, 12)} · ${a.is_effective ? "已生效" : "待审"}`)
+                    .child(
+                      tr(lang, "artifact_meta", {
+                        size: formatBytes(a.size_bytes),
+                        sha: (a.sha256 || "").slice(0, 12),
+                        state: tr(lang, a.is_effective ? "artifact_effective" : "artifact_pending"),
+                      })
+                    )
                 )
             )
           )
@@ -3096,7 +3318,7 @@ export default class CohereHCMod extends View {
           .border_color(p.borderCard)
           .text_size(12)
           .text_color(p.muted)
-          .child("暂无调度任务。")
+          .child(tr(lang, "empty_no_tasks"))
       );
       return items;
     }
@@ -3149,12 +3371,123 @@ export default class CohereHCMod extends View {
     return items;
   }
 
+  renderLanguagePickerDialog(t) {
+    const p = this.palette(t);
+    const pr = props();
+    const pref = this.getLangPref();
+    const detected = this.getDetectedSysLang();
+    const uiLang = this.currentLang();
+    const detectedLabel = tr(uiLang, detected === "zh" ? "lang_name_zh" : "lang_name_en");
+    const options = [
+      { id: "system", title: tr(uiLang, "lang_opt_system"), desc: tr(uiLang, "lang_opt_system_desc", { detected: detectedLabel }) },
+      { id: "zh", title: tr(uiLang, "lang_opt_zh"), desc: tr(uiLang, "lang_opt_zh_desc") },
+      { id: "en", title: tr(uiLang, "lang_opt_en"), desc: tr(uiLang, "lang_opt_en_desc") },
+    ];
+
+    return v_flex()
+      .id("cohere-hc-lang-dialog")
+      .w_full()
+      .p(14)
+      .gap(10)
+      .rounded(8)
+      .bg(p.surface)
+      .text_color(p.fg)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w_0()
+              .gap(2)
+              .child(div().text_size(14).font_semibold().text_color(p.fg).child(tr(uiLang, "lang_dialog_title")))
+              .child(div().text_size(11).text_color(p.muted).child(tr(uiLang, "lang_dialog_subtitle")))
+          )
+          .child(
+            this.iconButton(t, "btn-lang-close", "ic-close.svg", () => {
+              if (pr?.overlay) closeOverlay(pr.overlay);
+            })
+          )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .rounded(7)
+          .bg(p.canvas)
+          .border_1()
+          .border_color(p.borderCard)
+          .overflow_hidden()
+          .children(
+            options.map((opt, idx) => {
+              const selected = pref === opt.id;
+              return h_flex()
+                .id(`lang-opt-${opt.id}`)
+                .w_full()
+                .px(11)
+                .py(9)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .when(idx > 0, (el) => el.border_t_1().border_color(p.borderHairline))
+                .when(selected, (el) => el.bg(withAlpha(p.warm, "16")))
+                .cursor_pointer()
+                .hover((s) => s.bg(selected ? withAlpha(p.warm, "22") : p.hover))
+                .on_click(() => {
+                  setShared(SHARED_LANG_PREF_KEY, opt.id);
+                  const nextEffective = resolveEffectiveLang({
+                    pref: opt.id,
+                    systemLang: detected,
+                    intlLocale: detectRuntimeIntlLocale(),
+                  });
+                  run("cohere-hc.sync_language");
+                  const chosenLabel =
+                    opt.id === "system"
+                      ? `${tr(nextEffective, "lang_opt_system")} (${tr(nextEffective, nextEffective === "zh" ? "lang_name_zh" : "lang_name_en")})`
+                      : opt.title;
+                  notify({
+                    title: tr(nextEffective, "lang_toast_updated", { label: chosenLabel }),
+                    level: "info",
+                    timeout: 2500,
+                  });
+                  if (pr?.overlay) closeOverlay(pr.overlay);
+                })
+                .child(
+                  v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(2)
+                    .child(
+                      div()
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(selected ? p.warm : p.fg)
+                        .child(opt.title)
+                    )
+                    .child(div().text_size(10).text_color(p.muted).child(opt.desc))
+                )
+                .when(selected, (row) =>
+                  row.child(svg("mods/cohere-hc/icons/ic-check.svg").w(14).h(14).flex_shrink_0().text_color(p.warm))
+                );
+            })
+          )
+      );
+  }
+
   render(cx) {
+    const t = theme();
+    if (this.isLanguageDialog || props()?.view === "language_picker") {
+      return this.renderLanguagePickerDialog(t);
+    }
+
     if (!checking() && !this.pollTask && herdrWindow()?.visible !== false) {
       this.startPolling(cx);
     }
 
-    const t = theme();
+    const lang = this.currentLang();
+    this.ctrl.setLang(lang);
+
     const p = this.palette(t);
     const vm = this.ctrl.getViewModel();
     const notice = this.renderNotice(t, vm);
@@ -3162,17 +3495,17 @@ export default class CohereHCMod extends View {
     let bodyItems;
     switch (vm.activeTab) {
       case "inbox":
-        bodyItems = this.renderInboxTab(t, vm);
+        bodyItems = this.renderInboxTab(t, vm, lang);
         break;
       case "tasks":
       case "artifacts":
-        bodyItems = this.renderTasksAndArtifactsTab(t, vm);
+        bodyItems = this.renderTasksAndArtifactsTab(t, vm, lang);
         break;
       case "hosts":
-        bodyItems = this.renderHostsTab(t, vm);
+        bodyItems = this.renderHostsTab(t, vm, lang);
         break;
       default:
-        bodyItems = this.renderPanelsTab(t, vm);
+        bodyItems = this.renderPanelsTab(t, vm, lang);
         break;
     }
 
@@ -3182,7 +3515,7 @@ export default class CohereHCMod extends View {
       .size_full()
       .bg(p.canvas)
       .text_color(p.fg)
-      .child(this.renderHeader(t, vm))
+      .child(this.renderHeader(t, vm, lang))
       .when(Boolean(notice), (el) => el.child(notice))
       .child(
         v_flex()

@@ -5,6 +5,7 @@
 import { CohereClient } from "./client.js";
 import { buildApprovalCards } from "./cards.js";
 import { navigateToAttempt, navigateToPanel } from "./nav.js";
+import { tr } from "./i18n.js";
 
 export const TABS = ["panels", "inbox", "tasks", "hosts", "artifacts"];
 
@@ -77,6 +78,7 @@ export function createModController(env = {}) {
   const client = new CohereClient(env.exec);
 
   const state = {
+    lang: env.lang === "en" ? "en" : "zh",
     activeTab: env.initialTab && TABS.includes(env.initialTab) ? env.initialTab : "panels",
     spaceProjectFilter: "", // Optional filter updated by Herdr Space switch; never hides global inbox count
     hostBindings: { ...(env.hostBindings || {}) },
@@ -137,15 +139,21 @@ export function createModController(env = {}) {
     state.localCoreId = hostId || "";
   }
 
+  function setLang(lang) {
+    if (lang === "zh" || lang === "en") {
+      state.lang = lang;
+    }
+  }
+
   async function configureHost(hostId, patch = {}) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("host.configure", { host_id: hostId, ...patch });
     if (res.ok) {
-      setNotice("success", `已更新主机配置 (${hostId.slice(0, 8)})`);
+      setNotice("success", tr(state.lang, "notice_host_updated", { id: hostId.slice(0, 8) }));
       await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "更新主机配置失败");
+      setNotice("error", res.error || tr(state.lang, "notice_host_update_failed"));
     }
     return res;
   }
@@ -153,7 +161,7 @@ export function createModController(env = {}) {
   async function connectLocalWorker(opts = {}) {
     if (isChecking) return { ok: true, checking: true };
     if (typeof env.hc !== "function") {
-      setNotice("error", "当前环境不可调用 hc，请在终端运行 cohere-hc worker");
+      setNotice("error", tr(state.lang, "notice_hc_unavailable"));
       return { ok: false, error: "hc unavailable" };
     }
     try {
@@ -184,31 +192,31 @@ export function createModController(env = {}) {
         ]);
         if (res && typeof res === "object" && typeof res.code === "number" && res.code !== 0) {
           const msg = (res.stderr || res.stdout || `exit ${res.code}`).trim();
-          setNotice("error", `启动本机 worker 失败: ${msg}`);
+          setNotice("error", tr(state.lang, "notice_worker_start_failed", { msg }));
           return { ok: false, error: msg };
         }
       }
-      setNotice("success", alreadyRunning ? "本机 worker 已在运行，正在刷新..." : "已启动本机 reverse_hc worker，正在同步...");
+      setNotice("success", tr(state.lang, alreadyRunning ? "notice_worker_running" : "notice_worker_started"));
       const sleepFn = typeof opts?.sleep === "function" ? opts.sleep : null;
       if (sleepFn) {
         for (let i = 0; i < 5; i++) {
           await sleepFn(400);
           const vm = await refresh();
           if (vm.localHostOnline) {
-            setNotice("success", "本机 Agent 已接入协调网络");
+            setNotice("success", tr(state.lang, "notice_worker_connected"));
             break;
           }
         }
       } else {
         const vm = await refresh();
         if (vm.localHostOnline) {
-          setNotice("success", "本机 Agent 已接入协调网络");
+          setNotice("success", tr(state.lang, "notice_worker_connected"));
         }
       }
       return { ok: true, alreadyRunning };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setNotice("error", `接入本机 Agent 失败: ${msg}`);
+      setNotice("error", tr(state.lang, "notice_worker_connect_failed", { msg }));
       return { ok: false, error: msg };
     }
   }
@@ -234,7 +242,7 @@ export function createModController(env = {}) {
     if (isChecking) return { ok: true, checking: true };
     const trimmed = String(name || "").trim();
     if (!trimmed) {
-      setNotice("error", "主机名称不能为空");
+      setNotice("error", tr(state.lang, "notice_host_name_empty"));
       return { ok: false, error: "host name is required" };
     }
     const res = await client.sendAction("host.configure", { host_id: hostId, name: trimmed });
@@ -242,11 +250,11 @@ export function createModController(env = {}) {
       if (state.selectedSource && state.selectedSource.host_id === hostId) {
         state.selectedSource = { ...state.selectedSource, host_name: trimmed };
       }
-      setNotice("success", `主机已改名为 ${trimmed}（已持久化绑定 core.id）`);
+      setNotice("success", tr(state.lang, "notice_host_renamed", { name: trimmed }));
       await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "修改主机名称失败");
+      setNotice("error", res.error || tr(state.lang, "notice_host_rename_failed"));
     }
     return res;
   }
@@ -263,10 +271,15 @@ export function createModController(env = {}) {
       ) {
         state.selectedSource = { ...state.selectedSource, name: trimmed };
       }
-      setNotice("success", trimmed ? `面板 ${terminal} 已改名为 ${trimmed}` : `面板 ${terminal} 已恢复默认名称`);
+      setNotice(
+        "success",
+        trimmed
+          ? tr(state.lang, "notice_panel_renamed", { terminal, name: trimmed })
+          : tr(state.lang, "notice_panel_name_reset", { terminal })
+      );
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "修改面板名称失败");
+      setNotice("error", res.error || tr(state.lang, "notice_panel_rename_failed"));
     }
     return res;
   }
@@ -275,10 +288,16 @@ export function createModController(env = {}) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("panel.spawn", req);
     if (res.ok) {
-      setNotice("success", `Spawned panel ${res.response?.result?.address || ""} on ${res.response?.result?.host_name || req.host_id || "default"}`);
+      setNotice(
+        "success",
+        tr(state.lang, "notice_panel_spawned", {
+          addr: res.response?.result?.address || "",
+          host: res.response?.result?.host_name || req.host_id || "default",
+        })
+      );
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "Failed to spawn panel");
+      setNotice("error", res.error || tr(state.lang, "notice_panel_spawn_failed"));
     }
     return res;
   }
@@ -295,7 +314,7 @@ export function createModController(env = {}) {
         fetchedAt: new Date().toISOString(),
       };
     } else {
-      setNotice("error", res.error || "Failed to read panel");
+      setNotice("error", res.error || tr(state.lang, "notice_panel_read_failed"));
     }
     return res;
   }
@@ -304,10 +323,10 @@ export function createModController(env = {}) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("panel.send", req);
     if (res.ok) {
-      setNotice("success", `Sent message to ${req.terminal}`);
+      setNotice("success", tr(state.lang, "notice_panel_sent", { terminal: req.terminal }));
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "Failed to send message");
+      setNotice("error", res.error || tr(state.lang, "notice_panel_send_failed"));
     }
     return res;
   }
@@ -316,10 +335,10 @@ export function createModController(env = {}) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("panel.handoff", req);
     if (res.ok) {
-      setNotice("success", `Handed off context ${req.source_terminal} -> ${req.target_terminal}`);
+      setNotice("success", tr(state.lang, "notice_panel_handoff_ok", { src: req.source_terminal, dst: req.target_terminal }));
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "Handoff failed");
+      setNotice("error", res.error || tr(state.lang, "notice_panel_handoff_failed"));
     }
     return res;
   }
@@ -331,14 +350,15 @@ export function createModController(env = {}) {
       const created = res.response?.result || {};
       setNotice(
         "success",
-        req.auto_reply
-          ? `Dispatched call ${created.id || ""} -> ${created.target_terminal || req.target_terminal} (auto-reply active)`
-          : `Dispatched call ${created.id || ""} -> ${created.target_terminal || req.target_terminal}`
+        tr(state.lang, req.auto_reply ? "notice_panel_call_auto" : "notice_panel_call_ok", {
+          id: created.id || "",
+          target: created.target_terminal || req.target_terminal,
+        })
       );
       await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "Panel call failed");
+      setNotice("error", res.error || tr(state.lang, "notice_panel_call_failed"));
     }
     return res;
   }
@@ -347,11 +367,11 @@ export function createModController(env = {}) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("panel.call_cancel", { call_id: callId, kill_target: killTarget });
     if (res.ok) {
-      setNotice("info", `Canceled call ${callId}`);
+      setNotice("info", tr(state.lang, "notice_call_canceled", { id: callId }));
       await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "Cancel call failed");
+      setNotice("error", res.error || tr(state.lang, "notice_call_cancel_failed"));
     }
     return res;
   }
@@ -360,10 +380,10 @@ export function createModController(env = {}) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("panel.interrupt", { host_id: hostId, terminal });
     if (res.ok) {
-      setNotice("info", `Interrupted ${terminal}`);
+      setNotice("info", tr(state.lang, "notice_panel_interrupted", { terminal }));
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "Interrupt failed");
+      setNotice("error", res.error || tr(state.lang, "notice_panel_interrupt_failed"));
     }
     return res;
   }
@@ -372,11 +392,11 @@ export function createModController(env = {}) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("panel.kill", { host_id: hostId, terminal });
     if (res.ok) {
-      setNotice("info", `Terminated ${terminal}`);
+      setNotice("info", tr(state.lang, "notice_panel_killed", { terminal }));
       delete state.panelPreviews[panelKey(hostId, terminal)];
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "Kill failed");
+      setNotice("error", res.error || tr(state.lang, "notice_panel_kill_failed"));
     }
     return res;
   }
@@ -432,11 +452,11 @@ export function createModController(env = {}) {
       }
     }
     if (res.ok) {
-      setNotice("success", `Action ${actionDef.action} succeeded`);
+      setNotice("success", tr(state.lang, "notice_action_ok", { action: actionDef.action }));
       await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
       await client.fetchPanels("", false);
     } else {
-      setNotice("error", res.error || "Action failed");
+      setNotice("error", res.error || tr(state.lang, "notice_action_failed"));
     }
     return res;
   }
@@ -445,7 +465,7 @@ export function createModController(env = {}) {
     const snap = client.snapshot;
     const hasQuorum = client.hasQuorum();
     const writesEnabled = client.online && hasQuorum;
-    const cards = buildApprovalCards(snap, writesEnabled);
+    const cards = buildApprovalCards(snap, writesEnabled, state.lang);
     const filteredTasks = state.spaceProjectFilter
       ? snap.tasks.filter((t) => t.project_id === state.spaceProjectFilter)
       : snap.tasks;
@@ -513,6 +533,7 @@ export function createModController(env = {}) {
     setActiveTab,
     bindHostAlias,
     setLocalCoreId,
+    setLang,
     configureHost,
     connectLocalWorker,
     setSourcePanel,

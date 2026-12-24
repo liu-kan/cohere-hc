@@ -2,9 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createModController, groupPanelsByAttention } from "../controller.js";
 import { navigateToAttempt, navigateToPanel } from "../nav.js";
+import { buildApprovalCards } from "../cards.js";
+import {
+  parseAppleLanguagesFirst,
+  normalizeLocaleToLang,
+  resolveEffectiveLang,
+  tr,
+} from "../i18n.js";
 import {
   withAlpha,
   resolveThemeBorders,
+  isLightHexColor,
+  isLightTheme,
+  shouldShowAppSettingsButton,
   hostDotColor,
   classifyAgentBrand,
   classifyHostKind,
@@ -632,4 +642,98 @@ test("controller filters out leaked cross-machine mirror panels on non-hc_machin
     ["nodeb/t3", "t1"]
   );
   assert.equal(vm.panelCount, 2);
+});
+
+test("isLightTheme and shouldShowAppSettingsButton handle dark/light themes and exclusive layouts", () => {
+  assert.equal(isLightHexColor("#1F2126"), false);
+  assert.equal(isLightHexColor("#E5B48C"), true);
+  assert.equal(isLightHexColor("#FFFFFF"), true);
+  assert.equal(isLightTheme({ surface: "#1F2126", canvas: "#16181C" }), false);
+  assert.equal(isLightTheme({ surface: "#FFFFFF", canvas: "#F5F5F4" }), true);
+
+  const cohereLayout = {
+    type: "row",
+    children: [
+      { id: "cohere-hc", content: { mod: "cohere-hc" } },
+      { id: "work", type: "column", children: [{ content: { mod: "tabs" } }] },
+    ],
+  };
+  const mainLayout = {
+    type: "row",
+    children: [
+      { id: "side", content: { mod: "sheet-side" } },
+      { id: "cohere-hc", content: { mod: "cohere-hc" } },
+    ],
+  };
+  const customOnlyCohere = {
+    type: "row",
+    children: [
+      { id: "cohere-hc", content: { mod: "cohere-hc" } },
+      { id: "tabs", content: { mod: "tabs" } },
+    ],
+  };
+
+  assert.equal(shouldShowAppSettingsButton("cohere-hc", cohereLayout, {}), true);
+  assert.equal(shouldShowAppSettingsButton("my-cohere", { cloned_from: { name: "cohere-hc" } }, {}), true);
+  assert.equal(shouldShowAppSettingsButton("main", mainLayout, {}), false);
+  assert.equal(shouldShowAppSettingsButton("cohere-hc", cohereLayout, { overlay: "ov1" }), false);
+  assert.equal(shouldShowAppSettingsButton("cohere-hc", cohereLayout, { pane: "p1" }), false);
+  assert.equal(shouldShowAppSettingsButton("custom", mainLayout, {}), false);
+  assert.equal(shouldShowAppSettingsButton("custom", customOnlyCohere, {}), true);
+
+  assert.equal(classifyHostKind({ name: "liuks-macbook-pro", ephemeral: true, transport_mode: "reverse_hc" }).lightBannerBg, "#EEF2FF");
+  assert.equal(classifyHostKind({ name: "gpu.pve", total_resources: { gpu: 2 } }).lightBannerBg, "#ECFDF5");
+  assert.equal(classifyHostKind({ name: "hz1" }).lightBannerBg, "#FFF7ED");
+});
+
+test("i18n detects system locale accurately, supports explicit override, and localizes UI helpers and cards", () => {
+  // Primary macOS AppleLanguages parsing (never false-matches secondary language!)
+  assert.equal(parseAppleLanguagesFirst('(\n    "en-US",\n    "zh-Hans-US"\n)'), "en-US");
+  assert.equal(parseAppleLanguagesFirst('(\n    "zh-Hans-CN",\n    "en-US"\n)'), "zh-Hans-CN");
+  assert.equal(parseAppleLanguagesFirst(""), "");
+
+  // Locale normalization
+  assert.equal(normalizeLocaleToLang("zh_CN.UTF-8"), "zh");
+  assert.equal(normalizeLocaleToLang("zh-Hant-TW"), "zh");
+  assert.equal(normalizeLocaleToLang("en_US.UTF-8"), "en");
+  assert.equal(normalizeLocaleToLang("en-CN"), "en");
+  assert.equal(normalizeLocaleToLang("ja-JP"), "en");
+  assert.equal(normalizeLocaleToLang("C"), null);
+  assert.equal(normalizeLocaleToLang("C.UTF-8"), null);
+  assert.equal(normalizeLocaleToLang("POSIX"), null);
+  assert.equal(normalizeLocaleToLang(""), null);
+
+  // Override precedence
+  assert.equal(resolveEffectiveLang({ pref: "system", systemLang: "zh-Hans-CN", intlLocale: "en-US" }), "zh");
+  assert.equal(resolveEffectiveLang({ pref: "system", systemLang: "en-US", intlLocale: "zh-CN" }), "en");
+  assert.equal(resolveEffectiveLang({ pref: "system", systemLang: "C", intlLocale: "zh-CN" }), "zh");
+  assert.equal(resolveEffectiveLang({ pref: "en", systemLang: "zh-Hans-CN" }), "en");
+  assert.equal(resolveEffectiveLang({ pref: "zh", systemLang: "en-US" }), "zh");
+
+  // English vs Chinese helpers
+  assert.equal(formatStatusLabel({ state: "live", osc_state: "working" }, "en"), "Working");
+  assert.equal(formatStatusLabel({ state: "live", osc_state: "blocked" }, "en"), "Blocked");
+  assert.equal(formatStatusLabel({ state: "live", osc_state: "done" }, "en"), "Done");
+  assert.equal(formatTransportLabel({ transport_mode: "reverse_hc" }, "en"), "Reverse Bridge");
+  assert.equal(formatTransportLabel({ transport_mode: "ssh_hc", ssh_port: 22007 }, "en"), "SSH :22007");
+  assert.equal(formatTransportLabel({ transport_mode: "local_hc" }, "en"), "Local Core");
+  assert.equal(formatClusterPill({ online: false }, "en").text, "Offline");
+  assert.equal(formatClusterPill({ online: true, hasQuorum: false }, "en").text, "No Quorum · Read-Only");
+  assert.equal(
+    formatClusterPill(
+      { online: true, hasQuorum: true, clusterStatus: { mode: "cluster", leader_id: "b1", peers: [{}, {}, {}] } },
+      "en"
+    ).text,
+    "Leader b1 · 3 peers"
+  );
+  assert.equal(tr("en", "tab_panels"), "Sessions");
+  assert.equal(tr("zh", "tab_panels"), "会话");
+
+  // Approval cards localized in both zh & en
+  const zhCards = buildApprovalCards(SAMPLE_SNAPSHOT, true, "zh");
+  const enCards = buildApprovalCards(SAMPLE_SNAPSHOT, true, "en");
+  assert.match(zhCards.find((c) => c.category === "plan_approval").title, /审批计划/);
+  assert.match(enCards.find((c) => c.category === "plan_approval").title, /Approve Plan/);
+  assert.equal(zhCards.find((c) => c.category === "question").actions[0].label, "跳转到终端");
+  assert.equal(enCards.find((c) => c.category === "question").actions[0].label, "Jump to Terminal (Focus/Peek)");
 });
