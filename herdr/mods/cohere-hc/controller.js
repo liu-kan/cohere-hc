@@ -150,7 +150,7 @@ export function createModController(env = {}) {
     return res;
   }
 
-  async function connectLocalWorker() {
+  async function connectLocalWorker(opts = {}) {
     if (isChecking) return { ok: true, checking: true };
     if (typeof env.hc !== "function") {
       setNotice("error", "当前环境不可调用 hc，请在终端运行 cohere-hc worker");
@@ -189,12 +189,20 @@ export function createModController(env = {}) {
         }
       }
       setNotice("success", alreadyRunning ? "本机 worker 已在运行，正在刷新..." : "已启动本机 reverse_hc worker，正在同步...");
-      for (let i = 0; i < 5; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+      const sleepFn = typeof opts?.sleep === "function" ? opts.sleep : null;
+      if (sleepFn) {
+        for (let i = 0; i < 5; i++) {
+          await sleepFn(400);
+          const vm = await refresh();
+          if (vm.localHostOnline) {
+            setNotice("success", "本机 Agent 已接入协调网络");
+            break;
+          }
+        }
+      } else {
         const vm = await refresh();
         if (vm.localHostOnline) {
           setNotice("success", "本机 Agent 已接入协调网络");
-          break;
         }
       }
       return { ok: true, alreadyRunning };

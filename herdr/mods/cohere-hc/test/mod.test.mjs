@@ -463,28 +463,44 @@ test("configureHost updates ephemeral/schedule_mode and connectLocalWorker spawn
     payload: { host_id: "core-a", ephemeral: true, schedule_mode: "overflow" },
   });
 
-  // First connect spawns worker detached with --bg, --no-parent, --outlive-parent, and cohere.worker=1.
-  const c1 = await ctrl.connectLocalWorker();
-  assert.equal(c1.ok, true);
-  assert.equal(c1.alreadyRunning, false);
-  assert.ok(
-    hcCalls.some(
-      (a) =>
-        a[0] === "run" &&
-        a.includes("--bg") &&
-        a.includes("--no-parent") &&
-        a.includes("--outlive-parent") &&
-        a.includes("cohere.worker=1") &&
-        a.some((tok) => tok.includes("cohere-hc worker"))
-    )
-  );
+  // Temporarily disable globalThis.setTimeout just like herdr-app's gpui-shell runtime.
+  const origSetTimeout = globalThis.setTimeout;
+  const slept = [];
+  globalThis.setTimeout = () => {
+    throw new Error("`setTimeout` is not available in the shell: use cx.timer.after(ms, callback)");
+  };
+  try {
+    // First connect spawns worker detached with --bg, --no-parent, --outlive-parent, and cohere.worker=1.
+    const c1 = await ctrl.connectLocalWorker({
+      sleep: async (ms) => {
+        slept.push(ms);
+      },
+    });
+    assert.equal(c1.ok, true);
+    assert.equal(c1.alreadyRunning, false);
+    assert.equal(slept.length, 5);
+    assert.ok(slept.every((ms) => ms === 400));
+    assert.ok(
+      hcCalls.some(
+        (a) =>
+          a[0] === "run" &&
+          a.includes("--bg") &&
+          a.includes("--no-parent") &&
+          a.includes("--outlive-parent") &&
+          a.includes("cohere.worker=1") &&
+          a.some((tok) => tok.includes("cohere-hc worker"))
+      )
+    );
 
-  // Second connect sees existing live worker and does NOT spawn a duplicate.
-  const runCountBefore = hcCalls.filter((a) => a[0] === "run").length;
-  const c2 = await ctrl.connectLocalWorker();
-  assert.equal(c2.ok, true);
-  assert.equal(c2.alreadyRunning, true);
-  assert.equal(hcCalls.filter((a) => a[0] === "run").length, runCountBefore);
+    // Second connect sees existing live worker and does NOT spawn a duplicate (works even without sleep helper).
+    const runCountBefore = hcCalls.filter((a) => a[0] === "run").length;
+    const c2 = await ctrl.connectLocalWorker();
+    assert.equal(c2.ok, true);
+    assert.equal(c2.alreadyRunning, true);
+    assert.equal(hcCalls.filter((a) => a[0] === "run").length, runCountBefore);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
 });
 
 test("ui_helpers classifies agent brands, host kinds, paths, cluster pills, host summaries, and filters", () => {

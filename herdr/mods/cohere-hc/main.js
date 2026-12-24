@@ -2867,7 +2867,12 @@ export default class CohereHCMod extends View {
               "一键接入本机 Agent",
               (_e, cx) => {
                 cx.spawn(async (cx) => {
-                  await this.ctrl.connectLocalWorker();
+                  await this.ctrl.connectLocalWorker({
+                    sleep: (ms) =>
+                      new Promise((resolve) => {
+                        cx.timer.after(ms, () => resolve());
+                      }),
+                  });
                   cx.notify();
                 });
               },
