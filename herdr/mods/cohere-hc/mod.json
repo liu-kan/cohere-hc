@@ -4,6 +4,18 @@
   "focusable": true,
   "palette": [
     {
+      "title": "Cohere HC: Toggle Sidebar",
+      "command": "layout.toggle",
+      "args": { "id": "cohere-hc" },
+      "words": "cohere toggle show hide close sidebar panel"
+    },
+    {
+      "title": "Cohere HC: Open Overlay",
+      "command": "mod.open",
+      "args": { "name": "cohere-hc" },
+      "words": "cohere open popup overlay panel"
+    },
+    {
       "title": "Cohere HC: Refresh Panels & Inbox",
       "command": "cohere-hc.refresh",
       "words": "cohere sync refresh panels agents"

@@ -11,6 +11,9 @@ import {
   theme,
   panes,
   focused,
+  layout,
+  props,
+  closeOverlay,
   window as herdrWindow,
   checking,
   notify,
@@ -29,6 +32,20 @@ const AGENT_PRESETS = [
   { id: "pi", label: "Pi", argv: ["pi"] },
   { id: "shell", label: "Shell", argv: ["sh"] },
 ];
+
+function findModBlockId(node, modName) {
+  if (!node || typeof node !== "object") return null;
+  if (node.content && typeof node.content === "object" && node.content.mod === modName && node.id) {
+    return node.id;
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const hit = findModBlockId(child, modName);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
 
 export default class CohereHCMod extends View {
   init(_props, cx) {
@@ -236,6 +253,27 @@ export default class CohereHCMod extends View {
     this.composerTextState.focus();
   }
 
+  closePanel() {
+    const p = props();
+    if (p?.overlay) {
+      closeOverlay(p.overlay);
+      return;
+    }
+    if (p?.pane) {
+      run("pane.close", { pane: p.pane });
+      return;
+    }
+    const blockId = findModBlockId(layout(), "cohere-hc") || "cohere-hc";
+    run("layout.hide", { id: blockId });
+    notify({
+      title: "Cohere HC 面板已隐藏",
+      body: `点此恢复，或在命令面板搜索 Cohere HC（也可执行 herdr-app do layout.show --id ${blockId}）`,
+      level: "info",
+      timeout: 5000,
+      action: { name: "layout.show", args: { id: blockId } },
+    });
+  }
+
   renderHeader(t, vm) {
     const dotColor = !vm.online
       ? t.blocked
@@ -243,9 +281,19 @@ export default class CohereHCMod extends View {
         ? t.working
         : t.done;
 
+    const win = herdrWindow();
+    const isOverlay = Boolean(props()?.overlay);
+    const needsMacTrafficLightPad =
+      !isOverlay &&
+      win?.platform === "macos" &&
+      win?.titlebar === "none" &&
+      !win?.fullscreen;
+
     return v_flex()
       .w_full()
-      .p(10)
+      .px(10)
+      .pb(10)
+      .pt(needsMacTrafficLightPad ? 38 : 10)
       .gap(6)
       .bg(t.chrome)
       .border_b_1()
@@ -264,13 +312,23 @@ export default class CohereHCMod extends View {
               .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Cohere HC"))
           )
           .child(
-            this.pillButton(t, "btn-refresh", "刷新", (_e, cx) => {
-              cx.spawn(async (cx) => {
-                await this.ctrl.refresh();
-                this.syncBadge();
-                cx.notify();
-              });
-            })
+            h_flex()
+              .items_center()
+              .gap(4)
+              .child(
+                this.pillButton(t, "btn-refresh", "刷新", (_e, cx) => {
+                  cx.spawn(async (cx) => {
+                    await this.ctrl.refresh();
+                    this.syncBadge();
+                    cx.notify();
+                  });
+                })
+              )
+              .child(
+                this.pillButton(t, "btn-close-mod", "×", () => {
+                  this.closePanel();
+                })
+              )
           )
       )
       .child(div().text_size(11).text_color(t.muted).truncate().child(vm.banner))
