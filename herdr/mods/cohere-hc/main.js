@@ -876,13 +876,48 @@ export default class CohereHCMod extends View {
             )
         )
         .child(
-          div()
-            .text_size(11)
-            .text_color(t.muted)
-            .truncate()
+          h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8)
             .child(
-              `${p.address}${p.cwd ? ` · ${p.cwd}` : ""}${p.labels?.["cohere.call_source"] ? ` · from ${p.labels["cohere.call_source"]}` : p.labels?.["cohere.created_by"] ? ` · by ${p.labels["cohere.created_by"]}` : ""}${p.osc_message ? ` · ${p.osc_message}` : ""}`
+              div()
+                .flex_shrink_0()
+                .text_size(11)
+                .text_color(t.muted)
+                .child(
+                  p.labels?.["cohere.call_source"]
+                    ? `${p.address} · from ${p.labels["cohere.call_source"]}`
+                    : p.labels?.["cohere.created_by"]
+                      ? `${p.address} · by ${p.labels["cohere.created_by"]}`
+                      : p.address
+                )
             )
+            .when(p.cwd, (row) =>
+              row.child(
+                div()
+                  .flex_1()
+                  .min_w_0()
+                  .overflow_hidden()
+                  .whitespace_nowrap()
+                  .text_ellipsis_start()
+                  .text_right()
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .child(p.cwd)
+              )
+            )
+        )
+        .when(p.osc_message, (el) =>
+          el.child(
+            div()
+              .w_full()
+              .text_size(11)
+              .text_color(t.dim || t.muted)
+              .truncate()
+              .child(p.osc_message)
+          )
         )
         .child(
           h_flex()

@@ -135,7 +135,20 @@ cohere-hc coord cluster status
 
 ### Cross-Node Agent Panel Control (UI & CLI)
 
-In addition to DAG tasks, operators can click inside the `Panels` tab of the `cohere-hc` Herdr Mod (or run CLI `cohere-hc panel ...`) to spawn, inspect, message, hand off context, or call another Agent panel across the same or different `herdr-core` hosts—with automatic OSC 7501 monitoring and Raft-persisted auto-reply:
+In addition to DAG tasks, operators can click inside the `Panels` tab of the `cohere-hc` Herdr Mod (or run CLI `cohere-hc panel ...`) to spawn, inspect, message, hand off context, or call another Agent panel across the same or different `herdr-core` hosts—with automatic OSC 7501 monitoring and Raft-persisted auto-reply.
+
+**Herdr Sidebar UI Quick Guide (`Cohere HC` Mod)**:
+- **Header**: `刷新` syncs cluster & panels; `×` hides the sidebar (re-open via Command Palette → **`Cohere HC: Open / Toggle Overlay`** and click **`恢复侧栏`**, or switch to the `cohere-hc` layout).
+- **Tabs**: `Panels` (live cross-node agent panels), `Inbox` (approvals + `blocked` intervention alerts), `Tasks`, `Hosts`, `Artifacts`.
+- **Top Controls**: **`+ 新建 Agent Panel`** spawns an interactive agent (`Lead Agent`, `Worker Agent`, `Claude`, `Codex`, `Gemini`, `Pi`, `Shell`) on any online node with optional `☑ 在当前 Space 显示`; **`用当前聚焦面板为源`** marks the focused terminal as the active source panel.
+- **Per-Panel Buttons**:
+  - **`聚焦`**: focus open pane (`pane.focus`) or peek background terminal (`terminal.peek`).
+  - **`预览`**: read the latest 60 lines from any local/remote panel inline via the coordinator.
+  - **`发消息`**: send text to the panel (with optional `☑ 仅 idle 发送`).
+  - **`调用/回传`**: dispatch a sub-task to the panel and optionally **`☑ 自动回传源面板`**—the Raft Leader watches OSC 7501 status (`blocked` alerts in `Inbox`, completion auto-relays output/result file back to the source panel even if `herdr-app` closes or the Leader fails over).
+  - **`转交上下文`** (shown on non-source panels once a source panel is selected): excerpt the source panel's latest 60 lines + optional note and inject into the target panel.
+  - **`设为源` / `★ 当前源`**, **`中断`** (`hc interrupt`), **`结束`** (`hc kill`).
+- **Typical 3-step workflow**: click **`设为源`** on Panel A → click **`调用/回传`** on Panel B → enter the sub-task with **`☑ 自动回传源面板`** checked and submit.
 
 ```bash
 # List live agent panels across all online herdr-core nodes

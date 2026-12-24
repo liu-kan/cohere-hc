@@ -482,7 +482,38 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
    - 也可按 `ctrl-shift-l` 切换至 `cohere-hc` 布局（左栏 380px 为 `cohere-hc` Mod，右侧保留原生 Herdr `tabs` + 终端 Pane 区）。
    - 若希望点击“聚焦”时能直接把远端节点终端拉入桌面窗口，请确认 macOS 端 `hc machine ls` 中已配对对应主机（即使未配对，Mod 里的**新建、预览、发消息、转交、调用与自动回传**也全部经 `cohere-hc` 协调集群畅通工作）。
 
-### 7.5 macOS Herdr UI 点击交互核验清单（含跨节点 Agent Panel 联动）
+### 7.5 侧边栏 `Cohere HC` 界面使用说明
+
+#### 1. 顶部栏与开关面板
+- **`刷新`**：手动拉取最新集群状态、审批卡与所有在线节点面板。
+- **`×`**：隐藏侧边栏（或关闭浮层）。隐藏后，可在命令面板（`Cmd+Shift+P` / `app.palette`）搜索 **`Cohere HC: Open / Toggle Overlay`** 打开浮层，再点顶部 **`恢复侧栏`** 即可无损恢复原停靠栏（或选 **`Cohere HC: Switch to Cohere Layout`** 切换到独立布局）。
+- **5 个标签页**：`Panels`（跨节点实时 Agent 面板控制）、`Inbox`（审批与阻塞告警收件箱，联动 macOS Dock 角标）、`Tasks`（DAG 任务）、`Hosts`（已纳管节点与槽位）、`Artifacts`（已验证产物）。
+- **源面板工具栏**：
+  - **`+ 新建 Agent Panel`**：展开创建表单，可选择目标在线节点、Agent 预设（`Lead Agent` / `Worker Agent` / `Claude` / `Codex` / `Gemini` / `Pi` / `Shell`）、名称、目录（点 `当前目录` 自动填入当前聚焦终端路径）与首条提示词；勾选 `☑ 在当前 Space 显示` 可直接显现在 `herdr-app` 窗口中。
+  - **`用当前聚焦面板为源`**：一键把右侧当前聚焦的终端设为“源面板”，作为后续「转交上下文」和「调用/回传」的发起方/回传接收方。
+
+#### 2. 每张 Panel 卡片上的按钮说明
+卡片右上角展示实时 OSC 7501 状态（`idle` / `working` / `done` / `blocked` / `error`），目录路径右对齐并优先展示最深层目录（左侧自动省略为 `…/最深目录`）。
+
+| 按钮 | 作用 |
+| :--- | :--- |
+| **`聚焦`** | 跳转到该终端（窗口已打开则 `pane.focus`，后台终端则 `terminal.peek` 浮窗预览）。 |
+| **`预览`** | 经协调端抓取目标面板最近 60 行输出并在卡片下方展开（即使目标在远端且桌面未配 `hc machine` 也可直接查看）。 |
+| **`发消息`** | 粘贴并提交一条指令到该面板；支持勾选 `☑ 仅 idle 发送` 避免打断正在执行的回合。 |
+| **`调用/回传`** | 向目标面板派发子任务；勾选 **`☑ 自动回传源面板`**（并可选填目标机结果文件路径）后，由 Raft Leader 后台持续监听其 OSC 7501 状态：遇 `blocked` 自动在 `Inbox` 生成高亮卡片提醒处理，完成后自动读取结果并回注到「源面板」（桌面关闭或 Raft 切主均不丢失）。 |
+| **`转交上下文`** | 选定「源面板」后出现在其他目标面板卡片上：自动抽取源面板最近 60 行输出并附带你的补充说明，一键打包 `[cohere-handoff]` 发送给目标面板。 |
+| **`设为源` / `★ 当前源`** | 将该卡片设为/取消当前源面板。 |
+| **`中断`** | 中断目标面板当前这一轮执行（`hc interrupt`），不杀进程。 |
+| **`结束`** | 强制终止目标面板进程（`hc kill`）。 |
+
+#### 3. 典型 3 步联动示例（面板 A 调面板 B 干活并自动回收结果）
+1. 在源面板 A 卡片上点 **`设为源`**（变为 `★ 当前源`），或点顶部 **`用当前聚焦面板为源`**；
+2. 在同节点或另一节点的目标面板 B 卡片上点 **`调用/回传`** → 填写子任务 → 保持勾选 **`☑ 自动回传源面板`** → 点 **`派发调用`**；
+3. 无需盯屏，底部 `跨面板调用记录` 实时追踪 `waiting` / `blocked` / `replied` 状态，B 完成后结果自动注入回面板 A。
+
+---
+
+### 7.6 macOS Herdr UI 点击交互核验清单（含跨节点 Agent Panel 联动）
 在 `cohere-hc` 布局成功加载后逐项点选复核：
 - [ ] **`Panels` 标签页 · 点选新建 Agent Panel**：
   - 点击 **`+ 新建 Agent Panel`**，选择本机或任意远端在线 `herdr-core` 节点、Agent 预设（如 `Claude` / `Codex`）、名称、工作目录（可点 `当前目录` 一键填入）和首条任务提示词；勾选 `☑ 在当前 Space 显示` 后点击 **`启动 Agent`**，确认目标节点成功启动并出现在列表与右侧终端中。
@@ -507,7 +538,7 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
   - 停止协调端（或断开 macOS 网络）后，顶部出现 `OFFLINE · Last synced #<seq> — write actions disabled`，全部写/发送/审批按钮禁用，绝不出现伪成功。
   - 集群失去多数派时，顶部出现 `DEGRADED · No Quorum (Read-Only · #<seq>) — write actions disabled`，全部写按钮禁用。
 
-### 7.6 沙盒与 macOS 手动卸载复核
+### 7.7 沙盒与 macOS 手动卸载复核
 - **自动化脚本沙盒演练（Linux/macOS 通用，不影响真实配置）**：
   ```bash
   TMP_HOME="$(mktemp -d /tmp/chc-inst.XXXXXX)"
