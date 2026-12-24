@@ -21,6 +21,7 @@ import (
 
 	"github.com/liu-kan/cohere-hc/internal/domain"
 	"github.com/liu-kan/cohere-hc/internal/store"
+	"github.com/liu-kan/cohere-hc/internal/transport"
 )
 
 // Client is the thin HTTP/JSON client used by CLI commands and the Herdr Mod.
@@ -357,6 +358,57 @@ func (c *Client) ClusterTransferLeader(ctx context.Context) error {
 		hdrs["X-Cohere-Cluster-Secret"] = c.ClusterSecret
 	}
 	return c.doJSON(ctx, http.MethodPost, "/v1/cluster/transfer-leader", map[string]any{}, hdrs, nil)
+}
+
+// WorkerRegisterResponse is returned by /v1/worker/register.
+type WorkerRegisterResponse struct {
+	OK         bool        `json:"ok"`
+	Host       domain.Host `json:"host"`
+	LeaseTTLMS int64       `json:"lease_ttl_ms"`
+}
+
+// WorkerRegister registers or refreshes an outbound reverse_hc worker node with the active Leader.
+func (c *Client) WorkerRegister(ctx context.Context, req WorkerRegisterRequest) (WorkerRegisterResponse, error) {
+	var out WorkerRegisterResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/worker/register", req, nil, &out)
+	return out, err
+}
+
+// WorkerPoll long-polls the active Leader for the next ReverseRPCRequest for hostID.
+func (c *Client) WorkerPoll(ctx context.Context, hostID string, waitMS int) (*transport.ReverseRPCRequest, error) {
+	q := url.Values{}
+	q.Set("host_id", hostID)
+	if waitMS > 0 {
+		q.Set("wait_ms", strconv.Itoa(waitMS))
+	}
+	var out struct {
+		Request *transport.ReverseRPCRequest `json:"request"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, "/v1/worker/poll?"+q.Encode(), nil, nil, &out)
+	return out.Request, err
+}
+
+// WorkerRespond posts the result of a ReverseRPCRequest back to the active Leader.
+func (c *Client) WorkerRespond(ctx context.Context, hostID string, resp transport.ReverseRPCResponse) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/worker/respond", map[string]any{
+		"host_id":  hostID,
+		"response": resp,
+	}, nil, nil)
+}
+
+// WorkerPostEvents forwards local hc terminal events to the active Leader.
+func (c *Client) WorkerPostEvents(ctx context.Context, hostID string, events []transport.TerminalEvent) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/worker/events", map[string]any{
+		"host_id": hostID,
+		"events":  events,
+	}, nil, nil)
+}
+
+// WorkerUnregister cleanly marks an outbound worker node offline on shutdown (unless SSH fallback is reachable).
+func (c *Client) WorkerUnregister(ctx context.Context, hostID string) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/worker/unregister", map[string]any{
+		"host_id": hostID,
+	}, nil, nil)
 }
 
 // SnapshotResponse extends store.Snapshot with optional cluster_status.

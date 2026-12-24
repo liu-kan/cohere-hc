@@ -407,3 +407,58 @@ test("tickEvents triggers full snapshot+panel refresh on offline recovery and le
   assert.equal(snapshotCount, 3);
   assert.equal(panelsCount, 3);
 });
+
+test("configureHost updates ephemeral/schedule_mode and connectLocalWorker spawns cohere-hc worker idempotently", async () => {
+  const hcCalls = [];
+  const execActions = [];
+  let workerExists = false;
+  const ctrl = createModController({
+    checking: () => false,
+    hc: async (args) => {
+      hcCalls.push(args);
+      if (args[0] === "ls") {
+        return { code: 0, stdout: JSON.stringify({ terminals: workerExists ? [{ address: "t9", state: "live" }] : [] }), stderr: "" };
+      }
+      if (args[0] === "run") {
+        workerExists = true;
+        return { code: 0, stdout: "t9\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    exec: async (_bin, args) => {
+      if (args[1] === "snapshot") return { code: 0, stdout: JSON.stringify(SAMPLE_SNAPSHOT), stderr: "" };
+      if (args[1] === "panels") return { code: 0, stdout: JSON.stringify(SAMPLE_PANELS), stderr: "" };
+      if (args[1] === "action") {
+        const ai = args.indexOf("--action");
+        const pi = args.indexOf("--payload");
+        execActions.push({ action: args[ai + 1], payload: JSON.parse(args[pi + 1]) });
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      throw new Error("unexpected args");
+    },
+  });
+
+  await ctrl.refresh();
+  ctrl.setLocalCoreId("core-mac");
+  assert.equal(ctrl.getViewModel().localHostOnline, false);
+
+  const cfgRes = await ctrl.configureHost("core-a", { ephemeral: true, schedule_mode: "overflow" });
+  assert.equal(cfgRes.ok, true);
+  assert.deepEqual(execActions[0], {
+    action: "host.configure",
+    payload: { host_id: "core-a", ephemeral: true, schedule_mode: "overflow" },
+  });
+
+  // First connect spawns worker with --outlive-parent and cohere.worker=1.
+  const c1 = await ctrl.connectLocalWorker();
+  assert.equal(c1.ok, true);
+  assert.equal(c1.alreadyRunning, false);
+  assert.ok(hcCalls.some((a) => a[0] === "run" && a.includes("--outlive-parent") && a.includes("cohere.worker=1") && a.includes("worker")));
+
+  // Second connect sees existing live worker and does NOT spawn a duplicate.
+  const runCountBefore = hcCalls.filter((a) => a[0] === "run").length;
+  const c2 = await ctrl.connectLocalWorker();
+  assert.equal(c2.ok, true);
+  assert.equal(c2.alreadyRunning, true);
+  assert.equal(hcCalls.filter((a) => a[0] === "run").length, runCountBefore);
+});

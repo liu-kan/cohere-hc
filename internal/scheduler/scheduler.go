@@ -26,6 +26,7 @@ type HostDiagnosis struct {
 	FreeSlots       int               `json:"free_slots"`
 	FreeGPU         int               `json:"free_gpu"`
 	NeedsCrossTrans bool              `json:"needs_cross_domain_transfer"`
+	ScheduleTier    int               `json:"schedule_tier,omitempty"` // 0=normal (always-on), 1=overflow (ephemeral)
 }
 
 // Evaluation summarizes scheduling candidacy for a single task.
@@ -223,6 +224,27 @@ func (s *Scheduler) EvaluateTask(ctx context.Context, task domain.Task) (Evaluat
 
 		free := h.FreeResources()
 		hasFree := free.Slots >= need.Slots && free.CPU >= need.CPU && free.GPU >= need.GPU && free.MemoryMB >= need.MemoryMB
+		schedMode := h.EffectiveScheduleMode()
+		explicitlyTargeted := len(task.AllowedHosts) > 0 && containsStr(task.AllowedHosts, h.ID)
+
+		if schedMode == domain.HostScheduleManualOnly && !explicitlyTargeted {
+			diag.Reason = domain.WaitAllHostsOffline
+			diag.Detail = "host schedule_mode is manual_only"
+			if inWL {
+				reasonCounts[diag.Reason]++
+				eval.Rejected = append(eval.Rejected, diag)
+			}
+			if hasFree {
+				diag.Eligible = true
+				diag.ReadyNow = true
+				diag.ScheduleTier = 1
+				eval.ExceptionOptions = append(eval.ExceptionOptions, diag)
+			}
+			continue
+		}
+		if schedMode == domain.HostScheduleOverflow || (schedMode == domain.HostScheduleManualOnly && explicitlyTargeted) {
+			diag.ScheduleTier = 1
+		}
 
 		if !inWL {
 			// Candidate for one-time human-approved busy exception (only if tools, model, hardware match & free now).
@@ -254,9 +276,12 @@ func (s *Scheduler) EvaluateTask(ctx context.Context, task domain.Task) (Evaluat
 		}
 	}
 
-	// Deterministic ranking: more direct mounts -> more free slots -> stable host ID.
+	// Deterministic ranking: always-on normal tier before ephemeral overflow -> more direct mounts -> more free slots -> stable host ID.
 	sort.Slice(eval.ReadyCandidates, func(i, j int) bool {
 		a, b := eval.ReadyCandidates[i], eval.ReadyCandidates[j]
+		if a.ScheduleTier != b.ScheduleTier {
+			return a.ScheduleTier < b.ScheduleTier
+		}
 		if a.DirectMounts != b.DirectMounts {
 			return a.DirectMounts > b.DirectMounts
 		}

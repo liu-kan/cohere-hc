@@ -48,6 +48,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/cluster/transfer-leader", s.withAuth(s.handleClusterTransferLeader))
 	mux.HandleFunc("/v1/cluster/policy", s.withAuth(s.handleClusterPolicy))
 	mux.HandleFunc("/v1/cluster/herdr-app/heartbeat", s.withAuth(s.handleHerdrAppHeartbeat))
+	mux.HandleFunc("/v1/worker/register", s.withAuth(s.handleWorkerRegister))
+	mux.HandleFunc("/v1/worker/poll", s.withAuth(s.handleWorkerPoll))
+	mux.HandleFunc("/v1/worker/respond", s.withAuth(s.handleWorkerRespond))
+	mux.HandleFunc("/v1/worker/events", s.withAuth(s.handleWorkerEvents))
+	mux.HandleFunc("/v1/worker/unregister", s.withAuth(s.handleWorkerUnregister))
 	return mux
 }
 
@@ -300,7 +305,291 @@ func (s *Server) handleHerdrAppHeartbeat(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
+	s.Coord.WakeEphemeralSSHProbe(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presence": p})
+}
+
+func isValidScheduleMode(m domain.HostScheduleMode) bool {
+	return m == "" || m == domain.HostScheduleNormal || m == domain.HostScheduleOverflow || m == domain.HostScheduleManualOnly
+}
+
+// WorkerRegisterRequest registers or refreshes an outbound reverse_hc worker node.
+type WorkerRegisterRequest struct {
+	Identity       transport.HostIdentity  `json:"identity"`
+	Name           string                  `json:"name,omitempty"`
+	OverrideName   bool                    `json:"override_name,omitempty"`
+	Ephemeral      *bool                   `json:"ephemeral,omitempty"`
+	ScheduleMode   domain.HostScheduleMode `json:"schedule_mode,omitempty"`
+	TotalResources *domain.ResourceSpec    `json:"total_resources,omitempty"`
+	AvailableTools []string                `json:"available_tools,omitempty"`
+	AllowedModels  []string                `json:"allowed_models,omitempty"`
+	LeaseTTLMS     int64                   `json:"lease_ttl_ms,omitempty"`
+}
+
+func (s *Server) handleWorkerRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if getAuth(r.Context()).Role != domain.RoleHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "agent_role_forbidden"})
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	if s.Coord.ReverseHub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "reverse_hc transport disabled"})
+		return
+	}
+	var req WorkerRegisterRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Identity.CoreID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "identity.core_id is required"})
+		return
+	}
+	if !isValidScheduleMode(req.ScheduleMode) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid schedule_mode (normal|overflow|manual_only)"})
+		return
+	}
+
+	ctx := r.Context()
+	coreID := strings.TrimSpace(req.Identity.CoreID)
+	existing, gErr := s.Coord.Store.GetHost(ctx, coreID)
+	hasExisting := gErr == nil
+
+	name := strings.TrimSpace(req.Name)
+	if hasExisting && existing.Name != "" && (!req.OverrideName || name == "") {
+		if existing.Name != "localhost" || name == "" {
+			name = existing.Name
+		}
+	}
+	if name == "" {
+		name = req.Identity.CoreName
+	}
+	if name == "" {
+		name = coreID
+	}
+
+	ephemeral := true
+	if hasExisting {
+		ephemeral = existing.Ephemeral
+	}
+	if req.Ephemeral != nil {
+		ephemeral = *req.Ephemeral
+	}
+
+	schedMode := req.ScheduleMode
+	if schedMode == "" && hasExisting {
+		schedMode = existing.ScheduleMode
+	}
+	if schedMode == "" {
+		if ephemeral {
+			schedMode = domain.HostScheduleOverflow
+		} else {
+			schedMode = domain.HostScheduleNormal
+		}
+	}
+
+	resSpec := domain.ResourceSpec{Slots: 2}
+	if hasExisting && existing.TotalResources.Slots > 0 {
+		resSpec = existing.TotalResources
+	}
+	if req.TotalResources != nil && (req.TotalResources.Slots > 0 || req.TotalResources.CPU > 0 || req.TotalResources.GPU > 0) {
+		resSpec = *req.TotalResources
+	}
+
+	tools := req.AvailableTools
+	if tools == nil && hasExisting {
+		tools = existing.AvailableTools
+	}
+	models := req.AllowedModels
+	if models == nil && hasExisting {
+		models = existing.AllowedModels
+	}
+
+	h := domain.Host{
+		ID:                      coreID,
+		Name:                    name,
+		TransportMode:           "reverse_hc",
+		Ephemeral:               ephemeral,
+		ScheduleMode:            schedMode,
+		Generation:              req.Identity.Generation,
+		Online:                  true,
+		KeepsRunningAfterLogout: req.Identity.KeepsRunningAfterLogout,
+		LogoutLingerUser:        req.Identity.LogoutLingerUser,
+		HCVersion:               req.Identity.HCVersion,
+		TotalResources:          resSpec,
+		AvailableTools:          tools,
+		AllowedModels:           models,
+		LastSeenAt:              time.Now().UTC(),
+	}
+	if hasExisting {
+		h.HCMachineName = existing.HCMachineName
+		h.SSHTarget = existing.SSHTarget
+		h.SSHPort = existing.SSHPort
+		h.HCBinary = existing.HCBinary
+		h.HCSession = existing.HCSession
+		h.UsedResources = existing.UsedResources
+	}
+
+	lease := transport.DefaultWorkerLeaseTTL
+	if req.LeaseTTLMS >= 1000 && req.LeaseTTLMS <= 120000 {
+		lease = time.Duration(req.LeaseTTLMS) * time.Millisecond
+	}
+	s.Coord.ReverseHub.RegisterSession(coreID, req.Identity, lease)
+	res := s.Coord.ApplyCmd(ctx, "host.upsert", "", getAuth(ctx).Actor, h)
+	if res.Err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": res.Err.Error()})
+		return
+	}
+	log.Printf("[worker] registered reverse_hc host: id=%s name=%s ephemeral=%t schedule_mode=%s", h.ID, h.Name, h.Ephemeral, h.ScheduleMode)
+	s.Coord.Wake()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "host": h, "lease_ttl_ms": lease.Milliseconds()})
+}
+
+func (s *Server) handleWorkerPoll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
+		return
+	}
+	if getAuth(r.Context()).Role != domain.RoleHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "agent_role_forbidden"})
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	if s.Coord.ReverseHub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "reverse_hc transport disabled"})
+		return
+	}
+	hostID := strings.TrimSpace(r.URL.Query().Get("host_id"))
+	if hostID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "host_id is required"})
+		return
+	}
+	waitMS, _ := strconv.Atoi(r.URL.Query().Get("wait_ms"))
+	maxWait := 6 * time.Second
+	if waitMS > 0 && waitMS <= 8000 {
+		maxWait = time.Duration(waitMS) * time.Millisecond
+	}
+	req, err := s.Coord.ReverseHub.PollRequest(r.Context(), hostID, maxWait)
+	if err != nil {
+		if errors.Is(err, transport.ErrWorkerNotRegistered) {
+			writeJSON(w, http.StatusGone, map[string]any{"error": "worker_not_registered"})
+			return
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			writeJSON(w, http.StatusOK, map[string]any{"request": nil})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"request": req})
+}
+
+func (s *Server) handleWorkerRespond(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if getAuth(r.Context()).Role != domain.RoleHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "agent_role_forbidden"})
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	if s.Coord.ReverseHub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "reverse_hc transport disabled"})
+		return
+	}
+	var p struct {
+		HostID   string                       `json:"host_id"`
+		Response transport.ReverseRPCResponse `json:"response"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || strings.TrimSpace(p.HostID) == "" || strings.TrimSpace(p.Response.CallID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "host_id and response.call_id are required"})
+		return
+	}
+	_ = s.Coord.ReverseHub.DeliverResponse(p.HostID, p.Response)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleWorkerEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if getAuth(r.Context()).Role != domain.RoleHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "agent_role_forbidden"})
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	if s.Coord.ReverseHub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "reverse_hc transport disabled"})
+		return
+	}
+	var p struct {
+		HostID string                    `json:"host_id"`
+		Events []transport.TerminalEvent `json:"events"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || strings.TrimSpace(p.HostID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "host_id is required"})
+		return
+	}
+	if err := s.Coord.ReverseHub.PublishEvents(p.HostID, p.Events); err != nil {
+		if errors.Is(err, transport.ErrWorkerNotRegistered) {
+			writeJSON(w, http.StatusGone, map[string]any{"error": "worker_not_registered"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": len(p.Events)})
+}
+
+func (s *Server) handleWorkerUnregister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if getAuth(r.Context()).Role != domain.RoleHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "agent_role_forbidden"})
+		return
+	}
+	if s.ensureLeaderOrForward(w, r) {
+		return
+	}
+	var p struct {
+		HostID string `json:"host_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || strings.TrimSpace(p.HostID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "host_id is required"})
+		return
+	}
+	if s.Coord.ReverseHub != nil {
+		s.Coord.ReverseHub.UnregisterSession(p.HostID)
+	}
+	ctx := r.Context()
+	if h, err := s.Coord.Store.GetHost(ctx, p.HostID); err == nil {
+		if h.SSHTarget != "" {
+			pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			_, sshErr := s.Coord.Transport.ProbeHost(pCtx, transport.TargetFromHost(h))
+			cancel()
+			if sshErr == nil {
+				log.Printf("[worker] unregistered reverse_hc host %s (ssh fallback remains online)", p.HostID)
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "online": true, "fallback": "ssh_hc"})
+				return
+			}
+		}
+		_ = s.Coord.ApplyCmd(ctx, "host.set_online", "", getAuth(ctx).Actor, map[string]any{"host_id": p.HostID, "online": false})
+	}
+	log.Printf("[worker] unregistered reverse_hc host: id=%s (offline)", p.HostID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "online": false})
 }
 
 func (s *Server) handleClusterRemove(w http.ResponseWriter, r *http.Request) {
@@ -559,14 +848,16 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 
 	case "host.add_ssh":
 		var p struct {
-			SSHTarget      string              `json:"ssh_target"`
-			SSHPort        int                 `json:"ssh_port"`
-			Name           string              `json:"name"`
-			HCBinary       string              `json:"hc_binary"`
-			HCSession      string              `json:"hc_session"`
-			TotalResources domain.ResourceSpec `json:"total_resources"`
-			AvailableTools []string            `json:"available_tools"`
-			AllowedModels  []string            `json:"allowed_models"`
+			SSHTarget      string                  `json:"ssh_target"`
+			SSHPort        int                     `json:"ssh_port"`
+			Name           string                  `json:"name"`
+			HCBinary       string                  `json:"hc_binary"`
+			HCSession      string                  `json:"hc_session"`
+			Ephemeral      bool                    `json:"ephemeral"`
+			ScheduleMode   domain.HostScheduleMode `json:"schedule_mode"`
+			TotalResources domain.ResourceSpec     `json:"total_resources"`
+			AvailableTools []string                `json:"available_tools"`
+			AllowedModels  []string                `json:"allowed_models"`
 		}
 		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.SSHTarget) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ssh_target is required"})
@@ -574,6 +865,10 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		}
 		if p.SSHPort < 0 || p.SSHPort > 65535 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ssh_port must be between 0 and 65535"})
+			return
+		}
+		if !isValidScheduleMode(p.ScheduleMode) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid schedule_mode (normal|overflow|manual_only)"})
 			return
 		}
 		dest, sshPort := transport.ParseSSHTarget(p.SSHTarget, p.SSHPort)
@@ -586,16 +881,17 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			SSHPort:       sshPort,
 			HCBinary:      p.HCBinary,
 			HCSession:     p.HCSession,
+			Ephemeral:     p.Ephemeral,
 		})
 		if err != nil || id.CoreID == "" {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("probe ssh host %s failed: %v", p.SSHTarget, err)})
 			return
 		}
+		existing, gErr := s.Coord.Store.GetHost(ctx, id.CoreID)
+		hasExisting := gErr == nil
 		name := strings.TrimSpace(p.Name)
-		if name == "" {
-			if existing, gErr := s.Coord.Store.GetHost(ctx, id.CoreID); gErr == nil && strings.TrimSpace(existing.Name) != "" {
-				name = existing.Name
-			}
+		if name == "" && hasExisting && strings.TrimSpace(existing.Name) != "" {
+			name = existing.Name
 		}
 		if name == "" {
 			name = id.CoreName
@@ -607,6 +903,21 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		if resSpec.Slots <= 0 {
 			resSpec.Slots = 2
 		}
+		ephemeral := p.Ephemeral
+		if !ephemeral && hasExisting && existing.Ephemeral {
+			ephemeral = true
+		}
+		schedMode := p.ScheduleMode
+		if schedMode == "" && hasExisting {
+			schedMode = existing.ScheduleMode
+		}
+		if schedMode == "" {
+			if ephemeral {
+				schedMode = domain.HostScheduleOverflow
+			} else {
+				schedMode = domain.HostScheduleNormal
+			}
+		}
 		h := domain.Host{
 			ID:                      id.CoreID,
 			Name:                    name,
@@ -615,6 +926,8 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			SSHPort:                 sshPort,
 			HCBinary:                p.HCBinary,
 			HCSession:               p.HCSession,
+			Ephemeral:               ephemeral,
+			ScheduleMode:            schedMode,
 			Generation:              id.Generation,
 			Online:                  true,
 			KeepsRunningAfterLogout: id.KeepsRunningAfterLogout,
@@ -628,28 +941,34 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		res := s.Coord.ApplyCmd(ctx, "host.upsert", req.CommandID, auth.Actor, h)
 		s.writeApply(w, req, res)
 		if res.Err == nil {
-			log.Printf("[host] added ssh host: id=%s name=%s target=%s ssh_port=%d", h.ID, h.Name, h.SSHTarget, h.SSHPort)
+			log.Printf("[host] added ssh host: id=%s name=%s target=%s ssh_port=%d ephemeral=%t schedule_mode=%s", h.ID, h.Name, h.SSHTarget, h.SSHPort, h.Ephemeral, h.ScheduleMode)
 			s.Coord.Wake()
 		}
 		return
 
 	case "host.configure":
 		var p struct {
-			HostID         string              `json:"host_id"`
-			Name           string              `json:"name"`
-			HCMachineName  string              `json:"hc_machine_name"`
-			TransportMode  string              `json:"transport_mode"`
-			SSHTarget      string              `json:"ssh_target"`
-			SSHPort        *int                `json:"ssh_port"`
-			HCBinary       string              `json:"hc_binary"`
-			HCSession      string              `json:"hc_session"`
-			Online         *bool               `json:"online"`
-			TotalResources domain.ResourceSpec `json:"total_resources"`
-			AvailableTools []string            `json:"available_tools"`
-			AllowedModels  []string            `json:"allowed_models"`
+			HostID         string                  `json:"host_id"`
+			Name           string                  `json:"name"`
+			HCMachineName  string                  `json:"hc_machine_name"`
+			TransportMode  string                  `json:"transport_mode"`
+			SSHTarget      string                  `json:"ssh_target"`
+			SSHPort        *int                    `json:"ssh_port"`
+			HCBinary       string                  `json:"hc_binary"`
+			HCSession      string                  `json:"hc_session"`
+			Ephemeral      *bool                   `json:"ephemeral"`
+			ScheduleMode   domain.HostScheduleMode `json:"schedule_mode"`
+			Online         *bool                   `json:"online"`
+			TotalResources domain.ResourceSpec     `json:"total_resources"`
+			AvailableTools []string                `json:"available_tools"`
+			AllowedModels  []string                `json:"allowed_models"`
 		}
 		if err := json.Unmarshal(req.Payload, &p); err != nil || p.HostID == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid host.configure payload"})
+			return
+		}
+		if !isValidScheduleMode(p.ScheduleMode) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid schedule_mode (normal|overflow|manual_only)"})
 			return
 		}
 		h, err := s.Coord.Store.GetHost(ctx, p.HostID)
@@ -692,6 +1011,15 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		if p.HCSession != "" {
 			h.HCSession = p.HCSession
 		}
+		if p.Ephemeral != nil {
+			h.Ephemeral = *p.Ephemeral
+			if !*p.Ephemeral && p.ScheduleMode == "" && h.ScheduleMode == domain.HostScheduleOverflow {
+				h.ScheduleMode = domain.HostScheduleNormal
+			}
+		}
+		if p.ScheduleMode != "" {
+			h.ScheduleMode = p.ScheduleMode
+		}
 		if p.Online != nil {
 			h.Online = *p.Online
 		}
@@ -707,7 +1035,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		res := s.Coord.ApplyCmd(ctx, "host.upsert", req.CommandID, auth.Actor, h)
 		s.writeApply(w, req, res)
 		if res.Err == nil {
-			log.Printf("[host] configured host: id=%s name=%s transport=%s target=%s ssh_port=%d", h.ID, h.Name, h.TransportMode, h.SSHTarget, h.SSHPort)
+			log.Printf("[host] configured host: id=%s name=%s transport=%s target=%s ssh_port=%d ephemeral=%t schedule_mode=%s", h.ID, h.Name, h.TransportMode, h.SSHTarget, h.SSHPort, h.Ephemeral, h.ScheduleMode)
 			s.Coord.Wake()
 		}
 		return

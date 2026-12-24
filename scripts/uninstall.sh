@@ -28,8 +28,10 @@ rm -f "$HERDR_CFG/mods/cohere-hc"
 rm -f "$HERDR_CFG/layouts/cohere-hc.json"
 rm -f "$HOME/.config/systemd/user/cohere-hc-coord.service"
 rm -f "$HOME/.config/systemd/user/cohere-hc-witness.service"
+rm -f "$HOME/.config/systemd/user/cohere-hc-worker.service"
 rm -f "$HOME/Library/LaunchAgents/dev.cohere.hc.coord.plist"
 rm -f "$HOME/Library/LaunchAgents/dev.cohere.hc.witness.plist"
+rm -f "$HOME/Library/LaunchAgents/dev.cohere.hc.worker.plist"
 
 if [[ "$PURGE_STATE" -eq 1 ]]; then
   rm -rf "$STATE_DIR"

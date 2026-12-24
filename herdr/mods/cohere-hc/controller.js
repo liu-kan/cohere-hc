@@ -80,6 +80,7 @@ export function createModController(env = {}) {
     activeTab: env.initialTab && TABS.includes(env.initialTab) ? env.initialTab : "panels",
     spaceProjectFilter: "", // Optional filter updated by Herdr Space switch; never hides global inbox count
     hostBindings: { ...(env.hostBindings || {}) },
+    localCoreId: env.localCoreId || "",
     lastNavResult: null,
     panelPreviews: {}, // `${host_id}:${address}` -> { text, fetchedAt, osc_state }
     selectedSource: null, // { host_id, host_name, address, name }
@@ -130,6 +131,69 @@ export function createModController(env = {}) {
 
   function bindHostAlias(hostId, hcMachineAlias) {
     state.hostBindings[hostId] = hcMachineAlias;
+  }
+
+  function setLocalCoreId(hostId) {
+    state.localCoreId = hostId || "";
+  }
+
+  async function configureHost(hostId, patch = {}) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("host.configure", { host_id: hostId, ...patch });
+    if (res.ok) {
+      setNotice("success", `已更新主机配置 (${hostId.slice(0, 8)})`);
+      await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || "更新主机配置失败");
+    }
+    return res;
+  }
+
+  async function connectLocalWorker() {
+    if (isChecking) return { ok: true, checking: true };
+    if (typeof env.hc !== "function") {
+      setNotice("error", "当前环境不可调用 hc，请在终端运行 cohere-hc worker");
+      return { ok: false, error: "hc unavailable" };
+    }
+    try {
+      const lsRaw = await env.hc(["ls", "--label", "cohere.worker=1", "--json"]).catch(() => null);
+      let alreadyRunning = false;
+      if (lsRaw) {
+        const lsText = typeof lsRaw === "object" && "stdout" in lsRaw ? lsRaw.stdout : lsRaw;
+        if (lsText) {
+          const parsed = typeof lsText === "string" ? JSON.parse(lsText) : lsText;
+          const terms = parsed?.terminals || [];
+          alreadyRunning = terms.some((t) => t.state !== "finished");
+        }
+      }
+      if (!alreadyRunning) {
+        const res = await env.hc([
+          "run",
+          "--outlive-parent",
+          "--name",
+          "cohere-hc-worker",
+          "--label",
+          "cohere.worker=1",
+          "--",
+          "cohere-hc",
+          "worker",
+        ]);
+        if (res && typeof res === "object" && typeof res.code === "number" && res.code !== 0) {
+          const msg = (res.stderr || res.stdout || `exit ${res.code}`).trim();
+          setNotice("error", `启动本机 worker 失败: ${msg}`);
+          return { ok: false, error: msg };
+        }
+      }
+      setNotice("success", alreadyRunning ? "本机 worker 已在运行，正在刷新..." : "已启动本机 reverse_hc worker，正在同步...");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await refresh();
+      return { ok: true, alreadyRunning };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setNotice("error", `接入本机 Agent 失败: ${msg}`);
+      return { ok: false, error: msg };
+    }
   }
 
   function setSourcePanel(panel) {
@@ -408,6 +472,8 @@ export function createModController(env = {}) {
       tasks: filteredTasks,
       taskTotal: snap.task_total,
       hosts: snap.hosts,
+      localCoreId: state.localCoreId,
+      localHostOnline: Boolean(state.localCoreId && (snap.hosts || []).some((h) => h.id === state.localCoreId && h.online)),
       mounts: snap.mounts,
       artifacts: snap.artifacts,
       lastNavResult: state.lastNavResult,
@@ -425,6 +491,9 @@ export function createModController(env = {}) {
     setSpaceFilter,
     setActiveTab,
     bindHostAlias,
+    setLocalCoreId,
+    configureHost,
+    connectLocalWorker,
     setSourcePanel,
     setNotice,
     renameHost,

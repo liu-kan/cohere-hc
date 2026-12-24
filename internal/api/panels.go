@@ -170,6 +170,9 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 				return
 			}
 			for _, ti := range terms {
+				if ti.Labels["cohere.worker"] == "1" {
+					continue
+				}
 				oscState := ""
 				oscMsg := ""
 				if ti.Status != nil {
@@ -558,12 +561,17 @@ func (c *Coordinator) ReconcilePanelCalls(ctx context.Context) error {
 	if !c.Applier.IsLeader() || c.Applier.IsWitness() {
 		return nil
 	}
-	activeCalls, err := c.Store.ListPanelCalls(ctx, 100, domain.PanelCallWaiting, domain.PanelCallBlocked)
+	activeCalls, err := c.Store.ListPanelCalls(ctx, 100, domain.PanelCallWaiting, domain.PanelCallBlocked, domain.PanelCallPendingReply)
 	if err != nil || len(activeCalls) == 0 {
 		return err
 	}
 
 	for _, pc := range activeCalls {
+		// Retry deferred auto-reply delivery once the sleeping/offline source host reconnects.
+		if pc.Status == domain.PanelCallPendingReply {
+			c.retryPendingPanelReply(ctx, pc)
+			continue
+		}
 		targetHost, hErr := c.Store.GetHost(ctx, pc.TargetHostID)
 		if hErr != nil {
 			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
@@ -647,6 +655,15 @@ func (c *Coordinator) completePanelCall(ctx context.Context, pc domain.PanelCall
 		srcHost, err := c.Store.GetHost(ctx, pc.SourceHostID)
 		if err != nil {
 			errNote = fmt.Sprintf("source host %s unavailable; reply stored", pc.SourceHostID)
+		} else if !srcHost.Online {
+			// Source laptop/workstation is asleep or offline: queue reply safely in Raft until reconnect.
+			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+				"call_id":       pc.ID,
+				"status":        domain.PanelCallPendingReply,
+				"reply_text":    replyText,
+				"error_message": fmt.Sprintf("source host %s offline; queued for auto-reply on reconnect", srcHost.Name),
+			})
+			return
 		} else {
 			srcTarget := transport.TargetFromHost(srcHost)
 			formatted := fmt.Sprintf("[cohere-call id=%s from=%s/%s]\n%s", pc.ID, targetHost.Name, pc.TargetTerminal, replyText)
@@ -656,6 +673,16 @@ func (c *Coordinator) completePanelCall(ctx context.Context, pc domain.PanelCall
 			}); sendErr != nil {
 				// If source terminal is temporarily blocked, retry on next reconcile cycle.
 				if strings.Contains(sendErr.Error(), "blocked") {
+					return
+				}
+				if !strings.Contains(sendErr.Error(), "not found") {
+					// Transient disconnect (e.g. lid closed mid-flight): hold safely as pending_reply.
+					_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+						"call_id":       pc.ID,
+						"status":        domain.PanelCallPendingReply,
+						"reply_text":    replyText,
+						"error_message": fmt.Sprintf("source host temporarily unreachable (%v); queued for auto-reply", sendErr),
+					})
 					return
 				}
 				errNote = fmt.Sprintf("auto-reply delivery failed: %v", sendErr)
@@ -668,6 +695,46 @@ func (c *Coordinator) completePanelCall(ctx context.Context, pc domain.PanelCall
 		"status":        domain.PanelCallReplied,
 		"reply_text":    replyText,
 		"error_message": errNote,
+	})
+}
+
+func (c *Coordinator) retryPendingPanelReply(ctx context.Context, pc domain.PanelCall) {
+	if !pc.AutoReply || pc.SourceHostID == "" || pc.SourceTerminal == "" {
+		_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+			"call_id":    pc.ID,
+			"status":     domain.PanelCallReplied,
+			"reply_text": pc.ReplyText,
+		})
+		return
+	}
+	srcHost, err := c.Store.GetHost(ctx, pc.SourceHostID)
+	if err != nil || !srcHost.Online {
+		return
+	}
+	targetName := pc.TargetHostID
+	if th, tErr := c.Store.GetHost(ctx, pc.TargetHostID); tErr == nil && th.Name != "" {
+		targetName = th.Name
+	}
+	formatted := fmt.Sprintf("[cohere-call id=%s from=%s/%s]\n%s", pc.ID, targetName, pc.TargetTerminal, pc.ReplyText)
+	if _, sendErr := c.Transport.SendTerminal(ctx, transport.TargetFromHost(srcHost), transport.SendTerminalReq{
+		Terminal: pc.SourceTerminal,
+		Text:     formatted,
+	}); sendErr != nil {
+		if strings.Contains(sendErr.Error(), "not found") {
+			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+				"call_id":       pc.ID,
+				"status":        domain.PanelCallReplied,
+				"reply_text":    pc.ReplyText,
+				"error_message": "source terminal closed before reconnect; reply preserved in call log",
+			})
+		}
+		return
+	}
+	_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+		"call_id":       pc.ID,
+		"status":        domain.PanelCallReplied,
+		"reply_text":    pc.ReplyText,
+		"error_message": "",
 	})
 }
 

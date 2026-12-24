@@ -551,9 +551,17 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
 | **`中断`** | 中断目标面板当前这一轮执行（`hc interrupt`），不杀进程。 |
 | **`结束`** | 强制终止目标面板进程（`hc kill`）。 |
 
-#### 3. `Hosts` 标签页主机改名（按永久 `core.id` 持久化）
+#### 3. `Hosts` 标签页主机改名（按永久 `core.id` 持久化）与临时节点接入/调度
 - 很多节点默认上报的 `hostname` 都是 `localhost`。切到 **`Hosts`** 标签页后，每张主机卡片右下角都会显示该节点永久 `core.id` 前缀（如 `id:fed5bab1`），点右上角 **`改名`** 即可直接改成易区分的名称（如 `gpu-node`、`hz1`）。
 - 改名通过 Raft 持久写入 `hosts` 表并永久绑定该 `core.id`：后续 `host sync`、重启或重新接入同 `core.id` 节点时，都会自动保留你设置的名称，不会被 `localhost` 覆盖。
+- **macOS / 笔记本等临时开关机节点双兼容接入**：
+  - **路线 B（免开 `sshd` 主动出站 `reverse_hc`，推荐）**：在 `Hosts` 顶部点 **`接入本机 Agent`**，或在终端运行 `cohere-hc worker --name macbook --ephemeral=true --schedule-mode overflow`（也可 `./scripts/install.sh --role desktop --with-worker` 生成开机自启 `LaunchAgent`）。开机/唤醒自动上线，关机/合盖毫秒级离线。
+  - **路线 A（Tailscale/OpenSSH 反向连入 `ssh_hc`）**：`cohere-hc host add --ssh user@mac-ip --name macbook --ephemeral --schedule-mode overflow`。同一 `core.id` 同时配两条路线时优先走在线反向通道，断开自动回退 SSH。
+- **3 档调度策略（每张 Host 卡片可实时切换）**：
+  - **`常驻优先`（`overflow`，临时节点默认）**：常驻服务器优先接任务，满载或任务显式指定时自动调度到在线临时节点；
+  - **`平等调度`（`normal`）**：在线期间与常驻节点同等参与自动调度；
+  - **`仅面板协同`（`manual_only`）**：不自动接后台队列任务，但完全纳入 `Panels` 统一管控与跨节点互调。
+- **休眠防丢回传**：源面板在临时节点发起 `panel.call` 后若中途合盖休眠，远端完成的结果会以 `pending_reply` 暂存在 Raft 中，待该节点重新唤醒上线后自动补推回源面板。
 
 #### 4. 典型 3 步联动示例（面板 A 调面板 B 干活并自动回收结果）
 1. 在源面板 A 卡片上点 **`设为源`**（变为 `★ 当前源`），或点顶部 **`用当前聚焦面板为源`**；

@@ -2,7 +2,7 @@
 // Click-driven multi-node Agent Panel orchestration (spawn, query, preview, send, handoff,
 // cross-node call with Raft-backed auto-reply) + Global Approval Inbox.
 
-import { View, div } from "gpui-kit";
+import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import {
   exec,
@@ -146,7 +146,10 @@ export default class CohereHCMod extends View {
         if (helloRes && helloRes.code === 0 && helloRes.stdout) {
           const h = JSON.parse(helloRes.stdout);
           const cid = h?.core?.id || h?.id;
-          if (cid) this.ctrl.bindHostAlias(cid, "");
+          if (cid) {
+            this.ctrl.bindHostAlias(cid, "");
+            this.ctrl.setLocalCoreId(cid);
+          }
         }
         if (machRes && machRes.code === 0 && machRes.stdout) {
           const m = JSON.parse(machRes.stdout);
@@ -326,8 +329,27 @@ export default class CohereHCMod extends View {
           .child(
             h_flex()
               .items_center()
-              .gap(6)
-              .child(div().w(8).h(8).rounded(4).bg(dotColor))
+              .gap(8)
+              .child(
+                div()
+                  .relative()
+                  .w(24)
+                  .h(22)
+                  .flex_shrink_0()
+                  .child(image("mods/cohere-hc/icon.svg").w(22).h(22))
+                  .child(
+                    div()
+                      .absolute()
+                      .right_0()
+                      .bottom_0()
+                      .w(8)
+                      .h(8)
+                      .rounded_full()
+                      .bg(dotColor)
+                      .border_2()
+                      .border_color(t.chrome)
+                  )
+              )
               .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Cohere HC"))
           )
           .child(
@@ -1426,121 +1448,232 @@ export default class CohereHCMod extends View {
   }
 
   renderHostsTab(t, vm) {
-    if (vm.hosts.length === 0) {
-      return [div().p(10).text_size(12).text_color(t.muted).child("暂无已注册节点。")];
-    }
-    return vm.hosts.map((h) => {
-      const isRenaming = this.renamingHostId === h.id;
-      const shortId = (h.id || "").slice(0, 8);
-      const sshDetail = h.ssh_target
-        ? ` · ${h.ssh_target}${h.ssh_port ? `:${h.ssh_port}` : ""}`
-        : "";
-      return v_flex()
-        .w_full()
-        .p(8)
-        .gap(6)
-        .rounded(6)
-        .bg(t.surface)
-        .border_1()
-        .border_color(isRenaming ? t.accent : t.border)
-        .child(
-          h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(6)
-            .child(
-              div()
-                .flex_1()
-                .min_w_0()
-                .text_size(12)
-                .font_semibold()
-                .text_color(t.foreground)
-                .truncate()
-                .child(h.name || h.id)
-            )
-            .child(
-              h_flex()
-                .items_center()
-                .gap(6)
-                .flex_shrink_0()
-                .child(div().text_size(10).text_color(h.online ? t.done : t.blocked).child(h.online ? "online" : "offline"))
-                .child(
-                  this.pillButton(
-                    t,
-                    `host-rename-btn-${h.id}`,
-                    isRenaming ? "收起" : "改名",
-                    (_e, cx) => {
-                      if (isRenaming) {
-                        this.renameHostState.blur();
-                        this.renamingHostId = null;
-                      } else {
-                        this.renamingHostId = h.id;
-                        this.renameHostState.set_value(h.name || "");
-                        this.renameHostState.focus();
-                      }
-                      cx.notify();
-                    },
-                    { active: isRenaming, disabled: !vm.writesEnabled }
-                  )
-                )
-            )
-        )
-        .child(
-          div()
-            .text_size(11)
-            .text_color(t.muted)
-            .truncate()
-            .child(`${h.transport_mode || "local_hc"} · slots ${h.used_resources?.slots || 0}/${h.total_resources?.slots || 0}${sshDetail}${shortId ? ` · id:${shortId}` : ""}`)
-        )
-        .when(isRenaming, (card) =>
-          card.child(
+    const items = [];
+    if (vm.online && vm.localCoreId && !vm.localHostOnline) {
+      items.push(
+        v_flex()
+          .w_full()
+          .p(10)
+          .gap(6)
+          .rounded(8)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.accent)
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child("本机 (This computer) 尚未接入协调网络"))
+          .child(
+            div()
+              .text_size(11)
+              .text_color(t.muted)
+              .child("点击一键启动反向桥接 worker（免开 sshd，开机连上、合盖秒级离线），与远端节点统一纳管并弹性调度。")
+          )
+          .child(
             h_flex()
               .w_full()
-              .gap(4)
-              .items_center()
-              .child(
-                Input.new(this.renameHostState)
-                  .flex_1()
-                  .min_w_0()
-                  .px(8)
-                  .py(4)
-                  .rounded(5)
-                  .bg(t.background)
-                  .border_1()
-                  .border_color(t.input)
-                  .text_size(12)
-                  .text_color(t.foreground)
-              )
+              .gap(6)
               .child(
                 this.pillButton(
                   t,
-                  `host-rename-save-${h.id}`,
-                  "保存",
+                  "btn-connect-local-worker",
+                  "接入本机 Agent",
                   (_e, cx) => {
-                    const nextName = this.renameHostState.value().trim();
-                    this.renameHostState.blur();
                     cx.spawn(async (cx) => {
-                      const res = await this.ctrl.renameHost(h.id, nextName);
-                      if (res?.ok) {
-                        this.renamingHostId = null;
-                      }
+                      await this.ctrl.connectLocalWorker();
                       cx.notify();
                     });
                   },
                   { primary: true, disabled: !vm.writesEnabled }
                 )
               )
+          )
+      );
+    }
+
+    if (vm.hosts.length === 0) {
+      items.push(div().p(10).text_size(12).text_color(t.muted).child("暂无已注册节点。"));
+      return items;
+    }
+
+    const schedOptions = [
+      { id: "overflow", label: "常驻优先" },
+      { id: "normal", label: "平等调度" },
+      { id: "manual_only", label: "仅面板协同" },
+    ];
+
+    for (const h of vm.hosts) {
+      const isRenaming = this.renamingHostId === h.id;
+      const shortId = (h.id || "").slice(0, 8);
+      const effectiveMode = h.schedule_mode || (h.ephemeral ? "overflow" : "normal");
+      const sshDetail = h.ssh_target
+        ? ` · ${h.ssh_target}${h.ssh_port ? `:${h.ssh_port}` : ""}`
+        : "";
+      const roleTag = h.ephemeral ? "临时" : "常驻";
+      items.push(
+        v_flex()
+          .w_full()
+          .p(8)
+          .gap(6)
+          .rounded(6)
+          .bg(t.surface)
+          .border_1()
+          .border_color(isRenaming ? t.accent : t.border)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .gap(6)
               .child(
-                this.pillButton(t, `host-rename-cancel-${h.id}`, "取消", (_e, cx) => {
-                  this.renameHostState.blur();
-                  this.renamingHostId = null;
-                  cx.notify();
-                })
+                h_flex()
+                  .flex_1()
+                  .min_w_0()
+                  .items_center()
+                  .gap(6)
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w_0()
+                      .text_size(12)
+                      .font_semibold()
+                      .text_color(t.foreground)
+                      .truncate()
+                      .child(h.name || h.id)
+                  )
+                  .child(
+                    div()
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.raised)
+                      .text_size(10)
+                      .flex_shrink_0()
+                      .text_color(h.ephemeral ? (t.working || t.accent) : t.muted)
+                      .child(roleTag)
+                  )
+              )
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(6)
+                  .flex_shrink_0()
+                  .child(div().text_size(10).text_color(h.online ? t.done : t.blocked).child(h.online ? "online" : "offline"))
+                  .child(
+                    this.pillButton(
+                      t,
+                      `host-rename-btn-${h.id}`,
+                      isRenaming ? "收起" : "改名",
+                      (_e, cx) => {
+                        if (isRenaming) {
+                          this.renameHostState.blur();
+                          this.renamingHostId = null;
+                        } else {
+                          this.renamingHostId = h.id;
+                          this.renameHostState.set_value(h.name || "");
+                          this.renameHostState.focus();
+                        }
+                        cx.notify();
+                      },
+                      { active: isRenaming, disabled: !vm.writesEnabled }
+                    )
+                  )
               )
           )
-        );
-    });
+          .child(
+            div()
+              .text_size(11)
+              .text_color(t.muted)
+              .truncate()
+              .child(`${h.transport_mode || "local_hc"} · slots ${h.used_resources?.slots || 0}/${h.total_resources?.slots || 0}${sshDetail}${shortId ? ` · id:${shortId}` : ""}`)
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .gap(4)
+              .flex_wrap()
+              .children(
+                schedOptions.map((opt) =>
+                  this.pillButton(
+                    t,
+                    `host-mode-${h.id}-${opt.id}`,
+                    opt.label,
+                    (_e, cx) => {
+                      cx.spawn(async (cx) => {
+                        await this.ctrl.configureHost(h.id, { schedule_mode: opt.id });
+                        cx.notify();
+                      });
+                    },
+                    { active: effectiveMode === opt.id, disabled: !vm.writesEnabled }
+                  )
+                )
+              )
+              .child(
+                this.pillButton(
+                  t,
+                  `host-ephem-${h.id}`,
+                  h.ephemeral ? "☑ 临时节点" : "☐ 常驻节点",
+                  (_e, cx) => {
+                    const nextEphem = !h.ephemeral;
+                    cx.spawn(async (cx) => {
+                      await this.ctrl.configureHost(h.id, {
+                        ephemeral: nextEphem,
+                        ...(nextEphem && !h.schedule_mode ? { schedule_mode: "overflow" } : {}),
+                      });
+                      cx.notify();
+                    });
+                  },
+                  { active: Boolean(h.ephemeral), disabled: !vm.writesEnabled }
+                )
+              )
+          )
+          .when(isRenaming, (card) =>
+            card.child(
+              h_flex()
+                .w_full()
+                .gap(4)
+                .items_center()
+                .child(
+                  Input.new(this.renameHostState)
+                    .flex_1()
+                    .min_w_0()
+                    .px(8)
+                    .py(4)
+                    .rounded(5)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.input)
+                    .text_size(12)
+                    .text_color(t.foreground)
+                )
+                .child(
+                  this.pillButton(
+                    t,
+                    `host-rename-save-${h.id}`,
+                    "保存",
+                    (_e, cx) => {
+                      const nextName = this.renameHostState.value().trim();
+                      this.renameHostState.blur();
+                      cx.spawn(async (cx) => {
+                        const res = await this.ctrl.renameHost(h.id, nextName);
+                        if (res?.ok) {
+                          this.renamingHostId = null;
+                        }
+                        cx.notify();
+                      });
+                    },
+                    { primary: true, disabled: !vm.writesEnabled }
+                  )
+                )
+                .child(
+                  this.pillButton(t, `host-rename-cancel-${h.id}`, "取消", (_e, cx) => {
+                    this.renameHostState.blur();
+                    this.renamingHostId = null;
+                    cx.notify();
+                  })
+                )
+            )
+          )
+      );
+    }
+    return items;
   }
 
   renderArtifactsTab(t, vm) {

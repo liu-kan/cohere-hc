@@ -118,28 +118,52 @@ type ResourceSpec struct {
 	MemoryMB int `json:"memory_mb"`
 }
 
+// HostScheduleMode controls how an execution host participates in automatic DAG scheduling.
+type HostScheduleMode string
+
+const (
+	HostScheduleNormal     HostScheduleMode = "normal"
+	HostScheduleOverflow   HostScheduleMode = "overflow"
+	HostScheduleManualOnly HostScheduleMode = "manual_only"
+)
+
 // Host represents a node identified permanently by its hc core.id.
 type Host struct {
-	ID                      string       `json:"id"` // hc core.id
-	Name                    string       `json:"name"`
-	HCMachineName           string       `json:"hc_machine_name"` // empty for coordinator local host
-	TransportMode           string       `json:"transport_mode,omitempty"` // local_hc | hc_machine | ssh_hc
-	SSHTarget               string       `json:"ssh_target,omitempty"`     // e.g. user@node-c.tailnet.ts.net
-	SSHPort                 int          `json:"ssh_port,omitempty"`       // optional non-22 SSH port (0 = default/ssh_config)
-	HCBinary                string       `json:"hc_binary,omitempty"`      // default "hc"
-	HCSession               string       `json:"hc_session,omitempty"`     // optional remote HC_SESSION
-	Generation              uint32       `json:"generation"`
-	Online                  bool         `json:"online"`
-	KeepsRunningAfterLogout *bool        `json:"keeps_running_after_logout,omitempty"`
-	LogoutLingerUser        string       `json:"logout_linger_user,omitempty"`
-	HCVersion               string       `json:"hc_version,omitempty"`
-	TotalResources          ResourceSpec `json:"total_resources"`
-	UsedResources           ResourceSpec `json:"used_resources"`
-	AvailableTools          []string     `json:"available_tools"`
-	AllowedModels           []string     `json:"allowed_models"` // host-level configured services (never widens project policy)
-	LastSeenAt              time.Time    `json:"last_seen_at"`
-	CreatedAt               time.Time    `json:"created_at"`
-	UpdatedAt               time.Time    `json:"updated_at"`
+	ID                      string           `json:"id"` // hc core.id
+	Name                    string           `json:"name"`
+	HCMachineName           string           `json:"hc_machine_name"`           // empty for coordinator local host
+	TransportMode           string           `json:"transport_mode,omitempty"`  // local_hc | hc_machine | ssh_hc | reverse_hc
+	SSHTarget               string           `json:"ssh_target,omitempty"`      // e.g. user@node-c.tailnet.ts.net
+	SSHPort                 int              `json:"ssh_port,omitempty"`        // optional non-22 SSH port (0 = default/ssh_config)
+	HCBinary                string           `json:"hc_binary,omitempty"`       // default "hc"
+	HCSession               string           `json:"hc_session,omitempty"`      // optional remote HC_SESSION
+	Ephemeral               bool             `json:"ephemeral,omitempty"`       // laptop / intermittent workstation
+	ScheduleMode            HostScheduleMode `json:"schedule_mode,omitempty"`   // normal | overflow | manual_only
+	Generation              uint32           `json:"generation"`
+	Online                  bool             `json:"online"`
+	KeepsRunningAfterLogout *bool            `json:"keeps_running_after_logout,omitempty"`
+	LogoutLingerUser        string           `json:"logout_linger_user,omitempty"`
+	HCVersion               string           `json:"hc_version,omitempty"`
+	TotalResources          ResourceSpec     `json:"total_resources"`
+	UsedResources           ResourceSpec     `json:"used_resources"`
+	AvailableTools          []string         `json:"available_tools"`
+	AllowedModels           []string         `json:"allowed_models"` // host-level configured services (never widens project policy)
+	LastSeenAt              time.Time        `json:"last_seen_at"`
+	CreatedAt               time.Time        `json:"created_at"`
+	UpdatedAt               time.Time        `json:"updated_at"`
+}
+
+// EffectiveScheduleMode returns the resolved scheduling policy for this host.
+func (h Host) EffectiveScheduleMode() HostScheduleMode {
+	switch h.ScheduleMode {
+	case HostScheduleNormal, HostScheduleOverflow, HostScheduleManualOnly:
+		return h.ScheduleMode
+	default:
+		if h.Ephemeral {
+			return HostScheduleOverflow
+		}
+		return HostScheduleNormal
+	}
 }
 
 // FreeResources returns remaining available capacity.
@@ -510,11 +534,12 @@ type PanelInfo struct {
 type PanelCallStatus string
 
 const (
-	PanelCallWaiting  PanelCallStatus = "waiting"
-	PanelCallBlocked  PanelCallStatus = "blocked"
-	PanelCallReplied  PanelCallStatus = "replied"
-	PanelCallFailed   PanelCallStatus = "failed"
-	PanelCallCanceled PanelCallStatus = "canceled"
+	PanelCallWaiting      PanelCallStatus = "waiting"
+	PanelCallBlocked      PanelCallStatus = "blocked"
+	PanelCallPendingReply PanelCallStatus = "pending_reply"
+	PanelCallReplied      PanelCallStatus = "replied"
+	PanelCallFailed       PanelCallStatus = "failed"
+	PanelCallCanceled     PanelCallStatus = "canceled"
 )
 
 // PanelCall is a Raft-replicated record of one agent panel calling another (same node or cross-node),

@@ -4,10 +4,11 @@ set -euo pipefail
 # Standalone cohere-hc role-based installer (V2 elastic single/cluster + witness).
 # Roles:
 #   --role local       Install binary + Herdr Mod/Layout + local single-node coordinator service
-#   --role desktop     Install binary + Herdr Mod/Layout only
+#   --role desktop     Install binary + Herdr Mod/Layout only (add --with-worker for zero-sshd outbound worker)
+#   --role worker      Install binary + outbound reverse_hc worker service (zero sshd; ideal for macOS/laptops)
 #   --role coordinator Install binary + coordinator user service (supports single or Raft cluster)
 #   --role witness     Install binary + lightweight Raft voting witness service (zero hc, no scheduling)
-# Note: Execution nodes do NOT need this installer — they only require `hc`.
+# Note: Passive SSH execution nodes do NOT need this installer — they only require `hc`.
 
 ROLE="local"
 PREFIX="${COHERE_HC_BIN_DIR:-$HOME/.local/bin}"
@@ -27,6 +28,7 @@ ADVERTISE_HTTP=""
 BOOTSTRAP=0
 JOIN_URL=""
 INSTALL_SKILLS=0
+WITH_WORKER=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -47,8 +49,9 @@ while [[ $# -gt 0 ]]; do
     --bootstrap) BOOTSTRAP=1; shift ;;
     --join) JOIN_URL="$2"; shift 2 ;;
     --install-skills) INSTALL_SKILLS=1; shift ;;
+    --with-worker) WITH_WORKER=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--role local|desktop|coordinator|witness] [--mode single|cluster] [--transport auto|hc|ssh]"
+      echo "Usage: $0 [--role local|desktop|worker|coordinator|witness] [--with-worker] [--mode single|cluster] [--transport auto|hc|ssh]"
       echo "          [--ssh-bin PATH] [--ssh-port PORT] [--listen ADDR] [--raft-addr ADDR] [--advertise-http URL] [--node-id ID] [--bootstrap | --join URL]"
       echo "          [--install-skills] [--bin-dir DIR] [--state-dir DIR]"
       exit 0
@@ -169,6 +172,53 @@ EOF
 </plist>
 EOF
     echo "Wrote launchd plist -> $PLIST_DIR/${PLIST_LABEL}.plist"
+  fi
+fi
+
+if [[ "$ROLE" == "worker" || "$WITH_WORKER" -eq 1 ]]; then
+  echo "[3b/3] Generating outbound reverse_hc worker service configuration..."
+  OS="$(uname -s)"
+  if [[ "$OS" == "Linux" ]]; then
+    UNIT_DIR="$HOME/.config/systemd/user"
+    mkdir -p "$UNIT_DIR"
+    cat > "$UNIT_DIR/cohere-hc-worker.service" <<EOF
+[Unit]
+Description=Cohere HC Outbound Worker Bridge (ephemeral reverse_hc)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$PREFIX/cohere-hc worker --ephemeral=true --schedule-mode overflow
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+    echo "Wrote systemd user unit -> $UNIT_DIR/cohere-hc-worker.service"
+    echo "To enable: systemctl --user daemon-reload && systemctl --user enable --now cohere-hc-worker.service"
+  elif [[ "$OS" == "Darwin" ]]; then
+    PLIST_DIR="$HOME/Library/LaunchAgents"
+    mkdir -p "$PLIST_DIR"
+    cat > "$PLIST_DIR/dev.cohere.hc.worker.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.cohere.hc.worker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>exec "$PREFIX/cohere-hc" worker --ephemeral=true --schedule-mode overflow</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+EOF
+    echo "Wrote launchd plist -> $PLIST_DIR/dev.cohere.hc.worker.plist"
+    echo "To enable: launchctl load -w $PLIST_DIR/dev.cohere.hc.worker.plist"
   fi
 fi
 

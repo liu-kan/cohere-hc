@@ -683,3 +683,229 @@ func TestListPanelsPrefersForegroundLiveCwd(t *testing.T) {
 		t.Fatalf("expected live foreground cwd, got %+v", listed.Panels)
 	}
 }
+
+func TestReverseWorkerBridgeDualFallbackAndDeferredSleepAutoReply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "cohere.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// Remote always-on GPU server (simulated via MockTransport as ssh_hc).
+	serverMT := transport.NewMockTransport()
+	serverMT.AddHost(transport.HostIdentity{CoreID: "core-gpu", CoreName: "gpu.pve", Online: true}, "")
+
+	// Intermittent MacBook local herdr-core (served solely over outbound reverse_hc worker bridge).
+	macMT := transport.NewMockTransport()
+	macID := transport.HostIdentity{CoreID: "core-mac", CoreName: "localhost", Online: true}
+	macMT.AddHost(macID, "")
+	// Pre-populate a local terminal + internal cohere.worker=1 daemon terminal (must be hidden from ListPanels).
+	macTerm, err := macMT.RunTerminal(ctx, transport.HostTarget{HostID: "core-mac"}, transport.RunTerminalReq{
+		Argv: []string{"zsh"}, Cwd: "/Users/liuk/src/loomr",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = macMT.RunTerminal(ctx, transport.HostTarget{HostID: "core-mac"}, transport.RunTerminalReq{
+		Argv: []string{"cohere-hc", "worker"}, Labels: map[string]string{"cohere.worker": "1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	revHub := transport.NewReverseWorkerHub(5 * time.Second)
+	coord := api.NewCoordinator(st, &reverseTestRouter{gpu: serverMT, rev: revHub}, dir)
+	coord.ReverseHub = revHub
+
+	// Register always-on GPU host with a running worker panel.
+	if err := st.UpsertHost(ctx, domain.Host{
+		ID: "core-gpu", Name: "gpu.pve", TransportMode: "ssh_hc", SSHTarget: "liuk@100.64.0.1", Online: true, TotalResources: domain.ResourceSpec{Slots: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gpuPanel, err := serverMT.RunTerminal(ctx, transport.HostTarget{HostID: "core-gpu"}, transport.RunTerminalReq{
+		Argv: []string{"claude"}, Name: "gpu-worker", Labels: map[string]string{"cohere.panel": "1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tokens := api.ServerTokens{HumanToken: "h-tok-rev", AgentToken: "a-tok-rev", ClusterSecret: "c-sec-rev"}
+	srv := httptest.NewServer(api.NewServer(coord, tokens).Handler())
+	defer srv.Close()
+
+	cli := api.NewClient(api.ClientConfig{CoordinatorURL: srv.URL, Token: tokens.HumanToken, Role: domain.RoleHuman, ActorName: "liuk"})
+
+	// Start simulated outbound worker loop for core-mac.
+	startWorker := func() func() {
+		wCtx, wCancel := context.WithCancel(ctx)
+		if _, err := cli.WorkerRegister(wCtx, api.WorkerRegisterRequest{
+			Identity:     macID,
+			Name:         "macbook-m1",
+			ScheduleMode: domain.HostScheduleOverflow,
+		}); err != nil {
+			t.Fatalf("WorkerRegister: %v", err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for wCtx.Err() == nil {
+				req, pErr := cli.WorkerPoll(wCtx, "core-mac", 300)
+				if pErr != nil || req == nil {
+					continue
+				}
+				resp := transport.ExecuteReverseRPC(wCtx, macMT, "core-mac", *req)
+				_ = cli.WorkerRespond(wCtx, "core-mac", resp)
+			}
+		}()
+		return func() {
+			wCancel()
+			<-done
+			_ = cli.WorkerUnregister(context.Background(), "core-mac")
+		}
+	}
+
+	stopWorker1 := startWorker()
+
+	// 1. Custom rename persists across worker re-registrations on the same core.id.
+	if _, err := cli.Command(ctx, "ren-mac", "host.configure", map[string]any{
+		"host_id": "core-mac", "name": "liuk-mbp",
+	}); err != nil {
+		t.Fatalf("rename mac: %v", err)
+	}
+
+	// 2. ListPanels over reverse_hc returns mac user terminal (and hides cohere.worker=1 daemon).
+	listed, err := cli.Panels(ctx, "core-mac", false)
+	if err != nil {
+		t.Fatalf("ListPanels core-mac: %v", err)
+	}
+	if len(listed.Panels) != 1 || listed.Panels[0].Address != macTerm.Address || listed.Panels[0].HostName != "liuk-mbp" {
+		t.Fatalf("expected 1 user panel on liuk-mbp (worker hidden), got %+v", listed.Panels)
+	}
+
+	// 3. Rename & send to Mac local panel over reverse_hc.
+	if _, err := cli.Command(ctx, "ren-mac-term", "panel.rename", map[string]any{
+		"host_id": "core-mac", "terminal": macTerm.Address, "name": "mac-lead",
+	}); err != nil {
+		t.Fatalf("panel.rename over reverse_hc: %v", err)
+	}
+
+	// 4. Mac calls GPU worker with auto_reply=true, then Mac closes lid (WorkerUnregister)!
+	callResp, err := cli.Command(ctx, "call-mac-gpu", "panel.call", api.CallPanelRequest{
+		SourceHostID: "core-mac", SourceTerminal: macTerm.Address,
+		TargetHostID: "core-gpu", TargetTerminal: gpuPanel.Address,
+		Prompt: "Train overnight", AutoReply: true,
+	})
+	if err != nil {
+		t.Fatalf("panel.call mac->gpu: %v", err)
+	}
+	var pc domain.PanelCall
+	_ = json.Unmarshal(callResp.Result, &pc)
+
+	stopWorker1()
+	macHost, _ := st.GetHost(ctx, "core-mac")
+	if macHost.Online {
+		t.Fatalf("expected core-mac offline immediately after WorkerUnregister")
+	}
+
+	// 5. GPU finishes while Mac is asleep -> call MUST enter pending_reply with captured output!
+	serverMT.EmitOSC("core-gpu", gpuPanel.Address, transport.OSCStatus{State: "working"})
+	serverMT.SetScreen("core-gpu", gpuPanel.Address, "Training done: loss=0.042\n")
+	serverMT.EmitOSC("core-gpu", gpuPanel.Address, transport.OSCStatus{State: "done"})
+	if err := coord.StepOnce(ctx); err != nil {
+		t.Fatalf("StepOnce while mac asleep: %v", err)
+	}
+	pendingCall, err := st.GetPanelCall(ctx, pc.ID)
+	if err != nil || pendingCall.Status != domain.PanelCallPendingReply || !strings.Contains(pendingCall.ReplyText, "loss=0.042") {
+		t.Fatalf("expected pending_reply queued while mac asleep, got %+v err=%v", pendingCall, err)
+	}
+
+	// 6. Mac wakes up and worker reconnects -> custom name preserved AND queued reply auto-delivered!
+	stopWorker2 := startWorker()
+	defer stopWorker2()
+	macHost2, _ := st.GetHost(ctx, "core-mac")
+	if !macHost2.Online || macHost2.Name != "liuk-mbp" || !macHost2.Ephemeral {
+		t.Fatalf("expected reconnected mac online with preserved name liuk-mbp & ephemeral=true, got %+v", macHost2)
+	}
+
+	if err := coord.StepOnce(ctx); err != nil {
+		t.Fatalf("StepOnce after mac wake: %v", err)
+	}
+	doneCall, err := st.GetPanelCall(ctx, pc.ID)
+	if err != nil || doneCall.Status != domain.PanelCallReplied {
+		t.Fatalf("expected pending_reply delivered after mac wake, got %+v err=%v", doneCall, err)
+	}
+	var delivered bool
+	for _, msg := range macMT.GetSentMessages() {
+		if msg.Terminal == macTerm.Address && strings.Contains(msg.Text, "loss=0.042") {
+			delivered = true
+		}
+	}
+	if !delivered {
+		t.Fatalf("expected queued reply injected into mac terminal %s, got %+v", macTerm.Address, macMT.GetSentMessages())
+	}
+}
+
+type reverseTestRouter struct {
+	gpu *transport.MockTransport
+	rev *transport.ReverseWorkerHub
+}
+
+func (r *reverseTestRouter) pick(target transport.HostTarget) transport.NodeTransport {
+	if r.rev.HasActiveSession(target.HostID) || target.TransportMode == "reverse_hc" {
+		return r.rev
+	}
+	return r.gpu
+}
+func (r *reverseTestRouter) ProbeHost(ctx context.Context, target transport.HostTarget) (transport.HostIdentity, error) {
+	return r.pick(target).ProbeHost(ctx, target)
+}
+func (r *reverseTestRouter) ListMachines(ctx context.Context) ([]transport.MachineSnapshot, error) {
+	return nil, nil
+}
+func (r *reverseTestRouter) RunTerminal(ctx context.Context, target transport.HostTarget, req transport.RunTerminalReq) (transport.TerminalHandle, error) {
+	return r.pick(target).RunTerminal(ctx, target, req)
+}
+func (r *reverseTestRouter) ListTerminals(ctx context.Context, target transport.HostTarget, labels map[string]string, includeFinished bool) ([]transport.TerminalInfo, error) {
+	return r.pick(target).ListTerminals(ctx, target, labels, includeFinished)
+}
+func (r *reverseTestRouter) SubscribeEvents(ctx context.Context, labelFilter map[string]string) (<-chan transport.TerminalEvent, error) {
+	return r.rev.SubscribeEvents(ctx, labelFilter)
+}
+func (r *reverseTestRouter) GetTerminal(ctx context.Context, target transport.HostTarget, addr string) (transport.TerminalInfo, error) {
+	return r.pick(target).GetTerminal(ctx, target, addr)
+}
+func (r *reverseTestRouter) ReadTerminal(ctx context.Context, target transport.HostTarget, addr string, lines int) (transport.ReadTerminalResult, error) {
+	return r.pick(target).ReadTerminal(ctx, target, addr, lines)
+}
+func (r *reverseTestRouter) SendTerminal(ctx context.Context, target transport.HostTarget, req transport.SendTerminalReq) (transport.SendTerminalResult, error) {
+	return r.pick(target).SendTerminal(ctx, target, req)
+}
+func (r *reverseTestRouter) LabelTerminal(ctx context.Context, target transport.HostTarget, addr string, labels map[string]string) error {
+	return r.pick(target).LabelTerminal(ctx, target, addr, labels)
+}
+func (r *reverseTestRouter) InterruptTerminal(ctx context.Context, target transport.HostTarget, addr string) error {
+	return r.pick(target).InterruptTerminal(ctx, target, addr)
+}
+func (r *reverseTestRouter) KillTerminal(ctx context.Context, target transport.HostTarget, addr string) error {
+	return r.pick(target).KillTerminal(ctx, target, addr)
+}
+func (r *reverseTestRouter) Exec(ctx context.Context, target transport.HostTarget, req transport.ExecReq) (transport.ExecResp, error) {
+	return r.pick(target).Exec(ctx, target, req)
+}
+func (r *reverseTestRouter) VerifyMount(ctx context.Context, target transport.HostTarget, mount domain.HostMount, checkRelPaths []string) (transport.MountVerifyResult, error) {
+	return r.pick(target).VerifyMount(ctx, target, mount, checkRelPaths)
+}
+func (r *reverseTestRouter) PullFileChunk(ctx context.Context, target transport.HostTarget, absPath string, offset int64, length int64) ([]byte, error) {
+	return r.pick(target).PullFileChunk(ctx, target, absPath, offset, length)
+}
+func (r *reverseTestRouter) PushFileChunk(ctx context.Context, target transport.HostTarget, stagingPath string, offset int64, data []byte) error {
+	return r.pick(target).PushFileChunk(ctx, target, stagingPath, offset, data)
+}
+func (r *reverseTestRouter) FinalizeStagedFile(ctx context.Context, target transport.HostTarget, stagingPath, destPath, expectedSHA256 string) error {
+	return r.pick(target).FinalizeStagedFile(ctx, target, stagingPath, destPath, expectedSHA256)
+}

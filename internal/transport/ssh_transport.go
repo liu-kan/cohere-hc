@@ -110,7 +110,22 @@ func (s *SSHDirectTransport) remoteCommand(target HostTarget, subArgs ...string)
 		hcBin = "hc"
 	}
 	args := make([]string, 0, len(s.SSHArgs)+len(subArgs)+6)
-	args = append(args, s.SSHArgs...)
+	if len(s.SSHArgs) > 0 && target.Ephemeral {
+		for _, a := range s.SSHArgs {
+			switch a {
+			case "ConnectTimeout=10":
+				args = append(args, "ConnectTimeout=2")
+			case "ServerAliveInterval=15":
+				args = append(args, "ServerAliveInterval=5")
+			case "ServerAliveCountMax=3":
+				args = append(args, "ServerAliveCountMax=2")
+			default:
+				args = append(args, a)
+			}
+		}
+	} else {
+		args = append(args, s.SSHArgs...)
+	}
 	if port > 0 {
 		args = append(args, "-p", strconv.Itoa(port))
 	}

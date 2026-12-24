@@ -129,9 +129,26 @@ cohere-hc coord serve --mode cluster --witness --transport ssh \
 Register execution nodes (which only need `hc` installed and standard `sshd` reachable over Tailscale/LAN via your configured system `ssh` binary; supports non-22 SSH ports via `--ssh-port`, `user@host:port`, `ssh://user@host:port`, or auto-inherited from cluster peer `--ssh-port`):
 
 ```bash
+# Always-on SSH execution node
 cohere-hc host add --ssh liuk@gpu-c.tailnet.ts.net --ssh-port 2222 --slots 4 --gpu 1 --models local-llm
+
+# Intermittent laptop / macOS node — dual-compatible routes (share the same permanent core.id):
+#   Route B (Zero-sshd outbound reverse bridge, recommended for personal Macs):
+#     Click "接入本机 Agent" in the Herdr Mod Hosts tab, run:
+cohere-hc worker --name macbook --ephemeral=true --schedule-mode overflow
+#     Or auto-start at login via LaunchAgent / systemd user service:
+./scripts/install.sh --role desktop --with-worker
+#   Route A (Inbound Tailscale/OpenSSH with fast offline detection & wake):
+cohere-hc host add --ssh liuk@macbook.tailnet.ts.net --name macbook --ephemeral --schedule-mode overflow
+
 cohere-hc coord cluster status
 ```
+
+**Ephemeral scheduling modes (`--schedule-mode`, switchable live in `Hosts` tab)**:
+- `overflow` (default for `ephemeral` hosts): always-on `normal` nodes run tasks first; ephemeral nodes absorb overflow automatically when servers are busy or explicitly targeted.
+- `normal`: participates equally with always-on servers while online.
+- `manual_only`: excluded from automatic batch queue dispatch, but fully managed in `Panels` for cross-node messaging/calls and manual spawning.
+- If a laptop sleeps during a cross-node `panel.call` auto-reply, the finished result is queued as `pending_reply` in Raft and auto-delivered once the laptop wakes up and reconnects.
 
 ### Cross-Node Agent Panel Control (UI & CLI)
 

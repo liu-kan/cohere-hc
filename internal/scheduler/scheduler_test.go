@@ -170,3 +170,82 @@ func TestBusyQueueAndAutoSupersedeOnRecovery(t *testing.T) {
 		t.Fatalf("expected old busy card to be superseded, got %s", oldCard.Status)
 	}
 }
+
+func TestEphemeralOverflowAndManualOnlyScheduling(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st)
+
+	// Always-on server (1 slot, normal tier=0).
+	_ = st.UpsertHost(ctx, domain.Host{
+		ID:             "host-srv",
+		Name:           "gpu.pve",
+		Online:         true,
+		TotalResources: domain.ResourceSpec{Slots: 1},
+	})
+	// Ephemeral Mac laptop (2 slots, default overflow tier=1).
+	_ = st.UpsertHost(ctx, domain.Host{
+		ID:             "host-mac",
+		Name:           "macbook-m1",
+		Ephemeral:      true,
+		ScheduleMode:   domain.HostScheduleOverflow,
+		Online:         true,
+		TotalResources: domain.ResourceSpec{Slots: 2},
+	})
+	// Manual-only ephemeral node (excluded from untargeted queue tasks).
+	_ = st.UpsertHost(ctx, domain.Host{
+		ID:             "host-manual",
+		Name:           "ipad-node",
+		Ephemeral:      true,
+		ScheduleMode:   domain.HostScheduleManualOnly,
+		Online:         true,
+		TotalResources: domain.ResourceSpec{Slots: 2},
+	})
+
+	proj, _ := st.CreateProject(ctx, domain.Project{
+		Name:         "elastic",
+		AllowedHosts: []string{"host-srv", "host-mac", "host-manual"},
+	})
+	goal, _ := st.CreateGoal(ctx, domain.Goal{ProjectID: proj.ID, Title: "Overflow"})
+	_, planApp, _ := st.CreatePlanRevision(ctx, goal.ID, "v1", []domain.Task{
+		{ID: "t1", Title: "Primary", Command: []string{"echo", "1"}},
+		{ID: "t2", Title: "Overflow", Command: []string{"echo", "2"}},
+		{ID: "t3", Title: "ExplicitManual", Command: []string{"echo", "3"}, AllowedHosts: []string{"host-manual"}},
+	}, nil)
+	_, _ = st.ApprovePlanRevisionTx(ctx, "c-plan", planApp.ID, "alice")
+
+	// t1 must prefer always-on host-srv; t2 must automatically overflow to host-mac (no busy card!);
+	// t3 explicitly targets host-manual and must claim host-manual.
+	claims, err := sched.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]string)
+	for _, cl := range claims {
+		got[cl.Task.ID] = cl.Host.ID
+	}
+	if got["t1"] != "host-srv" {
+		t.Fatalf("expected t1 on always-on host-srv, got %v", got)
+	}
+	if got["t2"] != "host-mac" {
+		t.Fatalf("expected t2 overflow to ephemeral host-mac, got %v", got)
+	}
+	if got["t3"] != "host-manual" {
+		t.Fatalf("expected explicitly targeted t3 on host-manual, got %v", got)
+	}
+
+	// Untargeted task when only manual_only host is online must NOT auto-claim.
+	_ = st.SetHostOnline(ctx, "host-srv", false)
+	_ = st.SetHostOnline(ctx, "host-mac", false)
+	eval, err := sched.EvaluateTask(ctx, domain.Task{ID: "t-untargeted", ProjectID: proj.ID, Command: []string{"echo", "x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eval.ReadyCandidates) != 0 {
+		t.Fatalf("expected manual_only host excluded from untargeted ready candidates, got %+v", eval.ReadyCandidates)
+	}
+}

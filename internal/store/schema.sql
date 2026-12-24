@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS hosts (
     ssh_port INTEGER NOT NULL DEFAULT 0,
     hc_binary TEXT NOT NULL DEFAULT '',
     hc_session TEXT NOT NULL DEFAULT '',
+    ephemeral INTEGER NOT NULL DEFAULT 0,
+    schedule_mode TEXT NOT NULL DEFAULT '',
     generation INTEGER NOT NULL DEFAULT 0,
     online INTEGER NOT NULL DEFAULT 0,
     keeps_running_after_logout INTEGER,

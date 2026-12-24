@@ -19,17 +19,21 @@ import (
 // Coordinator orchestrates host discovery, scheduling, transfers, execution, and reconciliation.
 // In cluster mode, only the active non-witness Raft Leader runs orchestration loops.
 type Coordinator struct {
-	Store     *store.Store
-	Applier   cluster.Applier
-	Transport transport.NodeTransport
-	Transfer  *transfer.Engine
-	Scheduler *scheduler.Scheduler
-	Runner    *runner.Runner
-	StateDir  string
+	Store      *store.Store
+	Applier    cluster.Applier
+	Transport  transport.NodeTransport
+	ReverseHub *transport.ReverseWorkerHub
+	Transfer   *transfer.Engine
+	Scheduler  *scheduler.Scheduler
+	Runner     *runner.Runner
+	StateDir   string
 
-	LocalCoreID string
-	wakeCh      chan struct{}
-	mu          sync.Mutex
+	LocalCoreID    string
+	leaderSince    time.Time
+	lastSSHProbeAt time.Time
+	lastHBWakeAt   time.Time
+	wakeCh         chan struct{}
+	mu             sync.Mutex
 }
 
 func NewCoordinator(st *store.Store, tr transport.NodeTransport, stateDir string) *Coordinator {
@@ -106,6 +110,9 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 	// 1. Probe local hc (ignored cleanly when coordinator runs in zero-hc pure SSH mode).
 	if id, err := c.Transport.ProbeHost(ctx, transport.HostTarget{TransportMode: "local_hc"}); err == nil && id.CoreID != "" {
 		c.LocalCoreID = id.CoreID
+		if hyb, ok := c.Transport.(*transport.HybridTransport); ok {
+			hyb.LocalCoreID = id.CoreID
+		}
 		existing, gErr := c.Store.GetHost(ctx, id.CoreID)
 		cst := c.Applier.Status()
 		hostName := id.CoreName
@@ -135,7 +142,12 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 			h.UsedResources = existing.UsedResources
 			h.AvailableTools = existing.AvailableTools
 			h.AllowedModels = existing.AllowedModels
+			h.SSHTarget = existing.SSHTarget
 			h.SSHPort = existing.SSHPort
+			h.HCBinary = existing.HCBinary
+			h.HCSession = existing.HCSession
+			h.Ephemeral = existing.Ephemeral
+			h.ScheduleMode = existing.ScheduleMode
 		}
 		// Inherit this coordinator's announced SSH port if set in cluster_peers / status.
 		for _, p := range cst.Peers {
@@ -180,7 +192,12 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 				h.AvailableTools = existing.AvailableTools
 				h.AllowedModels = existing.AllowedModels
 				h.Generation = existing.Generation
+				h.SSHTarget = existing.SSHTarget
 				h.SSHPort = existing.SSHPort
+				h.HCBinary = existing.HCBinary
+				h.HCSession = existing.HCSession
+				h.Ephemeral = existing.Ephemeral
+				h.ScheduleMode = existing.ScheduleMode
 			}
 			_ = c.ApplyCmd(ctx, "host.upsert", "", "system", h)
 		}
@@ -192,7 +209,20 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 			if h.TransportMode != "ssh_hc" && h.SSHTarget == "" {
 				continue
 			}
-			id, err := c.Transport.ProbeHost(ctx, transport.TargetFromHost(h))
+			// Skip SSH probe when the host is already actively connected via reverse_hc.
+			if c.ReverseHub != nil && c.ReverseHub.HasActiveSession(h.ID) {
+				if !h.Online {
+					_ = c.ApplyCmd(ctx, "host.set_online", "", "system", map[string]any{"host_id": h.ID, "online": true})
+				}
+				continue
+			}
+			timeout := 10 * time.Second
+			if h.Ephemeral {
+				timeout = 3 * time.Second
+			}
+			pCtx, cancel := context.WithTimeout(ctx, timeout)
+			id, err := c.Transport.ProbeHost(pCtx, transport.TargetFromHost(h))
+			cancel()
 			if err != nil {
 				if h.Online {
 					_ = c.ApplyCmd(ctx, "host.set_online", "", "system", map[string]any{"host_id": h.ID, "online": false})
@@ -212,6 +242,114 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 	return c.Store.ListHosts(ctx)
 }
 
+// ReconcileHostsHealth expires dead reverse_hc worker leases and periodically re-probes
+// ephemeral or offline ssh_hc hosts with tight timeouts so laptops sleep/wake seamlessly.
+func (c *Coordinator) ReconcileHostsHealth(ctx context.Context) {
+	if !c.Applier.IsLeader() || c.Applier.IsWitness() {
+		return
+	}
+	now := time.Now()
+	expiredSet := make(map[string]bool)
+	if c.ReverseHub != nil {
+		for _, id := range c.ReverseHub.ExpiredHostIDs(now) {
+			expiredSet[id] = true
+		}
+	}
+
+	hosts, err := c.Store.ListHosts(ctx)
+	if err != nil {
+		return
+	}
+
+	markOfflineOrSSHFallback := func(h domain.Host) {
+		if h.SSHTarget != "" {
+			pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			_, pErr := c.Transport.ProbeHost(pCtx, transport.TargetFromHost(h))
+			cancel()
+			if pErr == nil {
+				if !h.Online {
+					_ = c.ApplyCmd(ctx, "host.set_online", "", "system", map[string]any{"host_id": h.ID, "online": true})
+				}
+				return
+			}
+		}
+		if h.Online {
+			_ = c.ApplyCmd(ctx, "host.set_online", "", "system", map[string]any{"host_id": h.ID, "online": false})
+		}
+	}
+
+	for _, h := range hosts {
+		if expiredSet[h.ID] {
+			markOfflineOrSSHFallback(h)
+			continue
+		}
+		// After leader failover grace window, mark stale reverse_hc hosts offline if worker didn't reconnect.
+		if h.TransportMode == "reverse_hc" && h.Online && (c.ReverseHub == nil || !c.ReverseHub.HasActiveSession(h.ID)) {
+			if !c.leaderSince.IsZero() && now.Sub(c.leaderSince) > 20*time.Second && now.Sub(h.LastSeenAt) > 20*time.Second {
+				markOfflineOrSSHFallback(h)
+			}
+		}
+	}
+
+	// Periodic lightweight probe for ephemeral or offline SSH hosts.
+	if now.Sub(c.lastSSHProbeAt) >= 15*time.Second {
+		c.lastSSHProbeAt = now
+		for _, h := range hosts {
+			if h.SSHTarget == "" {
+				continue
+			}
+			if !h.Ephemeral && h.Online {
+				continue
+			}
+			if c.ReverseHub != nil && c.ReverseHub.HasActiveSession(h.ID) {
+				continue
+			}
+			pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			id, pErr := c.Transport.ProbeHost(pCtx, transport.TargetFromHost(h))
+			cancel()
+			if pErr == nil && id.Online {
+				if !h.Online {
+					h.Online = true
+					h.Generation = id.Generation
+					h.HCVersion = id.HCVersion
+					h.LastSeenAt = now.UTC()
+					_ = c.ApplyCmd(ctx, "host.upsert", "", "system", h)
+				}
+			} else if h.Online {
+				_ = c.ApplyCmd(ctx, "host.set_online", "", "system", map[string]any{"host_id": h.ID, "online": false})
+			}
+		}
+	}
+}
+
+// WakeEphemeralSSHProbe triggers a debounced background SyncHosts when a herdr-app heartbeat arrives
+// while an ephemeral SSH host is marked offline.
+func (c *Coordinator) WakeEphemeralSSHProbe(ctx context.Context) {
+	c.mu.Lock()
+	if time.Since(c.lastHBWakeAt) < 5*time.Second {
+		c.mu.Unlock()
+		return
+	}
+	c.lastHBWakeAt = time.Now()
+	c.mu.Unlock()
+
+	hosts, err := c.Store.ListHosts(ctx)
+	if err != nil {
+		return
+	}
+	for _, h := range hosts {
+		if h.Ephemeral && !h.Online && h.SSHTarget != "" {
+			go func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_, _ = c.SyncHosts(bgCtx)
+				c.Wake()
+			}()
+			return
+		}
+	}
+}
+
 // StepOnce runs one complete reconciliation + scheduling + launch + cleanup pass on the active Leader.
 func (c *Coordinator) StepOnce(ctx context.Context) error {
 	if !c.Applier.IsLeader() || c.Applier.IsWitness() {
@@ -224,6 +362,7 @@ func (c *Coordinator) StepOnce(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.ReconcileHostsHealth(ctx)
 	if err := c.Runner.Reconcile(ctx); err != nil {
 		return err
 	}
@@ -251,6 +390,9 @@ func (c *Coordinator) StartLoop(ctx context.Context, interval time.Duration) {
 		if c.Applier.IsWitness() {
 			return
 		}
+		c.mu.Lock()
+		c.leaderSince = time.Now()
+		c.mu.Unlock()
 		// On leader takeover: sync hosts, reset any interrupted transfers whose local staging dir
 		// lived on the old leader, and reconcile live/finished hc terminals.
 		_, _ = c.SyncHosts(lCtx)

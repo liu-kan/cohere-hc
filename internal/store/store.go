@@ -285,10 +285,11 @@ func (s *Store) UpsertHost(ctx context.Context, h domain.Host) error {
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO hosts(
 			id, name, hc_machine_name, transport_mode, ssh_target, ssh_port, hc_binary, hc_session,
+			ephemeral, schedule_mode,
 			generation, online, keeps_running_after_logout,
 			logout_linger_user, hc_version, total_resources_json, used_resources_json,
 			available_tools_json, allowed_models_json, last_seen_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			hc_machine_name = excluded.hc_machine_name,
@@ -297,6 +298,8 @@ func (s *Store) UpsertHost(ctx context.Context, h domain.Host) error {
 			ssh_port = CASE WHEN excluded.ssh_port > 0 THEN excluded.ssh_port ELSE hosts.ssh_port END,
 			hc_binary = excluded.hc_binary,
 			hc_session = excluded.hc_session,
+			ephemeral = excluded.ephemeral,
+			schedule_mode = excluded.schedule_mode,
 			generation = excluded.generation,
 			online = excluded.online,
 			keeps_running_after_logout = excluded.keeps_running_after_logout,
@@ -309,6 +312,7 @@ func (s *Store) UpsertHost(ctx context.Context, h domain.Host) error {
 			updated_at = excluded.updated_at
 	`,
 		h.ID, h.Name, h.HCMachineName, h.TransportMode, h.SSHTarget, h.SSHPort, h.HCBinary, h.HCSession,
+		boolToInt(h.Ephemeral), string(h.ScheduleMode),
 		h.Generation, boolToInt(h.Online),
 		nullBoolToAny(h.KeepsRunningAfterLogout), h.LogoutLingerUser, h.HCVersion,
 		mustJSON(h.TotalResources), mustJSON(h.UsedResources),
@@ -330,6 +334,7 @@ func (s *Store) UpsertHost(ctx context.Context, h domain.Host) error {
 
 const hostSelectBase = `
 	SELECT id, name, hc_machine_name, transport_mode, ssh_target, ssh_port, hc_binary, hc_session,
+	       ephemeral, schedule_mode,
 	       generation, online, keeps_running_after_logout,
 	       logout_linger_user, hc_version, total_resources_json, used_resources_json,
 	       available_tools_json, allowed_models_json, last_seen_at, created_at, updated_at
@@ -366,12 +371,15 @@ type scannable interface {
 
 func scanHost(row scannable) (domain.Host, error) {
 	var h domain.Host
+	var ephemeral int
+	var schedMode string
 	var online int
 	var linger sql.NullInt64
 	var totalJSON, usedJSON, toolsJSON, modelsJSON string
 	var lastSeen, created, updated string
 	err := row.Scan(
 		&h.ID, &h.Name, &h.HCMachineName, &h.TransportMode, &h.SSHTarget, &h.SSHPort, &h.HCBinary, &h.HCSession,
+		&ephemeral, &schedMode,
 		&h.Generation, &online, &linger,
 		&h.LogoutLingerUser, &h.HCVersion, &totalJSON, &usedJSON,
 		&toolsJSON, &modelsJSON, &lastSeen, &created, &updated,
@@ -382,6 +390,8 @@ func scanHost(row scannable) (domain.Host, error) {
 	if err != nil {
 		return h, err
 	}
+	h.Ephemeral = ephemeral != 0
+	h.ScheduleMode = domain.HostScheduleMode(schedMode)
 	h.Online = online != 0
 	h.KeepsRunningAfterLogout = scanNullBool(linger)
 	_ = json.Unmarshal([]byte(totalJSON), &h.TotalResources)

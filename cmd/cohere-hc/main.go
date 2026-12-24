@@ -47,6 +47,8 @@ func main() {
 		err = cmdSkill(args)
 	case "coord":
 		err = cmdCoord(args)
+	case "worker":
+		err = cmdWorker(args)
 	case "host":
 		err = cmdHost(args)
 	case "domain":
@@ -104,7 +106,11 @@ Coordinator & Cluster:
   --skill | skill install [--target all]   Print or install agent coordination skill & herdr templates
 
 Nodes & Storage Domains:
-  host add --ssh <user@ts-host[:port]> [--ssh-port PORT] [--name NAME] [--slots N] [--gpu N] [--tools ...] [--models ...]
+  worker [serve] [--name NAME] [--hc-binary PATH] [--ephemeral=true] [--schedule-mode overflow|normal|manual_only]
+                 [--slots N] [--cpu N] [--gpu N] [--tools ...] [--models ...]
+                 Outbound reverse bridge (no inbound sshd required; ideal for macOS/laptops)
+  host add --ssh <user@ts-host[:port]> [--ssh-port PORT] [--name NAME] [--ephemeral] [--schedule-mode normal|overflow|manual_only]
+           [--slots N] [--gpu N] [--tools ...] [--models ...]
   host sync | ls | configure ...
   domain create --id <id> [--name NAME] [--restricted]
   mount add --host <id> --domain <d> --root <r> --path <abs> [--rw rw|ro] [--sentinel rel] [--sentinel-sha sha]
@@ -408,18 +414,21 @@ func cmdCoord(args []string) error {
 		// Build transport layer: pure SSH mode needs ZERO local hc binary on coordinator!
 		var localTr *transport.HCTargetTransport
 		var sshTr *transport.SSHDirectTransport
+		resolvedHC := transport.ResolveHCBinary(*hcBin)
 		switch *transportMode {
 		case "ssh":
 			sshTr = transport.NewSSHDirectTransport(*sshBin, nil)
 		case "hc":
-			localTr = transport.NewHCTargetTransport(*hcBin)
+			localTr = transport.NewHCTargetTransport(resolvedHC)
 		default: // "auto"
-			if _, err := exec.LookPath(*hcBin); err == nil {
-				localTr = transport.NewHCTargetTransport(*hcBin)
+			if _, err := exec.LookPath(resolvedHC); err == nil {
+				localTr = transport.NewHCTargetTransport(resolvedHC)
 			}
 			sshTr = transport.NewSSHDirectTransport(*sshBin, nil)
 		}
+		revHub := transport.NewReverseWorkerHub(transport.DefaultWorkerLeaseTTL)
 		hybTr := transport.NewHybridTransport(localTr, sshTr)
+		hybTr.Reverse = revHub
 
 		startupPatch.UpdatedBy = *nodeID
 		var patchPtr *domain.ClusterRTTPolicyPatch
@@ -451,6 +460,7 @@ func cmdCoord(args []string) error {
 		}
 
 		coord := api.NewClusterCoordinator(st, hybTr, *stateDir, applier)
+		coord.ReverseHub = revHub
 		if sshTr != nil {
 			sshTr.PeersFn = coord.SSHHostTargets
 		}
@@ -768,6 +778,203 @@ func cmdCoord(args []string) error {
 	}
 }
 
+func cmdWorker(args []string) error {
+	if len(args) > 0 && args[0] == "serve" {
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
+	name := fs.String("name", "", "Optional display name (defaults to existing host name or local hostname)")
+	overrideName := fs.Bool("override-name", false, "Override an existing custom host name in coordinator")
+	hcBin := fs.String("hc-binary", "hc", "Local hc binary path (auto-detected if omitted)")
+	hcSession := fs.String("hc-session", "", "Optional local HC_SESSION")
+	ephemeral := fs.Bool("ephemeral", true, "Mark this node as ephemeral/intermittent (laptop/macOS)")
+	schedMode := fs.String("schedule-mode", "", "Schedule mode: overflow|normal|manual_only (default overflow when ephemeral)")
+	slots := fs.Int("slots", 0, "Total concurrent slots (0 keeps existing or defaults to 2)")
+	cpu := fs.Int("cpu", 0, "Total CPU cores")
+	gpu := fs.Int("gpu", 0, "Total GPUs")
+	tools := fs.String("tools", "", "Comma-separated available tools")
+	models := fs.String("models", "", "Comma-separated allowed models")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cli, err := mustClient()
+	if err != nil {
+		return err
+	}
+
+	resolvedHC := transport.ResolveHCBinary(*hcBin)
+	var extraEnv []string
+	if *hcSession != "" {
+		extraEnv = append(extraEnv, "HC_SESSION="+*hcSession)
+	}
+	localTr := transport.NewHCTargetTransport(resolvedHC, extraEnv...)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	// Probe local herdr-core (auto-starting it once if not yet running).
+	probeLocal := func(pCtx context.Context) (transport.HostIdentity, error) {
+		return localTr.ProbeHost(pCtx, transport.HostTarget{TransportMode: "local_hc"})
+	}
+	pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+	id, err := probeLocal(pCtx)
+	pCancel()
+	if err != nil {
+		startCmd := exec.CommandContext(ctx, resolvedHC, "server", "start")
+		if *hcSession != "" {
+			startCmd.Env = append(os.Environ(), "HC_SESSION="+*hcSession)
+		}
+		_ = startCmd.Run()
+		time.Sleep(500 * time.Millisecond)
+		pCtx2, pCancel2 := context.WithTimeout(ctx, 5*time.Second)
+		id, err = probeLocal(pCtx2)
+		pCancel2()
+		if err != nil {
+			return fmt.Errorf("probe local herdr-core (%s): %w", resolvedHC, err)
+		}
+	}
+
+	displayName := strings.TrimSpace(*name)
+	if displayName == "" && (id.CoreName == "" || id.CoreName == "localhost") {
+		if hn, hErr := os.Hostname(); hErr == nil && hn != "" {
+			displayName = strings.TrimSuffix(hn, ".local")
+		}
+	}
+
+	ephem := *ephemeral
+	var totalRes *domain.ResourceSpec
+	if setFlags["slots"] || setFlags["cpu"] || setFlags["gpu"] {
+		s := *slots
+		if s <= 0 {
+			s = 2
+		}
+		totalRes = &domain.ResourceSpec{Slots: s, CPU: *cpu, GPU: *gpu}
+	}
+	var availTools, allowModels []string
+	if setFlags["tools"] {
+		availTools = splitCSV(*tools)
+	}
+	if setFlags["models"] {
+		allowModels = splitCSV(*models)
+	}
+
+	buildRegReq := func(curID transport.HostIdentity) api.WorkerRegisterRequest {
+		var ephemPtr *bool
+		if setFlags["ephemeral"] {
+			v := ephem
+			ephemPtr = &v
+		}
+		return api.WorkerRegisterRequest{
+			Identity:       curID,
+			Name:           displayName,
+			OverrideName:   *overrideName,
+			Ephemeral:      ephemPtr,
+			ScheduleMode:   domain.HostScheduleMode(*schedMode),
+			TotalResources: totalRes,
+			AvailableTools: availTools,
+			AllowedModels:  allowModels,
+			LeaseTTLMS:     transport.DefaultWorkerLeaseTTL.Milliseconds(),
+		}
+	}
+
+	register := func() (api.WorkerRegisterResponse, error) {
+		if refreshed, pErr := probeLocal(ctx); pErr == nil && refreshed.CoreID != "" {
+			id = refreshed
+		}
+		return cli.WorkerRegister(ctx, buildRegReq(id))
+	}
+
+	regResp, err := register()
+	if err != nil {
+		return fmt.Errorf("register worker with coordinator: %w", err)
+	}
+	log.Printf("[worker] connected reverse_hc bridge: id=%s name=%s ephemeral=%t schedule_mode=%s hc=%s",
+		regResp.Host.ID, regResp.Host.Name, regResp.Host.Ephemeral, regResp.Host.EffectiveScheduleMode(), resolvedHC)
+
+	// Cleanly unregister on exit so coordinator marks this node offline immediately (unless SSH fallback is reachable).
+	defer func() {
+		uCtx, uCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer uCancel()
+		if err := cli.WorkerUnregister(uCtx, id.CoreID); err == nil {
+			log.Printf("[worker] unregistered cleanly: id=%s", id.CoreID)
+		}
+	}()
+
+	// Stream local hc events outward to the active Leader in the background.
+	go func() {
+		for ctx.Err() == nil {
+			evCh, sErr := localTr.SubscribeEvents(ctx, nil)
+			if sErr != nil {
+				select {
+				case <-time.After(2 * time.Second):
+					continue
+				case <-ctx.Done():
+					return
+				}
+			}
+			for ev := range evCh {
+				if ctx.Err() != nil {
+					return
+				}
+				ev.HostID = id.CoreID
+				pErr := cli.WorkerPostEvents(ctx, id.CoreID, []transport.TerminalEvent{ev})
+				if pErr != nil && strings.Contains(pErr.Error(), "worker_not_registered") {
+					_, _ = register()
+				}
+			}
+			select {
+			case <-time.After(1 * time.Second):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// Long-poll loop: handle coordinator RPCs concurrently and re-register automatically across Leader failover.
+	for ctx.Err() == nil {
+		req, pErr := cli.WorkerPoll(ctx, id.CoreID, 6000)
+		if pErr != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if strings.Contains(pErr.Error(), "worker_not_registered") || strings.Contains(pErr.Error(), "410") {
+				log.Printf("[worker] session expired on leader; re-registering...")
+			} else {
+				log.Printf("[worker] poll warning: %v; reconnecting...", pErr)
+				select {
+				case <-time.After(1500 * time.Millisecond):
+				case <-ctx.Done():
+					return nil
+				}
+			}
+			if _, rErr := register(); rErr != nil {
+				log.Printf("[worker] re-register failed: %v", rErr)
+				select {
+				case <-time.After(2 * time.Second):
+				case <-ctx.Done():
+					return nil
+				}
+			}
+			continue
+		}
+		if req == nil {
+			continue
+		}
+		go func(r transport.ReverseRPCRequest) {
+			rCtx, rCancel := context.WithTimeout(ctx, 60*time.Second)
+			defer rCancel()
+			resp := transport.ExecuteReverseRPC(rCtx, localTr, id.CoreID, r)
+			if err := cli.WorkerRespond(rCtx, id.CoreID, resp); err != nil {
+				log.Printf("[worker] respond call=%s method=%s failed: %v", r.CallID, r.Method, err)
+			}
+		}(*req)
+	}
+	return nil
+}
+
 func cmdHost(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: cohere-hc host add|sync|ls|configure")
@@ -785,6 +992,8 @@ func cmdHost(args []string) error {
 		name := fs.String("name", "", "Display name")
 		hcBin := fs.String("hc-binary", "hc", "Remote hc binary path")
 		hcSession := fs.String("hc-session", "", "Optional remote HC_SESSION")
+		ephemeral := fs.Bool("ephemeral", false, "Mark host as intermittent/laptop (fast offline detection & wake)")
+		schedMode := fs.String("schedule-mode", "", "Schedule mode: normal|overflow|manual_only (default overflow if --ephemeral)")
 		slots := fs.Int("slots", 2, "Total concurrent slots")
 		cpu := fs.Int("cpu", 0, "Total CPU cores")
 		gpu := fs.Int("gpu", 0, "Total GPUs")
@@ -802,6 +1011,8 @@ func cmdHost(args []string) error {
 			"name":            *name,
 			"hc_binary":       *hcBin,
 			"hc_session":      *hcSession,
+			"ephemeral":       *ephemeral,
+			"schedule_mode":   *schedMode,
 			"total_resources": domain.ResourceSpec{Slots: *slots, CPU: *cpu, GPU: *gpu},
 			"available_tools": splitCSV(*tools),
 			"allowed_models":  splitCSV(*models),
@@ -829,7 +1040,9 @@ func cmdHost(args []string) error {
 		machine := fs.String("machine", "", "hc machine alias")
 		sshTarget := fs.String("ssh", "", "Tailscale/SSH target (e.g. user@host or user@host:2222)")
 		sshPort := fs.Int("ssh-port", 0, "Optional non-22 SSH port (1..65535)")
-		mode := fs.String("transport", "", "Transport mode: local_hc|hc_machine|ssh_hc")
+		mode := fs.String("transport", "", "Transport mode: local_hc|hc_machine|ssh_hc|reverse_hc")
+		ephemeral := fs.Bool("ephemeral", false, "Mark host as ephemeral/intermittent workstation")
+		schedMode := fs.String("schedule-mode", "", "Schedule mode: normal|overflow|manual_only")
 		slots := fs.Int("slots", 2, "Total concurrent slots")
 		cpu := fs.Int("cpu", 0, "Total CPU cores")
 		gpu := fs.Int("gpu", 0, "Total GPUs")
@@ -849,6 +1062,12 @@ func cmdHost(args []string) error {
 			"hc_machine_name": *machine,
 			"transport_mode":  *mode,
 			"ssh_target":      *sshTarget,
+		}
+		if setFlags["ephemeral"] {
+			payload["ephemeral"] = *ephemeral
+		}
+		if setFlags["schedule-mode"] {
+			payload["schedule_mode"] = *schedMode
 		}
 		if setFlags["slots"] || setFlags["cpu"] || setFlags["gpu"] {
 			payload["total_resources"] = domain.ResourceSpec{Slots: *slots, CPU: *cpu, GPU: *gpu}

@@ -8,12 +8,14 @@ import (
 	"github.com/liu-kan/cohere-hc/internal/domain"
 )
 
-// HybridTransport routes each HostTarget to either SSHDirectTransport (ssh_hc)
-// or HCTargetTransport (local_hc / hc_machine). Local may be nil when the coordinator
-// runs in pure zero-Herdr SSH mode (--transport ssh).
+// HybridTransport routes each HostTarget seamlessly across local_hc, reverse_hc, and ssh_hc.
+// On a dual-configured host (same permanent core.id), an active outbound reverse_hc session
+// is preferred over ssh_hc, with automatic fallback to ssh_hc if the worker disconnects.
 type HybridTransport struct {
-	Local *HCTargetTransport
-	SSH   *SSHDirectTransport
+	Local       *HCTargetTransport
+	SSH         *SSHDirectTransport
+	Reverse     *ReverseWorkerHub
+	LocalCoreID string
 }
 
 func NewHybridTransport(local *HCTargetTransport, ssh *SSHDirectTransport) *HybridTransport {
@@ -21,16 +23,34 @@ func NewHybridTransport(local *HCTargetTransport, ssh *SSHDirectTransport) *Hybr
 }
 
 func (h *HybridTransport) pick(target HostTarget) (NodeTransport, error) {
-	if target.TransportMode == "ssh_hc" || target.SSHTarget != "" {
-		if h.SSH == nil {
-			return nil, errors.New("ssh_hc transport is not enabled on this coordinator")
+	// 1. Same-machine local_hc (or hc_machine alias) when enabled and matching local core.
+	if h.Local != nil && (target.TransportMode == "local_hc" || (target.TransportMode == "" && target.SSHTarget == "")) {
+		if h.LocalCoreID == "" || target.HostID == "" || target.HostID == h.LocalCoreID || target.HCMachineName != "" {
+			return h.Local, nil
 		}
-		return h.SSH, nil
 	}
-	if h.Local == nil {
-		return nil, errors.New("local hc transport is disabled (coordinator running in pure SSH mode)")
+	// 2. Active outbound reverse_hc worker session (preferred even if ssh_target is also configured).
+	if h.Reverse != nil && target.HostID != "" && h.Reverse.HasActiveSession(target.HostID) {
+		return h.Reverse, nil
 	}
-	return h.Local, nil
+	// 3. Direct SSH transport (primary for ssh_hc hosts, fallback when reverse worker is offline).
+	if target.SSHTarget != "" || target.TransportMode == "ssh_hc" {
+		if h.SSH != nil {
+			return h.SSH, nil
+		}
+		return nil, errors.New("ssh_hc transport is not enabled on this coordinator")
+	}
+	// 4. Reverse-only host currently offline -> route to Reverse so caller gets clean offline error.
+	if target.TransportMode == "reverse_hc" {
+		if h.Reverse != nil {
+			return h.Reverse, nil
+		}
+		return nil, errors.New("reverse_hc transport is not enabled on this coordinator")
+	}
+	if h.Local != nil {
+		return h.Local, nil
+	}
+	return nil, errors.New("local hc transport is disabled (coordinator running in pure SSH mode)")
 }
 
 func (h *HybridTransport) ProbeHost(ctx context.Context, target HostTarget) (HostIdentity, error) {
@@ -113,6 +133,12 @@ func (h *HybridTransport) SubscribeEvents(ctx context.Context, labelFilter map[s
 
 	if h.Local != nil {
 		if ch, err := h.Local.SubscribeEvents(ctx, labelFilter); err == nil {
+			wg.Add(1)
+			go forward(ch)
+		}
+	}
+	if h.Reverse != nil {
+		if ch, err := h.Reverse.SubscribeEvents(ctx, labelFilter); err == nil {
 			wg.Add(1)
 			go forward(ch)
 		}

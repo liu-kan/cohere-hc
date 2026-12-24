@@ -84,6 +84,8 @@ func runMigrations(db *sql.DB) error {
 		{"hosts", "ssh_port", "ALTER TABLE hosts ADD COLUMN ssh_port INTEGER NOT NULL DEFAULT 0"},
 		{"hosts", "hc_binary", "ALTER TABLE hosts ADD COLUMN hc_binary TEXT NOT NULL DEFAULT ''"},
 		{"hosts", "hc_session", "ALTER TABLE hosts ADD COLUMN hc_session TEXT NOT NULL DEFAULT ''"},
+		{"hosts", "ephemeral", "ALTER TABLE hosts ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0"},
+		{"hosts", "schedule_mode", "ALTER TABLE hosts ADD COLUMN schedule_mode TEXT NOT NULL DEFAULT ''"},
 		{"attempts", "leader_term", "ALTER TABLE attempts ADD COLUMN leader_term INTEGER NOT NULL DEFAULT 0"},
 		{"cluster_peers", "ssh_port", "ALTER TABLE cluster_peers ADD COLUMN ssh_port INTEGER NOT NULL DEFAULT 0"},
 	}

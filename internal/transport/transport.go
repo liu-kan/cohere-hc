@@ -2,19 +2,23 @@ package transport
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 
 	"github.com/liu-kan/cohere-hc/internal/domain"
 )
 
-// HostTarget identifies a local or remote hc node across local_hc, hc_machine, or ssh_hc transports.
+// HostTarget identifies a local or remote hc node across local_hc, hc_machine, ssh_hc, or reverse_hc transports.
 type HostTarget struct {
 	HostID        string // permanent hc core.id
 	HCMachineName string // empty for coordinator's own local hc
-	TransportMode string // "" / "local_hc" / "hc_machine" / "ssh_hc"
+	TransportMode string // "" / "local_hc" / "hc_machine" / "ssh_hc" / "reverse_hc"
 	SSHTarget     string // e.g. user@node-c.tailnet.ts.net (for ssh_hc)
 	SSHPort       int    // optional non-22 SSH port (0 = default/ssh_config)
 	HCBinary      string // remote hc binary (default "hc")
 	HCSession     string // optional remote HC_SESSION
+	Ephemeral     bool   // intermittent workstation (uses tighter SSH connect timeout)
 }
 
 // TargetFromHost constructs a HostTarget from a domain.Host record.
@@ -37,7 +41,34 @@ func TargetFromHost(h domain.Host) HostTarget {
 		SSHPort:       h.SSHPort,
 		HCBinary:      h.HCBinary,
 		HCSession:     h.HCSession,
+		Ephemeral:     h.Ephemeral,
 	}
+}
+
+// ResolveHCBinary locates the `hc` binary across PATH and common macOS/Linux install paths.
+func ResolveHCBinary(configured string) string {
+	if configured != "" && configured != "hc" {
+		return configured
+	}
+	if p, err := exec.LookPath("hc"); err == nil && p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".local", "bin", "hc"),
+		"/opt/homebrew/bin/hc",
+		"/usr/local/bin/hc",
+		"/Applications/Herdr.app/Contents/MacOS/hc",
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	return "hc"
 }
 
 // HostIdentity holds permanent identity and runtime metadata from hc hello/status.
