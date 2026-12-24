@@ -5,7 +5,7 @@
       <stop offset="100%" stop-color="#1E1A19"/>
     </linearGradient>
   </defs>
-  <rect x="1" y="1" width="34" height="34" rx="9" fill="url(#clBg)" stroke="#E58E65" stroke-opacity="0.22" stroke-width="1"/>
+  <rect x="1" y="1" width="34" height="34" rx="6.5" fill="url(#clBg)" stroke="#E58E65" stroke-opacity="0.22" stroke-width="1"/>
   <g stroke="#E58E65" stroke-width="2.4" stroke-linecap="round">
     <line x1="18" y1="8.8" x2="18" y2="27.2"/>
     <line x1="8.8" y1="18" x2="27.2" y2="18"/>

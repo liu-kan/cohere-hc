@@ -9,7 +9,7 @@
       <stop offset="100%" stop-color="#34D399"/>
     </linearGradient>
   </defs>
-  <rect x="1" y="1" width="34" height="34" rx="9" fill="url(#chBg)" stroke="#22D3EE" stroke-opacity="0.26" stroke-width="1"/>
+  <rect x="1" y="1" width="34" height="34" rx="6.5" fill="url(#chBg)" stroke="#22D3EE" stroke-opacity="0.26" stroke-width="1"/>
   <path d="M24.2 11.4 A9.2 9.2 0 1 0 24.2 24.6" fill="none" stroke="url(#chArc)" stroke-width="2.4" stroke-linecap="round"/>
   <circle cx="24.2" cy="11.4" r="2.2" fill="#22D3EE"/>
   <circle cx="9.2" cy="18" r="2.1" fill="#34D399"/>

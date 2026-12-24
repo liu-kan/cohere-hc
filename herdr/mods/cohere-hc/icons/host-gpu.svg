@@ -9,7 +9,7 @@
       <stop offset="100%" stop-color="#10B981"/>
     </linearGradient>
   </defs>
-  <rect x="1" y="1" width="34" height="34" rx="9" fill="url(#gpBg)" stroke="#34D399" stroke-opacity="0.28" stroke-width="1"/>
+  <rect x="1" y="1" width="34" height="34" rx="6.5" fill="url(#gpBg)" stroke="#34D399" stroke-opacity="0.28" stroke-width="1"/>
   <g stroke="#6EE7B7" stroke-width="1.6" stroke-linecap="round" opacity="0.8">
     <line x1="14" y1="7.8" x2="14" y2="11"/>
     <line x1="18" y1="7.8" x2="18" y2="11"/>

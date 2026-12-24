@@ -5,7 +5,7 @@
       <stop offset="100%" stop-color="#1B2032"/>
     </linearGradient>
   </defs>
-  <rect x="1" y="1" width="34" height="34" rx="9" fill="url(#piBg)" stroke="#7C93F5" stroke-opacity="0.24" stroke-width="1"/>
+  <rect x="1" y="1" width="34" height="34" rx="6.5" fill="url(#piBg)" stroke="#7C93F5" stroke-opacity="0.24" stroke-width="1"/>
   <path d="M9.8 13.4 H26.2" fill="none" stroke="#93A8FA" stroke-width="2.6" stroke-linecap="round"/>
   <path d="M14.2 13.4 V24.6" fill="none" stroke="#7C93F5" stroke-width="2.6" stroke-linecap="round"/>
   <path d="M21.8 13.4 V22.4 C21.8 24.4 23.2 25.4 25.0 24.8" fill="none" stroke="#A5B4FC" stroke-width="2.6" stroke-linecap="round"/>
