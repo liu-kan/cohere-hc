@@ -2,6 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createModController, groupPanelsByAttention } from "../controller.js";
 import { navigateToAttempt, navigateToPanel } from "../nav.js";
+import {
+  withAlpha,
+  hostDotColor,
+  classifyAgentBrand,
+  classifyHostKind,
+  formatPanelTitle,
+  formatStatusLabel,
+  formatCompactPath,
+  formatTransportLabel,
+  formatClusterPill,
+  summarizeHostActivity,
+  filterPanelGroups,
+} from "../ui_helpers.js";
 
 const SAMPLE_SNAPSHOT = {
   seq: 42,
@@ -471,4 +484,90 @@ test("configureHost updates ephemeral/schedule_mode and connectLocalWorker spawn
   assert.equal(c2.ok, true);
   assert.equal(c2.alreadyRunning, true);
   assert.equal(hcCalls.filter((a) => a[0] === "run").length, runCountBefore);
+});
+
+test("ui_helpers classifies agent brands, host kinds, paths, cluster pills, host summaries, and filters", () => {
+  // withAlpha handles #rgb, #rrggbb, #rrggbbaa, and invalid fallback
+  assert.equal(withAlpha("#fff", "22"), "#ffffff22");
+  assert.equal(withAlpha("#38BDF8", "1a"), "#38bdf81a");
+  assert.equal(withAlpha("#38BDF8FF", "33"), "#38bdf833");
+  assert.equal(withAlpha("transparent", "44", "#112233"), "#11223344");
+
+  // deterministic host dot color
+  assert.equal(hostDotColor("gpu.pve"), hostDotColor("gpu.pve"));
+  assert.match(hostDotColor("gpu.pve"), /^#[0-9A-Fa-f]{6}$/);
+
+  // agent brand detection via foreground_name, liveMeta, argv, and title
+  assert.equal(classifyAgentBrand({ foreground_name: "agy", argv: ["bash"] }).id, "antigravity");
+  assert.equal(classifyAgentBrand({ argv: ["zsh"] }, { app: "claude-code" }).id, "claude");
+  assert.equal(classifyAgentBrand({ foreground_argv: ["codex", "--no-daemon"] }).id, "codex");
+  assert.equal(classifyAgentBrand({ title: "gemini chat" }).id, "gemini");
+  assert.equal(classifyAgentBrand({ foreground_name: "pi" }).id, "pi");
+  assert.equal(classifyAgentBrand({ argv: ["cohere-worker"] }).id, "cohere");
+  assert.equal(classifyAgentBrand({ argv: ["bash"], foreground_name: "bash" }).id, "terminal");
+
+  // host kind classification
+  assert.equal(classifyHostKind({ name: "liuks-macbook-pro", ephemeral: true, transport_mode: "reverse_hc" }).kind, "macos");
+  assert.equal(classifyHostKind({ name: "gpu.pve", total_resources: { gpu: 2 } }).kind, "gpu");
+  assert.equal(classifyHostKind({ name: "hz1" }).kind, "linux");
+
+  // title & status formatting
+  assert.equal(formatPanelTitle({ name: "reviewer", title: "ignored" }), "reviewer");
+  assert.equal(formatPanelTitle({ title: "Fix login bug — zsh", address: "t5" }), "Fix login bug");
+  assert.equal(formatPanelTitle({ address: "t9" }, classifyAgentBrand({ foreground_name: "pi" })), "Pi");
+  assert.equal(formatStatusLabel({ state: "live", osc_state: "blocked" }), "待确认");
+  assert.equal(formatStatusLabel({ state: "live", osc_state: "working" }), "运行中");
+  assert.equal(formatStatusLabel({ state: "live", osc_state: "done" }), "已完成");
+  assert.equal(formatStatusLabel({ state: "finished", osc_state: "done" }), "已结束");
+
+  // compact path & transport label
+  assert.equal(formatCompactPath("/Users/liuk/src/cohere-hc", "/Users/liuk"), "~/src/cohere-hc");
+  assert.equal(formatCompactPath("/home/liuk", "/home/liuk"), "~");
+  assert.equal(formatCompactPath("/home/alice/work/app"), "~/work/app");
+  assert.equal(formatTransportLabel({ transport_mode: "reverse_hc" }), "反向桥接");
+  assert.equal(formatTransportLabel({ transport_mode: "ssh_hc", ssh_port: 22007 }), "SSH :22007");
+  assert.equal(formatTransportLabel({ transport_mode: "local_hc" }), "本机直连");
+
+  // cluster pill
+  assert.deepEqual(formatClusterPill({ online: false }), { text: "离线", state: "offline" });
+  assert.deepEqual(formatClusterPill({ online: true, hasQuorum: false }), { text: "无多数派 · 只读", state: "degraded" });
+  assert.deepEqual(
+    formatClusterPill({ online: true, hasQuorum: true, clusterStatus: { mode: "cluster", leader_id: "hz1", peers: [{}, {}, {}] } }),
+    { text: "Leader hz1 · 3 节点", state: "online" }
+  );
+
+  // host summary & filterPanelGroups
+  const host = {
+    id: "core-gpu",
+    name: "gpu.pve",
+    online: true,
+    total_resources: { slots: 4, cpu: 16, gpu: 2, memory_mb: 65536 },
+    used_resources: { slots: 2, cpu: 8, gpu: 1, memory_mb: 32768 },
+  };
+  const panels = [
+    { host_id: "core-gpu", address: "t1", state: "live", osc_state: "working", foreground_name: "agy" },
+    { host_id: "core-gpu", address: "t2", state: "live", osc_state: "done", foreground_name: "agy" },
+    { host_id: "core-gpu", address: "t3", state: "live", osc_state: "blocked", argv: ["claude"] },
+    { host_id: "core-mac", address: "t4", state: "live", osc_state: "working", argv: ["pi"] },
+  ];
+  const summary = summarizeHostActivity(host, panels, { rtt_report: { target_rtts: { "core-gpu": 12.4 } } });
+  assert.equal(summary.totalPanels, 3);
+  assert.equal(summary.workingCount, 1);
+  assert.equal(summary.doneCount, 1);
+  assert.equal(summary.blockedCount, 1);
+  assert.equal(summary.rttMs, 12);
+  assert.equal(summary.slotPct, 50);
+  assert.equal(summary.gpuPct, 50);
+  assert.equal(summary.brandBreakdown[0].id, "antigravity");
+  assert.equal(summary.brandBreakdown[0].count, 2);
+
+  const grouped = groupPanelsByAttention(panels);
+  const filteredAll = filterPanelGroups(grouped, "all", "core-gpu");
+  assert.equal(filteredAll.counts.all, 3);
+  assert.equal(filteredAll.counts.attention, 1);
+  assert.equal(filteredAll.counts.working, 1);
+  assert.equal(filteredAll.counts.done, 1);
+  const filteredWork = filterPanelGroups(grouped, "working", "");
+  assert.equal(filteredWork.groups.length, 1);
+  assert.equal(filteredWork.groups[0].panels.length, 2);
 });

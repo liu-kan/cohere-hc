@@ -673,6 +673,11 @@ func TestListPanelsPrefersForegroundLiveCwd(t *testing.T) {
 		Name: "agy",
 		PID:  4242,
 		Cwd:  "/mnt/leil-ec/data/workspace/src/cohere-hc",
+		Argv: []string{"agy", "--chat"},
+	}
+	mt.Terminals["core-a"][h.Address].Status = &transport.OSCStatus{
+		State: "working",
+		Title: "Refactor sidebar UI",
 	}
 
 	listed, err := coord.ListPanels(ctx, "core-a", false)
@@ -681,6 +686,13 @@ func TestListPanelsPrefersForegroundLiveCwd(t *testing.T) {
 	}
 	if len(listed.Panels) != 1 || listed.Panels[0].Cwd != "/mnt/leil-ec/data/workspace/src/cohere-hc" {
 		t.Fatalf("expected live foreground cwd, got %+v", listed.Panels)
+	}
+	p0 := listed.Panels[0]
+	if p0.ForegroundName != "agy" || len(p0.ForegroundArgv) != 2 || p0.ForegroundArgv[0] != "agy" {
+		t.Fatalf("expected foreground_name=agy and foreground_argv, got %+v", p0)
+	}
+	if p0.Title != "Refactor sidebar UI" {
+		t.Fatalf("expected fallback OSC status title, got %q", p0.Title)
 	}
 }
 

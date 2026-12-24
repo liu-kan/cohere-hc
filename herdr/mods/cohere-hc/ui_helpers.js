@@ -1,0 +1,365 @@
+// Pure UI view-model helpers for cohere-hc Herdr Mod.
+// Zero gpui-kit / herdr static imports so every helper is unit-testable with `node --test`.
+
+const HOST_DOT_PALETTE = [
+  "#F472B6", // rose-pink
+  "#84CC16", // lime
+  "#A78BFA", // lavender
+  "#38BDF8", // sky
+  "#FBBF24", // amber
+  "#34D399", // emerald
+  "#FB923C", // coral-orange
+];
+
+export const AGENT_BRANDS = {
+  antigravity: {
+    id: "antigravity",
+    label: "Antigravity CLI",
+    iconPath: "mods/cohere-hc/icons/agent-antigravity.svg",
+    accent: "#38BDF8",
+  },
+  claude: {
+    id: "claude",
+    label: "Claude",
+    iconPath: "mods/cohere-hc/icons/agent-claude.svg",
+    accent: "#E58E65",
+  },
+  codex: {
+    id: "codex",
+    label: "Codex",
+    iconPath: "mods/cohere-hc/icons/agent-codex.svg",
+    accent: "#818CF8",
+  },
+  gemini: {
+    id: "gemini",
+    label: "Gemini",
+    iconPath: "mods/cohere-hc/icons/agent-gemini.svg",
+    accent: "#A78BFA",
+  },
+  pi: {
+    id: "pi",
+    label: "Pi",
+    iconPath: "mods/cohere-hc/icons/agent-pi.svg",
+    accent: "#7C93F5",
+  },
+  cohere: {
+    id: "cohere",
+    label: "Cohere Agent",
+    iconPath: "mods/cohere-hc/icons/agent-cohere.svg",
+    accent: "#22D3EE",
+  },
+  terminal: {
+    id: "terminal",
+    label: "终端",
+    iconPath: "mods/cohere-hc/icons/agent-terminal.svg",
+    accent: "#94A3B8",
+  },
+};
+
+/**
+ * Safely normalizes #rgb, #rrggbb, or #rrggbbaa hex color strings into #rrggbbaa.
+ * GPUI Kit strictly requires `#...` hex strings (never `rgba(...)` or `transparent`).
+ */
+export function withAlpha(hexColor, alphaHex = "ff", fallback = "#888888") {
+  let cleanAlpha = String(alphaHex || "ff").replace(/^0x/i, "").trim().toLowerCase();
+  if (cleanAlpha.length === 1) cleanAlpha = cleanAlpha + cleanAlpha;
+  if (!/^[0-9a-f]{2}$/.test(cleanAlpha)) cleanAlpha = "ff";
+
+  const raw = typeof hexColor === "string" ? hexColor.trim() : "";
+  const body = raw.startsWith("#") ? raw.slice(1) : "";
+  let rgb = "";
+  if (/^[0-9a-f]{3}$/i.test(body)) {
+    rgb = body
+      .split("")
+      .map((ch) => ch + ch)
+      .join("");
+  } else if (/^[0-9a-f]{6}$/i.test(body)) {
+    rgb = body;
+  } else if (/^[0-9a-f]{8}$/i.test(body)) {
+    rgb = body.slice(0, 6);
+  } else {
+    const fb = String(fallback || "#888888").replace(/^#/, "");
+    rgb = /^[0-9a-f]{6}$/i.test(fb) ? fb : "888888";
+  }
+  return `#${rgb.toLowerCase()}${cleanAlpha}`;
+}
+
+/** Deterministic vivid dot color for a host name or ID (Photo 1 & 4 style). */
+export function hostDotColor(hostNameOrId) {
+  const s = String(hostNameOrId || "local");
+  let hash = 0;
+  for (let i = 0; i < s.length; i++) {
+    hash = (hash * 31 + s.charCodeAt(i)) >>> 0;
+  }
+  return HOST_DOT_PALETTE[hash % HOST_DOT_PALETTE.length];
+}
+
+function matchBrandToken(text) {
+  const s = String(text || "").toLowerCase();
+  if (!s) return null;
+  if (s.includes("antigravity") || /\bagy\b/.test(s)) return "antigravity";
+  if (s.includes("claude")) return "claude";
+  if (s.includes("codex") || s.includes("openai")) return "codex";
+  if (s.includes("gemini")) return "gemini";
+  if (s.includes("cohere-lead") || s.includes("cohere-worker") || s.includes("cohere-hc")) return "cohere";
+  if (/(^|[\/\s_-])pi([\/\s_-]|$)/.test(s)) return "pi";
+  return null;
+}
+
+/** Classifies a panel into a visual Agent brand tile using live herdr-app metadata & backend fields. */
+export function classifyAgentBrand(panel, liveMeta = null) {
+  const candidates = [
+    liveMeta?.app,
+    liveMeta?.program?.key,
+    liveMeta?.program?.name,
+    panel?.foreground_name,
+    Array.isArray(panel?.foreground_argv) ? panel.foreground_argv.join(" ") : "",
+    panel?.title,
+    panel?.name,
+    Array.isArray(panel?.argv) ? panel.argv.join(" ") : "",
+  ];
+  for (const c of candidates) {
+    const key = matchBrandToken(c);
+    if (key && AGENT_BRANDS[key]) {
+      return AGENT_BRANDS[key];
+    }
+  }
+  return AGENT_BRANDS.terminal;
+}
+
+/** Classifies a host node into macos / gpu / linux visual identity for Host Cards & Detail view. */
+export function classifyHostKind(host) {
+  const name = String(host?.name || "").toLowerCase();
+  const gpuCount = Number(host?.total_resources?.gpu || 0);
+  const mode = String(host?.transport_mode || "").toLowerCase();
+
+  if (
+    name.includes("mac") ||
+    name.includes("mbp") ||
+    name.includes("imac") ||
+    name.includes("darwin") ||
+    name.includes("apple") ||
+    (host?.ephemeral && mode === "reverse_hc" && gpuCount <= 0 && !name.includes("linux") && !name.includes("ubuntu"))
+  ) {
+    return {
+      kind: "macos",
+      iconPath: "mods/cohere-hc/icons/host-macos.svg",
+      bannerTint: "#3B3759",
+      accent: "#A78BFA",
+    };
+  }
+  if (gpuCount > 0 || name.includes("gpu") || name.includes("cuda") || name.includes("nv")) {
+    return {
+      kind: "gpu",
+      iconPath: "mods/cohere-hc/icons/host-gpu.svg",
+      bannerTint: "#1E3A34",
+      accent: "#34D399",
+    };
+  }
+  return {
+    kind: "linux",
+    iconPath: "mods/cohere-hc/icons/host-linux.svg",
+    bannerTint: "#402620",
+    accent: "#FB923C",
+  };
+}
+
+/** Returns a clean, readable title for a session row (custom name -> title -> message -> brand/addr). */
+export function formatPanelTitle(panel, brand = AGENT_BRANDS.terminal) {
+  const customName = String(panel?.name || "").trim();
+  if (customName) return customName;
+
+  const rawTitle = String(panel?.title || "").trim();
+  if (rawTitle) {
+    // Strip trailing shell-style host/path separators if redundant.
+    const cleaned = rawTitle
+      .replace(/^[^:]{1,32}:\s*(~|\/[^\s]+)\s*$/, "")
+      .replace(/\s+[—-]\s+(zsh|bash|fish|sh)$/i, "")
+      .trim();
+    if (cleaned) return cleaned;
+  }
+
+  const msg = String(panel?.osc_message || "").trim();
+  if (msg) return msg;
+
+  if (brand && brand.id !== "terminal") {
+    return brand.label;
+  }
+  if (panel?.foreground_name) {
+    return panel.foreground_name;
+  }
+  return String(panel?.address || "terminal");
+}
+
+/** Concise localized panel status word. */
+export function formatStatusLabel(panel) {
+  if (!panel) return "终端";
+  if (panel.state === "finished") return "已结束";
+  const osc = String(panel.osc_state || "").toLowerCase();
+  if (osc === "blocked") return "待确认";
+  if (osc === "error") return "异常";
+  if (osc === "working") return "运行中";
+  if (osc === "done") return "已完成";
+  if (osc === "idle") return "空闲";
+  return "终端";
+}
+
+/** Shortens /Users/<name>/... or /home/<name>/... (or explicit homeDir) to ~/... */
+export function formatCompactPath(cwd, homeDir = "") {
+  const raw = String(cwd || "").trim();
+  if (!raw) return "";
+  if (raw === "~" || raw.startsWith("~/")) return raw;
+
+  const normHome = String(homeDir || "").trim().replace(/\/+$/, "");
+  if (normHome) {
+    if (raw === normHome) return "~";
+    if (raw.startsWith(normHome + "/")) {
+      return "~" + raw.slice(normHome.length);
+    }
+  }
+
+  const m = raw.match(/^\/(?:Users|home)\/[^/]+(\/.*)?$/);
+  if (m) {
+    return m[1] ? `~${m[1]}` : "~";
+  }
+  return raw;
+}
+
+/** Concise localized transport label for host cards & detail view. */
+export function formatTransportLabel(host) {
+  const mode = String(host?.transport_mode || "").toLowerCase();
+  if (mode === "reverse_hc") return "反向桥接";
+  if (mode === "ssh_hc") {
+    return host?.ssh_port ? `SSH :${host.ssh_port}` : "SSH 直连";
+  }
+  if (mode === "hc_machine") {
+    return host?.hc_machine_name ? `HC · ${host.hc_machine_name}` : "HC 节点";
+  }
+  if (host?.ssh_target) {
+    return host?.ssh_port ? `SSH :${host.ssh_port}` : "SSH 直连";
+  }
+  return "本机直连";
+}
+
+/** Compact cluster status badge for the single-row brand header. */
+export function formatClusterPill(vm) {
+  if (!vm?.online) {
+    return { text: "离线", state: "offline" };
+  }
+  if (!vm.hasQuorum) {
+    return { text: "无多数派 · 只读", state: "degraded" };
+  }
+  const cst = vm.clusterStatus;
+  if (cst && cst.mode === "cluster") {
+    const peerCount = Array.isArray(cst.peers) ? cst.peers.length : 0;
+    const leader = cst.leader_id || "?";
+    return {
+      text: peerCount > 0 ? `Leader ${leader} · ${peerCount} 节点` : `Leader ${leader}`,
+      state: "online",
+    };
+  }
+  return { text: "单机在线", state: "online" };
+}
+
+/** Aggregates live panels, RTT, brand distribution, and slot/resource utilization for a host. */
+export function summarizeHostActivity(host, panels = [], clusterStatus = null, liveMetaMap = null) {
+  const hostPanels = (panels || []).filter((p) => p.host_id === host?.id && p.state !== "finished");
+  let workingCount = 0;
+  let doneCount = 0;
+  let blockedCount = 0;
+  let idleCount = 0;
+  let shellCount = 0;
+
+  const brandCounts = new Map();
+  for (const p of hostPanels) {
+    const osc = String(p.osc_state || "").toLowerCase();
+    if (osc === "blocked" || osc === "error") blockedCount++;
+    else if (osc === "working") workingCount++;
+    else if (osc === "done") doneCount++;
+    else if (osc === "idle") idleCount++;
+    else shellCount++;
+
+    const liveMeta = liveMetaMap ? liveMetaMap.get(`${p.host_id}:${p.address}`) || null : null;
+    const brand = classifyAgentBrand(p, liveMeta);
+    const prev = brandCounts.get(brand.id) || { id: brand.id, label: brand.label, accent: brand.accent, iconPath: brand.iconPath, count: 0 };
+    prev.count++;
+    brandCounts.set(brand.id, prev);
+  }
+
+  const totalPanels = hostPanels.length;
+  const brandBreakdown = Array.from(brandCounts.values())
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .map((entry) => ({
+      ...entry,
+      pct: totalPanels > 0 ? Math.max(4, Math.round((entry.count / totalPanels) * 100)) : 0,
+    }));
+
+  const targetRtts = clusterStatus?.rtt_report?.target_rtts || {};
+  let rttMs = null;
+  if (host?.id && typeof targetRtts[host.id] === "number" && Number.isFinite(targetRtts[host.id])) {
+    rttMs = Math.max(0, Math.round(targetRtts[host.id]));
+  } else if (
+    host?.online &&
+    (host.transport_mode === "local_hc" || !host.transport_mode) &&
+    clusterStatus?.node_id &&
+    host.name === clusterStatus.node_id
+  ) {
+    rttMs = 0;
+  }
+
+  const clampPct = (used, total) => {
+    const u = Number(used || 0);
+    const t = Number(total || 0);
+    if (t <= 0) return 0;
+    return Math.max(0, Math.min(100, Math.round((u / t) * 100)));
+  };
+
+  return {
+    totalPanels,
+    workingCount,
+    doneCount,
+    blockedCount,
+    idleCount,
+    shellCount,
+    rttMs,
+    brandBreakdown,
+    slotPct: clampPct(host?.used_resources?.slots, host?.total_resources?.slots),
+    cpuPct: clampPct(host?.used_resources?.cpu, host?.total_resources?.cpu),
+    gpuPct: clampPct(host?.used_resources?.gpu, host?.total_resources?.gpu),
+    memPct: clampPct(host?.used_resources?.memory_mb, host?.total_resources?.memory_mb),
+  };
+}
+
+/** Filters grouped panels by attention filter pill & optional host filter, computing pill counts. */
+export function filterPanelGroups(panelGroups = [], filterMode = "all", hostFilterId = "") {
+  const counts = { all: 0, attention: 0, working: 0, done: 0 };
+  const out = [];
+
+  for (const group of panelGroups || []) {
+    const hostMatched = hostFilterId
+      ? (group.panels || []).filter((p) => p.host_id === hostFilterId)
+      : group.panels || [];
+    if (hostMatched.length === 0) continue;
+
+    counts.all += hostMatched.length;
+    if (group.id === "needs_attention") counts.attention += hostMatched.length;
+    else if (group.id === "working") counts.working += hostMatched.length;
+    else if (group.id === "done") counts.done += hostMatched.length;
+
+    const include =
+      filterMode === "all" ||
+      (filterMode === "attention" && group.id === "needs_attention") ||
+      (filterMode === "working" && group.id === "working") ||
+      (filterMode === "done" && group.id === "done");
+
+    if (include) {
+      out.push({
+        ...group,
+        count: hostMatched.length,
+        panels: hostMatched,
+      });
+    }
+  }
+
+  return { groups: out, counts };
+}

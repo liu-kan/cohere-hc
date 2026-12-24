@@ -188,30 +188,44 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 				}
 				oscState := ""
 				oscMsg := ""
+				title := ti.Title
 				if ti.Status != nil {
 					oscState = ti.Status.State
 					oscMsg = ti.Status.Msg
+					if title == "" && ti.Status.Title != "" {
+						title = ti.Status.Title
+					}
+				}
+				fgName := ""
+				var fgArgv []string
+				if ti.Foreground != nil {
+					fgName = ti.Foreground.Name
+					if len(ti.Foreground.Argv) > 0 {
+						fgArgv = append([]string(nil), ti.Foreground.Argv...)
+					}
 				}
 				displayName := strings.TrimSpace(ti.Labels["cohere.name"])
 				if displayName == "" {
 					displayName = ti.Name
 				}
 				panels = append(panels, domain.PanelInfo{
-					HostID:        host.ID,
-					HostName:      host.Name,
-					HCMachineName: host.HCMachineName,
-					Address:       ti.Address,
-					Name:          displayName,
-					Title:         ti.Title,
-					State:         ti.State,
-					OSCState:      oscState,
-					OSCMessage:    oscMsg,
-					Turn:          ti.Turn,
-					Cwd:           ti.LiveCwd(),
-					Argv:          ti.Argv,
-					Labels:        ti.Labels,
-					Parent:        ti.Parent,
-					Online:        host.Online,
+					HostID:         host.ID,
+					HostName:       host.Name,
+					HCMachineName:  host.HCMachineName,
+					Address:        ti.Address,
+					Name:           displayName,
+					Title:          title,
+					State:          ti.State,
+					OSCState:       oscState,
+					OSCMessage:     oscMsg,
+					Turn:           ti.Turn,
+					Cwd:            ti.LiveCwd(),
+					Argv:           ti.Argv,
+					ForegroundName: fgName,
+					ForegroundArgv: fgArgv,
+					Labels:         ti.Labels,
+					Parent:         ti.Parent,
+					Online:         host.Online,
 				})
 			}
 		}()

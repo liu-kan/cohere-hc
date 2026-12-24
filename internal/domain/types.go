@@ -522,10 +522,12 @@ type PanelInfo struct {
 	State         string            `json:"state"`               // live | finished
 	OSCState      string            `json:"osc_state,omitempty"` // idle | working | done | blocked | error
 	OSCMessage    string            `json:"osc_message,omitempty"`
-	Turn          uint64            `json:"turn,omitempty"`
-	Cwd           string            `json:"cwd,omitempty"`
-	Argv          []string          `json:"argv,omitempty"`
-	Labels        map[string]string `json:"labels,omitempty"`
+	Turn           uint64            `json:"turn,omitempty"`
+	Cwd            string            `json:"cwd,omitempty"`
+	Argv           []string          `json:"argv,omitempty"`
+	ForegroundName string            `json:"foreground_name,omitempty"`
+	ForegroundArgv []string          `json:"foreground_argv,omitempty"`
+	Labels         map[string]string `json:"labels,omitempty"`
 	Parent        string            `json:"parent,omitempty"`
 	Online        bool              `json:"online"`
 }
