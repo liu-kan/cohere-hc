@@ -350,7 +350,9 @@ func TestClusterPanelCallFailoverAutoReply(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if n2.rn.IsLeader() && n2.rn.VerifyLeader() == nil {
-			break
+			if _, gErr := n2.st.GetPanelCall(ctx, pc.ID); gErr == nil {
+				break
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

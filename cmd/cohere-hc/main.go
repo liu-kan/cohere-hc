@@ -282,23 +282,81 @@ func cmdCoord(args []string) error {
 			startupPatch.LTTimeoutMS = &v
 		}
 
-		// Auto-enable cluster mode whenever --bootstrap, --join, or --witness is supplied.
-		if !setFlags["mode"] && (*bootstrap || *joinURL != "" || *witness) {
+		if *nodeID == "" {
+			hn, _ := os.Hostname()
+			if hn == "" {
+				hn = "coord-1"
+			}
+			*nodeID = hn
+		}
+
+		// Auto-enable cluster mode whenever --bootstrap, --join, --witness is supplied,
+		// OR when existing Raft state already exists in <state-dir>/raft/raft.db.
+		hasRaftDB := false
+		if _, statErr := os.Stat(filepath.Join(*stateDir, "raft", "raft.db")); statErr == nil {
+			hasRaftDB = true
+		}
+		if !setFlags["mode"] && (*bootstrap || *joinURL != "" || *witness || (hasRaftDB && !*localMode)) {
 			*mode = "cluster"
 		}
+
+		dbPath := filepath.Join(*stateDir, "cohere.db")
+		st, err := store.Open(dbPath)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+
+		// Load any previously persisted cluster peer record for this node (restores ssh_port, witness,
+		// raft_addr, and http_url cleanly across restarts even if flags are omitted).
+		var storedSelf domain.ClusterPeer
+		var hasStoredSelf bool
+		if storedPeers, pErr := st.ListClusterPeers(context.Background()); pErr == nil {
+			for _, sp := range storedPeers {
+				if sp.NodeID == *nodeID {
+					storedSelf = sp
+					hasStoredSelf = true
+					break
+				}
+			}
+		}
+		if hasStoredSelf {
+			if !explicitSSHPort && *sshPort == 0 && storedSelf.SSHPort > 0 {
+				*sshPort = storedSelf.SSHPort
+			}
+			if !setFlags["witness"] && storedSelf.Witness {
+				*witness = true
+			}
+		}
+
 		// Witness nodes default to pure SSH transport (zero local hc required).
 		if *witness && !setFlags["transport"] {
 			*transportMode = "ssh"
 		}
 
-		// Require explicit --advertise-http when bootstrapping a new cluster so the initial
+		// Require explicit --advertise-http when bootstrapping a brand-new cluster so the initial
 		// leader never ambiguously advertises the wrong interface/IP.
-		if *bootstrap && strings.TrimSpace(*advHTTP) == "" {
+		if *bootstrap && !hasRaftDB && strings.TrimSpace(*advHTTP) == "" {
 			return errors.New("--advertise-http is required with --bootstrap (e.g. --advertise-http http://100.64.0.1:7420)")
 		}
 
-		// Auto-detect local bind IP in cluster mode based on --advertise-http, --listen, or --join CIDR/route.
+		// Auto-detect (or restore from persisted peer state) local bind IP in cluster mode.
 		if *mode == "cluster" {
+			if hasStoredSelf {
+				if !setFlags["advertise-http"] && *advHTTP == "" && storedSelf.HTTPURL != "" {
+					*advHTTP = storedSelf.HTTPURL
+				}
+				if !setFlags["listen"] && storedSelf.HTTPURL != "" {
+					if u, uErr := url.Parse(storedSelf.HTTPURL); uErr == nil && u.Host != "" {
+						*listen = u.Host
+						setFlags["listen"] = true
+					}
+				}
+				if !setFlags["raft-addr"] && storedSelf.RaftAddr != "" {
+					*raftAddr = storedSelf.RaftAddr
+					setFlags["raft-addr"] = true
+				}
+			}
 			autoIP := ""
 			httpPort := "7420"
 			if !setFlags["listen"] || !setFlags["raft-addr"] {
@@ -329,33 +387,6 @@ func cmdCoord(args []string) error {
 			}
 			if !setFlags["raft-addr"] {
 				*raftAddr = net.JoinHostPort(autoIP, "7421")
-			}
-		}
-
-		if *nodeID == "" {
-			hn, _ := os.Hostname()
-			if hn == "" {
-				hn = "coord-1"
-			}
-			*nodeID = hn
-		}
-
-		dbPath := filepath.Join(*stateDir, "cohere.db")
-		st, err := store.Open(dbPath)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
-
-		// Restore persisted SSH port for this node if not explicitly specified on restart.
-		if !explicitSSHPort && *sshPort == 0 {
-			if storedPeers, pErr := st.ListClusterPeers(context.Background()); pErr == nil {
-				for _, sp := range storedPeers {
-					if sp.NodeID == *nodeID && sp.SSHPort > 0 {
-						*sshPort = sp.SSHPort
-						break
-					}
-				}
 			}
 		}
 
@@ -444,77 +475,111 @@ func cmdCoord(args []string) error {
 			if _, err := coord.SyncHosts(ctx); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: initial host sync failed: %v\n", err)
 			}
-		} else if *joinURL != "" {
-			seedCli := api.NewClient(api.ClientConfig{
-				CoordinatorURL: *joinURL,
-				Token:          tokens.HumanToken,
-				ClusterSecret:  tokens.ClusterSecret,
-				Role:           domain.RoleHuman,
-				ActorName:      *nodeID,
-			})
+		} else {
 			rn := applier.(*cluster.RaftNode)
-			log.Printf("[cluster] joining via %s as node=%s (raft=%s, http=%s, witness=%t, ssh_port=%d)...",
-				*joinURL, *nodeID, rn.RaftAddr(), baseURL, *witness, *sshPort)
-			if err := seedCli.ClusterJoinWithPolicy(ctx, domain.ClusterPeer{
-				NodeID:   *nodeID,
-				RaftAddr: rn.RaftAddr(),
-				HTTPURL:  baseURL,
-				SSHPort:  *sshPort,
-				Voter:    true,
-				Witness:  *witness,
-			}, patchPtr); err != nil {
-				return fmt.Errorf("join cluster via %s: %w", *joinURL, err)
-			}
-			log.Printf("[cluster] joined cluster via %s successfully (node=%s)", *joinURL, *nodeID)
-		} else if !*bootstrap && (patchPtr != nil || (explicitSSHPort && *sshPort > 0)) {
-			// Restarted existing cluster node with explicit RTT parameters or announced SSH port:
-			// push updates to Leader so they persist across the cluster.
-			rn := applier.(*cluster.RaftNode)
-			go func() {
-				deadline := time.Now().Add(20 * time.Second)
-				policyDone := patchPtr == nil
-				peerDone := !(explicitSSHPort && *sshPort > 0)
-				for time.Now().Before(deadline) && ctx.Err() == nil && (!policyDone || !peerDone) {
-					cst := applier.Status()
-					if cst.LeaderID != "" {
-						if applier.IsLeader() {
-							if !policyDone {
-								if _, err := applier.MergeRTTPolicy(ctx, *patchPtr); err == nil {
-									policyDone = true
-								}
-							}
-							if !peerDone {
-								if err := applier.JoinPeer(ctx, domain.ClusterPeer{
-									NodeID: *nodeID, RaftAddr: rn.RaftAddr(), HTTPURL: baseURL, SSHPort: *sshPort, Voter: true, Witness: *witness,
-								}); err == nil {
-									peerDone = true
-								}
-							}
-						} else if cst.LeaderHTTPURL != "" {
-							lCli := api.NewClient(api.ClientConfig{
-								CoordinatorURL: cst.LeaderHTTPURL,
-								Token:          tokens.HumanToken,
-								ClusterSecret:  tokens.ClusterSecret,
-								Role:           domain.RoleHuman,
-								ActorName:      *nodeID,
-							})
-							if !policyDone {
-								if _, err := lCli.ClusterPatchRTTPolicy(ctx, *patchPtr); err == nil {
-									policyDone = true
-								}
-							}
-							if !peerDone {
-								if err := lCli.ClusterJoin(ctx, domain.ClusterPeer{
-									NodeID: *nodeID, RaftAddr: rn.RaftAddr(), HTTPURL: baseURL, SSHPort: *sshPort, Voter: true, Witness: *witness,
-								}); err == nil {
-									peerDone = true
-								}
-							}
-						}
-					}
-					time.Sleep(500 * time.Millisecond)
+			if *joinURL != "" && !rn.HasExistingState() {
+				seedCli := api.NewClient(api.ClientConfig{
+					CoordinatorURL: *joinURL,
+					Token:          tokens.HumanToken,
+					ClusterSecret:  tokens.ClusterSecret,
+					Role:           domain.RoleHuman,
+					ActorName:      *nodeID,
+				})
+				peerObj := domain.ClusterPeer{
+					NodeID:   *nodeID,
+					RaftAddr: rn.RaftAddr(),
+					HTTPURL:  baseURL,
+					SSHPort:  *sshPort,
+					Voter:    true,
+					Witness:  *witness,
 				}
-			}()
+				log.Printf("[cluster] joining via %s as node=%s (raft=%s, http=%s, witness=%t, ssh_port=%d)...",
+					*joinURL, *nodeID, rn.RaftAddr(), baseURL, *witness, *sshPort)
+				var joinErr error
+				joinDeadline := time.Now().Add(15 * time.Second)
+				for attempt := 1; ctx.Err() == nil; attempt++ {
+					joinErr = seedCli.ClusterJoinWithPolicy(ctx, peerObj, patchPtr)
+					if joinErr == nil {
+						break
+					}
+					msg := joinErr.Error()
+					transient := strings.Contains(msg, "503") || strings.Contains(msg, "no_quorum_leader") || strings.Contains(msg, "leader_unreachable") || strings.Contains(msg, "connection refused")
+					if !transient || time.Now().After(joinDeadline) {
+						break
+					}
+					log.Printf("[cluster] join attempt %d waiting for cluster leader (%v); retrying in 1s...", attempt, joinErr)
+					select {
+					case <-time.After(1 * time.Second):
+					case <-ctx.Done():
+					}
+				}
+				if joinErr != nil {
+					if strings.Contains(joinErr.Error(), "no_quorum_leader") {
+						return fmt.Errorf("join cluster via %s: %w (hint: if this node's state dir was wiped in a 2-node cluster, run 'cohere-hc coord recover-single' on the surviving node first)", *joinURL, joinErr)
+					}
+					return fmt.Errorf("join cluster via %s: %w", *joinURL, joinErr)
+				}
+				log.Printf("[cluster] joined cluster via %s successfully (node=%s)", *joinURL, *nodeID)
+			} else if rn.HasExistingState() {
+				if *joinURL != "" {
+					log.Printf("[cluster] existing Raft state found for node=%s; skipping initial --join and reconnecting to cluster peers (raft=%s)", *nodeID, rn.RaftAddr())
+				}
+				peerMetaChanged := (explicitSSHPort && *sshPort > 0 && (!hasStoredSelf || storedSelf.SSHPort != *sshPort)) ||
+					(hasStoredSelf && (storedSelf.HTTPURL != baseURL || storedSelf.RaftAddr != rn.RaftAddr() || storedSelf.Witness != *witness)) ||
+					(setFlags["witness"] && (!hasStoredSelf || storedSelf.Witness != *witness))
+				wantPeerSync := peerMetaChanged || *joinURL != ""
+				if patchPtr != nil || wantPeerSync {
+					// Restarted existing cluster node: once quorum is available, sync RTT policy patch
+					// and/or updated peer metadata (witness, ssh_port, http_url, raft_addr) with the Leader.
+					go func() {
+						deadline := time.Now().Add(30 * time.Second)
+						policyDone := patchPtr == nil
+						peerDone := !wantPeerSync
+						for time.Now().Before(deadline) && ctx.Err() == nil && (!policyDone || !peerDone) {
+							cst := applier.Status()
+							if cst.LeaderID != "" {
+								if applier.IsLeader() {
+									if !policyDone {
+										if _, err := applier.MergeRTTPolicy(ctx, *patchPtr); err == nil {
+											policyDone = true
+										}
+									}
+									if !peerDone {
+										if err := applier.JoinPeer(ctx, domain.ClusterPeer{
+											NodeID: *nodeID, RaftAddr: rn.RaftAddr(), HTTPURL: baseURL, SSHPort: *sshPort, Voter: true, Witness: *witness,
+										}); err == nil {
+											log.Printf("[cluster] synced peer metadata as leader (node=%s, witness=%t, ssh_port=%d)", *nodeID, *witness, *sshPort)
+											peerDone = true
+										}
+									}
+								} else if cst.LeaderHTTPURL != "" {
+									lCli := api.NewClient(api.ClientConfig{
+										CoordinatorURL: cst.LeaderHTTPURL,
+										Token:          tokens.HumanToken,
+										ClusterSecret:  tokens.ClusterSecret,
+										Role:           domain.RoleHuman,
+										ActorName:      *nodeID,
+									})
+									if !policyDone {
+										if _, err := lCli.ClusterPatchRTTPolicy(ctx, *patchPtr); err == nil {
+											policyDone = true
+										}
+									}
+									if !peerDone {
+										if err := lCli.ClusterJoin(ctx, domain.ClusterPeer{
+											NodeID: *nodeID, RaftAddr: rn.RaftAddr(), HTTPURL: baseURL, SSHPort: *sshPort, Voter: true, Witness: *witness,
+										}); err == nil {
+											log.Printf("[cluster] synced peer metadata with leader %s (node=%s, witness=%t, ssh_port=%d)", cst.LeaderID, *nodeID, *witness, *sshPort)
+											peerDone = true
+										}
+									}
+								}
+							}
+							time.Sleep(500 * time.Millisecond)
+						}
+					}()
+				}
+			}
 		}
 
 		coord.StartLoop(ctx, *interval)

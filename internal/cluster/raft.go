@@ -123,17 +123,18 @@ type RaftConfig struct {
 
 // RaftNode embeds hashicorp/raft + BoltDB log store + SQLiteFSM.
 type RaftNode struct {
-	cfg       RaftConfig
-	store     *store.Store
-	fsm       *SQLiteFSM
-	raft      *raft.Raft
-	logStore  *raftboltdb.BoltStore
-	transport *raft.NetworkTransport
-	stopCh    chan struct{}
-	closeOnce sync.Once
-	rttMu     sync.RWMutex
-	localRTT  domain.PeerRTTReport
-	streaks   *StreakTracker
+	cfg              RaftConfig
+	hasExistingState bool
+	store            *store.Store
+	fsm              *SQLiteFSM
+	raft             *raft.Raft
+	logStore         *raftboltdb.BoltStore
+	transport        *raft.NetworkTransport
+	stopCh           chan struct{}
+	closeOnce        sync.Once
+	rttMu            sync.RWMutex
+	localRTT         domain.PeerRTTReport
+	streaks          *StreakTracker
 }
 
 // StartRaftNode starts an embedded Raft node backed by BoltDB logs and SQLiteFSM.
@@ -231,15 +232,16 @@ func StartRaftNode(st *store.Store, cfg RaftConfig) (*RaftNode, error) {
 	}
 
 	node := &RaftNode{
-		cfg:       cfg,
-		store:     st,
-		fsm:       fsm,
-		raft:      r,
-		logStore:  boltStore,
-		transport: tr,
-		stopCh:    make(chan struct{}),
-		localRTT:  domain.PeerRTTReport{NodeID: cfg.NodeID, TargetMode: "none", EffectiveRTTMS: -1},
-		streaks:   NewStreakTracker(),
+		cfg:              cfg,
+		hasExistingState: hasState,
+		store:            st,
+		fsm:              fsm,
+		raft:             r,
+		logStore:         boltStore,
+		transport:        tr,
+		stopCh:           make(chan struct{}),
+		localRTT:         domain.PeerRTTReport{NodeID: cfg.NodeID, TargetMode: "none", EffectiveRTTMS: -1},
+		streaks:          NewStreakTracker(),
 	}
 
 	// Self-register HTTP metadata, periodically measure RTT to priority targets (herdr-app -> active hc -> online hc),
@@ -450,7 +452,8 @@ func (n *RaftNode) ReportHerdrAppHeartbeat(ctx context.Context, presence domain.
 	return n.Apply(ctx, cmd).Err
 }
 
-func (n *RaftNode) RaftAddr() string { return n.cfg.RaftAddr }
+func (n *RaftNode) RaftAddr() string       { return n.cfg.RaftAddr }
+func (n *RaftNode) HasExistingState() bool { return n.hasExistingState }
 
 func (n *RaftNode) Apply(_ context.Context, cmd LogCommand) ApplyResult {
 	if n.raft.State() != raft.Leader {
@@ -500,6 +503,18 @@ func (n *RaftNode) JoinPeer(ctx context.Context, peer domain.ClusterPeer) error 
 	if peer.NodeID == "" || peer.RaftAddr == "" {
 		return errors.New("peer node_id and raft_addr are required")
 	}
+	// Detect whether this peer is newly joining or rejoining/updating metadata (e.g. toggling --witness or --ssh-port).
+	var prevPeer *domain.ClusterPeer
+	if existing, err := n.store.ListClusterPeers(ctx); err == nil {
+		for i := range existing {
+			if existing[i].NodeID == peer.NodeID {
+				cp := existing[i]
+				prevPeer = &cp
+				break
+			}
+		}
+	}
+
 	var fut raft.IndexFuture
 	if peer.Voter || peer.Witness {
 		fut = n.raft.AddVoter(raft.ServerID(peer.NodeID), raft.ServerAddress(peer.RaftAddr), 0, 10*time.Second)
@@ -515,8 +530,30 @@ func (n *RaftNode) JoinPeer(ctx context.Context, peer domain.ClusterPeer) error 
 	}
 	res := n.Apply(ctx, cmd)
 	if res.Err == nil {
-		log.Printf("[cluster] peer joined: node=%s raft=%s http=%s voter=%t witness=%t ssh_port=%d",
-			peer.NodeID, peer.RaftAddr, peer.HTTPURL, peer.Voter, peer.Witness, peer.SSHPort)
+		if prevPeer == nil {
+			log.Printf("[cluster] peer joined: node=%s raft=%s http=%s voter=%t witness=%t ssh_port=%d",
+				peer.NodeID, peer.RaftAddr, peer.HTTPURL, peer.Voter, peer.Witness, peer.SSHPort)
+		} else {
+			var changes []string
+			if prevPeer.Witness != peer.Witness {
+				changes = append(changes, fmt.Sprintf("witness %t->%t", prevPeer.Witness, peer.Witness))
+			}
+			if peer.SSHPort > 0 && prevPeer.SSHPort != peer.SSHPort {
+				changes = append(changes, fmt.Sprintf("ssh_port %d->%d", prevPeer.SSHPort, peer.SSHPort))
+			}
+			if prevPeer.HTTPURL != peer.HTTPURL {
+				changes = append(changes, fmt.Sprintf("http %s->%s", prevPeer.HTTPURL, peer.HTTPURL))
+			}
+			if prevPeer.RaftAddr != peer.RaftAddr {
+				changes = append(changes, fmt.Sprintf("raft %s->%s", prevPeer.RaftAddr, peer.RaftAddr))
+			}
+			if len(changes) > 0 {
+				log.Printf("[cluster] peer updated: node=%s (%s)", peer.NodeID, strings.Join(changes, ", "))
+			} else {
+				log.Printf("[cluster] peer rejoined: node=%s raft=%s http=%s voter=%t witness=%t ssh_port=%d",
+					peer.NodeID, peer.RaftAddr, peer.HTTPURL, peer.Voter, peer.Witness, peer.SSHPort)
+			}
+		}
 	}
 	return res.Err
 }

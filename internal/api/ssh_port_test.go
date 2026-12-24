@@ -195,3 +195,121 @@ func TestClusterAnnouncedSSHPortPersistenceAndHostInheritance(t *testing.T) {
 		t.Fatalf("expected normalized target liuk@100.64.0.9 port 2299, got %+v", addedC)
 	}
 }
+
+// TestTwoNodeStopAndRestartRejoinsQuorum reproduces the exact 2-node scenario where node b2 stops
+// (causing b1 to lose quorum and become candidate), then b2 restarts with its existing Raft state
+// and automatically restores cluster quorum without failing on 503 no_quorum_leader.
+func TestTwoNodeStopAndRestartRejoinsQuorum(t *testing.T) {
+	ctx := context.Background()
+	mt := transport.NewMockTransport()
+	tokens := api.ServerTokens{HumanToken: "h-tok", AgentToken: "a-tok", ClusterSecret: "c-sec"}
+
+	d1 := t.TempDir()
+	d2 := t.TempDir()
+
+	startWithDir := func(id, dir, raftAddr string, bootstrap bool, sshPort int) (*store.Store, *cluster.RaftNode, *httptest.Server) {
+		st, err := store.Open(filepath.Join(dir, "cohere.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var h http.Handler
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if h == nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			h.ServeHTTP(w, r)
+		}))
+		rn, err := cluster.StartRaftNode(st, cluster.RaftConfig{
+			NodeID:         id,
+			RaftAddr:       raftAddr,
+			HTTPURL:        ts.URL,
+			SSHPort:        sshPort,
+			StateDir:       dir,
+			Bootstrap:      bootstrap,
+			ElectionTimout: 250 * time.Millisecond,
+		})
+		if err != nil {
+			ts.Close()
+			st.Close()
+			t.Fatal(err)
+		}
+		coord := api.NewClusterCoordinator(st, mt, dir, rn)
+		h = api.NewServer(coord, tokens).Handler()
+		return st, rn, ts
+	}
+
+	st1, rn1, ts1 := startWithDir("gpu.pve", d1, "127.0.0.1:0", true, 0)
+	defer func() { ts1.Close(); _ = rn1.Close(); _ = st1.Close() }()
+	dl := time.Now().Add(8 * time.Second)
+	for time.Now().Before(dl) && (!rn1.IsLeader() || rn1.VerifyLeader() != nil) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !rn1.IsLeader() {
+		t.Fatalf("gpu.pve failed to elect initial leader")
+	}
+
+	st2, rn2, ts2 := startWithDir("hz1", d2, "127.0.0.1:0", false, 22007)
+	hz1RaftAddr := rn2.RaftAddr()
+	if rn2.HasExistingState() {
+		t.Fatalf("brand-new hz1 should report HasExistingState() == false")
+	}
+
+	cli := api.NewClient(api.ClientConfig{
+		CoordinatorURL: ts1.URL,
+		Token:          "h-tok",
+		ClusterSecret:  "c-sec",
+		Role:           domain.RoleHuman,
+		ActorName:      "hz1",
+	})
+	if err := cli.ClusterJoin(ctx, domain.ClusterPeer{
+		NodeID:   "hz1",
+		RaftAddr: hz1RaftAddr,
+		HTTPURL:  ts2.URL,
+		SSHPort:  22007,
+		Voter:    true,
+	}); err != nil {
+		t.Fatalf("initial join hz1: %v", err)
+	}
+
+	// Wait until hz1 catches up and persists Raft state.
+	dl = time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		if peers, err := st2.ListClusterPeers(ctx); err == nil && len(peers) == 2 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Stop hz1 -> 2-node cluster loses quorum, gpu.pve becomes candidate (503 no_quorum_leader)!
+	ts2.Close()
+	_ = rn2.Close()
+	_ = st2.Close()
+
+	dl = time.Now().Add(8 * time.Second)
+	for time.Now().Before(dl) && rn1.Status().HasQuorum {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if rn1.Status().HasQuorum {
+		t.Fatalf("expected gpu.pve to lose quorum while hz1 is stopped")
+	}
+
+	// Restart hz1 on its same Raft address & StateDir: HasExistingState() MUST be true so it skips --join
+	// and automatically re-establishes quorum with gpu.pve!
+	st2b, rn2b, ts2b := startWithDir("hz1", d2, hz1RaftAddr, false, 22007)
+	defer func() { ts2b.Close(); _ = rn2b.Close(); _ = st2b.Close() }()
+	if !rn2b.HasExistingState() {
+		t.Fatalf("restarted hz1 must report HasExistingState() == true")
+	}
+
+	dl = time.Now().Add(10 * time.Second)
+	for time.Now().Before(dl) {
+		if rn1.Status().HasQuorum && rn2b.Status().HasQuorum {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !rn1.Status().HasQuorum || !rn2b.Status().HasQuorum {
+		t.Fatalf("expected quorum restored after hz1 restart; gpu.pve=%+v hz1=%+v", rn1.Status(), rn2b.Status())
+	}
+}
