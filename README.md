@@ -45,7 +45,32 @@ HOST_ID=$(./cohere-hc host ls | python3 -c 'import sys,json; print(json.load(sys
 
 ## Multi-Node High Availability over Tailscale Mesh (2+1 Witness or 3+ Nodes)
 
-All coordinator nodes share the same `tokens.json` (`0600`). Passing `--bootstrap`, `--join`, or `--witness` automatically enables `--mode cluster`, uses the host's hostname as `--node-id`, and auto-detects the matching local bind IP (matching the `--join` CIDR, Tailscale `100.64.0.0/10`, or OS route table) on default ports `7420` (HTTP) and `7421` (Raft) with `--advertise-http` derived automatically.
+Passing `--bootstrap`, `--join`, or `--witness` automatically enables `--mode cluster`, uses the host's hostname as `--node-id`, and auto-detects the matching local bind IP (matching the `--join` CIDR, Tailscale `100.64.0.0/10`, or OS route table) on default ports `7420` (HTTP) and `7421` (Raft) with `--advertise-http` derived automatically.
+
+### Generating & Distributing `tokens.json`
+
+All coordinator nodes in a cluster must share the same `<state-dir>/tokens.json` (default `~/.local/state/cohere-hc/tokens.json`, mode `0600`):
+
+1. **Auto-generated on first start**: Starting the initial leader **Node B1** with `cohere-hc coord serve --bootstrap ...` (or single-node `--local`) automatically creates `<state-dir>/tokens.json` (`0600`) if absent:
+   ```json
+   {
+     "human_token": "chc_h_<48-hex-chars>",
+     "agent_token": "chc_a_<48-hex-chars>",
+     "cluster_secret": "chc_c_<48-hex-chars>"
+   }
+   ```
+   *(If you prefer to pre-create it before starting B1, write the same JSON structure using e.g. `openssl rand -hex 24` for each suffix and `chmod 0600`—existing valid files are reused without overwriting.)*
+2. **Copy to joining nodes (B2 / B3) before running `--join`**:
+   ```bash
+   for host in user@100.64.0.2 user@100.64.0.3; do
+     ssh "$host" 'mkdir -p ~/.local/state/cohere-hc && chmod 700 ~/.local/state/cohere-hc'
+     scp ~/.local/state/cohere-hc/tokens.json "$host:~/.local/state/cohere-hc/tokens.json"
+     ssh "$host" 'chmod 600 ~/.local/state/cohere-hc/tokens.json'
+   done
+   ```
+3. **Field mapping for clients**:
+   - Human CLI / `herdr-app` Mod (`~/.config/cohere-hc/client.json`): use `"token": "<human_token>"`, `"cluster_secret": "<cluster_secret>"`, `"role": "human"` (passing `--write-client-config` on B1 writes a local copy automatically).
+   - Scoped autonomous agents (`~/.config/cohere-hc/agent.json`): run `cohere-hc coord write-agent-config` (or use `"token": "<agent_token>"`, `"role": "agent"`, without `cluster_secret`).
 
 ### Minimal Default Commands (Recommended)
 

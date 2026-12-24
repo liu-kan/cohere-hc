@@ -288,7 +288,25 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
 **目标**：验证通过 Tailscale Mesh 组建 2+1（Witness）或 3 节点高可用协调集群、协调端完全不装 `hc` 经 SSH 直连执行节点、Follower 透明转发、Leader 宕机自动接管对账，以及失多数派只读锁定与 `recover-single` 显式恢复。
 
 ### 6.1 零 `hc` 协调端与系统 SSH 节点纳管
-1. 在 3 台 Tailscale 主机上拷贝相同的 `tokens.json`（`0600`）。
+1. **生成并分发集群凭据 `tokens.json`（权限 `0600`）**：
+   - **自动生成**：首次在首节点 **B1** 启动 `cohere-hc coord serve --bootstrap --advertise-http http://100.64.0.1:7420` 时，程序会自动在 `<state-dir>/tokens.json`（默认 `~/.local/state/cohere-hc/tokens.json`，权限 `0600`）生成 3 组随机密钥：
+     ```json
+     {
+       "human_token": "chc_h_<48位随机十六进制>",
+       "agent_token": "chc_a_<48位随机十六进制>",
+       "cluster_secret": "chc_c_<48位随机十六进制>"
+     }
+     ```
+     （也支持启动前手工用 `openssl rand -hex 24` 按同结构预创建并 `chmod 0600`，程序检测到有效文件后会直接复用、不会覆盖。）
+   - **拷贝到后续节点 B2 / B3**（务必在 B2 / B3 执行 `--join` 之前完成）：
+     ```bash
+     for host in user@100.64.0.2 user@100.64.0.3; do
+       ssh "$host" 'mkdir -p ~/.local/state/cohere-hc && chmod 700 ~/.local/state/cohere-hc'
+       scp ~/.local/state/cohere-hc/tokens.json "$host:~/.local/state/cohere-hc/tokens.json"
+       ssh "$host" 'chmod 600 ~/.local/state/cohere-hc/tokens.json'
+     done
+     ```
+2. **启动 3 节点集群**：
    - **最简默认启动形式（推荐）**：首节点 `--bootstrap` 必须显式指定 `--advertise-http`（程序自动据此推导本机 `--listen` 与 `--raft-addr`）；后续节点只要传入 `--join` 或 `--witness --join`，即自动开启 `--mode cluster`、以本机主机名为 `--node-id`、按 `--join` 目标 IP 所属网段 / Tailscale `100.64.0.0/10` / 系统路由表自动选出本机监听 IP，默认端口为 `7420`（HTTP）与 `7421`（Raft），`--advertise-http` 自动推导；本机无 `hc` 时默认 `--transport auto` 会自动走系统 `ssh`：
      ```bash
      # 节点 B1（首节点建群：显式指定 --advertise-http，自动推导 --listen 与 --raft-addr）
@@ -416,7 +434,9 @@ ln -s /etc/hosts "$TEST_ROOT/work/escape.txt"
   ```
 
 ### 7.3 配置客户端凭据与先验连通性检查（先测 CLI 再进 Herdr）
-1. 写入 `~/.config/cohere-hc/client.json` 并锁定权限为 `0600`（单机模式运行 `cohere-hc coord serve --local` 会自动生成；多机模式手动写入协调端 Tailscale 地址与 `tokens.json` 中的 `human_token` / `cluster_secret`）：
+1. **获取凭据并写入 `~/.config/cohere-hc/client.json`（权限 `0600`）**：
+   - **单机模式**：本机运行 `cohere-hc coord serve --local` 会自动在 `~/.local/state/cohere-hc/tokens.json` 生成密钥，并自动写出 `~/.config/cohere-hc/client.json`，无需手工填。
+   - **多机集群模式**：在首节点 B1 上查看首次启动时自动生成的 `~/.local/state/cohere-hc/tokens.json`（`cat ~/.local/state/cohere-hc/tokens.json`），将其中的 `human_token` 填入 `token`、`cluster_secret` 填入 `cluster_secret`（如在 B1 本机使用也可启动时加 `--write-client-config` 自动写出），写入 macOS 的 `~/.config/cohere-hc/client.json`：
    ```bash
    cat > ~/.config/cohere-hc/client.json <<'EOF'
    {
