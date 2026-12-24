@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -253,6 +254,9 @@ func (n *RaftNode) maintainRole() {
 	registered := false
 	policyPublished := false
 	var lastRTTEval time.Time
+	lastRole := ""
+	lastLeader := ""
+	lastPeerCount := -1
 
 	for {
 		select {
@@ -260,6 +264,13 @@ func (n *RaftNode) maintainRole() {
 			return
 		case <-ticker.C:
 			st := n.Status()
+			if st.Role != lastRole || st.LeaderID != lastLeader || len(st.Peers) != lastPeerCount {
+				log.Printf("[cluster] node=%s role=%s term=%d leader=%s (%s) peers=%d",
+					n.cfg.NodeID, st.Role, st.Term, st.LeaderID, st.LeaderHTTPURL, len(st.Peers))
+				lastRole = st.Role
+				lastLeader = st.LeaderID
+				lastPeerCount = len(st.Peers)
+			}
 			policy := n.effectiveRTTPolicy()
 			evalInterval := time.Duration(policy.LTTimeoutMS) * time.Millisecond
 			if evalInterval < 50*time.Millisecond {
@@ -332,6 +343,7 @@ func (n *RaftNode) maintainRole() {
 					for _, p := range peers {
 						if p.NodeID != n.cfg.NodeID && p.Voter && !p.Witness && p.RaftAddr != "" {
 							if err := n.raft.LeadershipTransferToServer(raft.ServerID(p.NodeID), raft.ServerAddress(p.RaftAddr)).Error(); err == nil {
+								log.Printf("[cluster] witness %s yielded leadership -> %s (%s)", n.cfg.NodeID, p.NodeID, p.RaftAddr)
 								break
 							}
 						}
@@ -381,12 +393,14 @@ func (n *RaftNode) evaluateRTTTransfer(peers []domain.ClusterPeer, selfRep domai
 	}
 
 	n.rttMu.Lock()
-	best, _ := n.streaks.EvaluateRound(n.cfg.NodeID, selfRep, reports, peers, policy)
+	best, improvement := n.streaks.EvaluateRound(n.cfg.NodeID, selfRep, reports, peers, policy)
 	n.rttMu.Unlock()
 	if best == nil {
 		return
 	}
 
+	log.Printf("[cluster] rtt auto-transfer: %s -> %s (mode=%s, improvement=%dms, target_raft=%s)",
+		n.cfg.NodeID, best.NodeID, selfRep.TargetMode, improvement, best.RaftAddr)
 	_ = n.raft.LeadershipTransferToServer(raft.ServerID(best.NodeID), raft.ServerAddress(best.RaftAddr)).Error()
 }
 
@@ -420,6 +434,8 @@ func (n *RaftNode) MergeRTTPolicy(ctx context.Context, patch domain.ClusterRTTPo
 	}
 	var merged domain.ClusterRTTPolicy
 	_ = json.Unmarshal(res.Result, &merged)
+	log.Printf("[cluster] rtt policy updated by=%s: lt_torr=%dms lt_times=%d lt_timeout=%dms enabled=%t",
+		merged.UpdatedBy, merged.LTTorrMS, merged.LTTimes, merged.LTTimeoutMS, merged.Enabled)
 	return merged, nil
 }
 
@@ -498,6 +514,10 @@ func (n *RaftNode) JoinPeer(ctx context.Context, peer domain.ClusterPeer) error 
 		return err
 	}
 	res := n.Apply(ctx, cmd)
+	if res.Err == nil {
+		log.Printf("[cluster] peer joined: node=%s raft=%s http=%s voter=%t witness=%t ssh_port=%d",
+			peer.NodeID, peer.RaftAddr, peer.HTTPURL, peer.Voter, peer.Witness, peer.SSHPort)
+	}
 	return res.Err
 }
 
@@ -509,7 +529,11 @@ func (n *RaftNode) RemovePeer(ctx context.Context, nodeID string) error {
 		return err
 	}
 	cmd, _ := NewLogCommand("cluster.delete_peer", "peer_rm_"+nodeID+"_"+fmt.Sprint(time.Now().UnixNano()), "system", map[string]string{"node_id": nodeID})
-	return n.Apply(ctx, cmd).Err
+	res := n.Apply(ctx, cmd)
+	if res.Err == nil {
+		log.Printf("[cluster] peer removed: node=%s", nodeID)
+	}
+	return res.Err
 }
 
 func (n *RaftNode) Status() domain.ClusterStatus {

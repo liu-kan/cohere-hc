@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -72,6 +73,9 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		case s.Tokens.AgentToken:
 			role = domain.RoleAgent
 		default:
+			if strings.HasPrefix(r.URL.Path, "/v1/cluster/") {
+				log.Printf("[cluster] auth failed from %s (%s %s): invalid token (check tokens.json matches across nodes)", r.RemoteAddr, r.Method, r.URL.Path)
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid token"})
 			return
 		}
@@ -112,6 +116,9 @@ func (s *Server) ensureLeaderOrForward(w http.ResponseWriter, r *http.Request) b
 			"leader_http_url": st.LeaderHTTPURL,
 		})
 		return true
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/cluster/") {
+		log.Printf("[cluster] forwarding %s %s from %s -> leader %s", r.Method, r.URL.Path, r.RemoteAddr, st.LeaderHTTPURL)
 	}
 	s.proxyToLeader(w, r, st.LeaderHTTPURL)
 	return true
@@ -178,11 +185,13 @@ func (s *Server) handleClusterStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireClusterAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if getAuth(r.Context()).Role != domain.RoleHuman {
+		log.Printf("[cluster] admin rejected from %s (%s %s): agent_role_forbidden", r.RemoteAddr, r.Method, r.URL.Path)
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "agent_role_forbidden"})
 		return false
 	}
 	if s.Tokens.ClusterSecret != "" {
 		if sec := r.Header.Get("X-Cohere-Cluster-Secret"); sec != "" && sec != s.Tokens.ClusterSecret {
+			log.Printf("[cluster] admin rejected from %s (%s %s): invalid_cluster_secret (check tokens.json matches across nodes)", r.RemoteAddr, r.Method, r.URL.Path)
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid_cluster_secret"})
 			return false
 		}
@@ -219,7 +228,10 @@ func (s *Server) handleClusterJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	log.Printf("[cluster] join request from %s: node=%s raft=%s http=%s voter=%t witness=%t ssh_port=%d",
+		r.RemoteAddr, peer.NodeID, peer.RaftAddr, peer.HTTPURL, peer.Voter, peer.Witness, peer.SSHPort)
 	if err := s.Coord.Applier.JoinPeer(r.Context(), peer); err != nil {
+		log.Printf("[cluster] join failed for node=%s: %v", peer.NodeID, err)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -227,7 +239,8 @@ func (s *Server) handleClusterJoin(w http.ResponseWriter, r *http.Request) {
 	if wrapped.RTTPolicy != nil && !wrapped.RTTPolicy.IsEmpty() {
 		_, _ = s.Coord.Applier.MergeRTTPolicy(r.Context(), *wrapped.RTTPolicy)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"joined": true, "peer": peer, "cluster_status": s.Coord.Applier.Status()})
+	cst := s.Coord.Applier.Status()
+	writeJSON(w, http.StatusOK, map[string]any{"joined": true, "peer": peer, "cluster_status": cst})
 }
 
 func (s *Server) handleClusterPolicy(w http.ResponseWriter, r *http.Request) {
@@ -327,9 +340,11 @@ func (s *Server) handleClusterTransferLeader(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := s.Coord.Applier.TransferLeadership(); err != nil {
+		log.Printf("[cluster] manual leader transfer failed: %v", err)
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
+	log.Printf("[cluster] manual leader transfer triggered by %s", getAuth(r.Context()).Actor)
 	writeJSON(w, http.StatusOK, map[string]any{"transferred": true})
 }
 
@@ -343,7 +358,10 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if !allowStale && !s.Coord.Applier.IsLeader() {
 		st := s.Coord.Applier.Status()
 		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
-			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			if strings.HasPrefix(r.URL.Path, "/v1/cluster/") {
+		log.Printf("[cluster] forwarding %s %s from %s -> leader %s", r.Method, r.URL.Path, r.RemoteAddr, st.LeaderHTTPURL)
+	}
+	s.proxyToLeader(w, r, st.LeaderHTTPURL)
 			return
 		}
 		// No quorum leader: serve local read-only snapshot with cluster_status so UI displays degraded read-only banner.
@@ -373,7 +391,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if !allowStale && !s.Coord.Applier.IsLeader() {
 		st := s.Coord.Applier.Status()
 		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
-			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			if strings.HasPrefix(r.URL.Path, "/v1/cluster/") {
+		log.Printf("[cluster] forwarding %s %s from %s -> leader %s", r.Method, r.URL.Path, r.RemoteAddr, st.LeaderHTTPURL)
+	}
+	s.proxyToLeader(w, r, st.LeaderHTTPURL)
 			return
 		}
 	}
@@ -402,7 +423,10 @@ func (s *Server) handlePanels(w http.ResponseWriter, r *http.Request) {
 	if !s.Coord.Applier.IsLeader() {
 		st := s.Coord.Applier.Status()
 		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
-			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			if strings.HasPrefix(r.URL.Path, "/v1/cluster/") {
+		log.Printf("[cluster] forwarding %s %s from %s -> leader %s", r.Method, r.URL.Path, r.RemoteAddr, st.LeaderHTTPURL)
+	}
+	s.proxyToLeader(w, r, st.LeaderHTTPURL)
 			return
 		}
 	}
@@ -428,7 +452,10 @@ func (s *Server) handlePanelCalls(w http.ResponseWriter, r *http.Request) {
 	if !s.Coord.Applier.IsLeader() {
 		st := s.Coord.Applier.Status()
 		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
-			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			if strings.HasPrefix(r.URL.Path, "/v1/cluster/") {
+		log.Printf("[cluster] forwarding %s %s from %s -> leader %s", r.Method, r.URL.Path, r.RemoteAddr, st.LeaderHTTPURL)
+	}
+	s.proxyToLeader(w, r, st.LeaderHTTPURL)
 			return
 		}
 	}
@@ -595,6 +622,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		res := s.Coord.ApplyCmd(ctx, "host.upsert", req.CommandID, auth.Actor, h)
 		s.writeApply(w, req, res)
 		if res.Err == nil {
+			log.Printf("[host] added ssh host: id=%s name=%s target=%s ssh_port=%d", h.ID, h.Name, h.SSHTarget, h.SSHPort)
 			s.Coord.Wake()
 		}
 		return
@@ -673,6 +701,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		res := s.Coord.ApplyCmd(ctx, "host.upsert", req.CommandID, auth.Actor, h)
 		s.writeApply(w, req, res)
 		if res.Err == nil {
+			log.Printf("[host] added ssh host: id=%s name=%s target=%s ssh_port=%d", h.ID, h.Name, h.SSHTarget, h.SSHPort)
 			s.Coord.Wake()
 		}
 		return

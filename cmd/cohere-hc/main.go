@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -452,6 +453,8 @@ func cmdCoord(args []string) error {
 				ActorName:      *nodeID,
 			})
 			rn := applier.(*cluster.RaftNode)
+			log.Printf("[cluster] joining via %s as node=%s (raft=%s, http=%s, witness=%t, ssh_port=%d)...",
+				*joinURL, *nodeID, rn.RaftAddr(), baseURL, *witness, *sshPort)
 			if err := seedCli.ClusterJoinWithPolicy(ctx, domain.ClusterPeer{
 				NodeID:   *nodeID,
 				RaftAddr: rn.RaftAddr(),
@@ -462,6 +465,7 @@ func cmdCoord(args []string) error {
 			}, patchPtr); err != nil {
 				return fmt.Errorf("join cluster via %s: %w", *joinURL, err)
 			}
+			log.Printf("[cluster] joined cluster via %s successfully (node=%s)", *joinURL, *nodeID)
 		} else if !*bootstrap && (patchPtr != nil || (explicitSSHPort && *sshPort > 0)) {
 			// Restarted existing cluster node with explicit RTT parameters or announced SSH port:
 			// push updates to Leader so they persist across the cluster.
@@ -522,8 +526,13 @@ func cmdCoord(args []string) error {
 			_ = srv.Shutdown(shutCtx)
 		}()
 
-		fmt.Fprintf(os.Stderr, "cohere-hc coordinator listening on %s (mode=%s, transport=%s, node=%s, witness=%t, ssh_port=%d, state=%s)\n",
-			baseURL, *mode, *transportMode, *nodeID, *witness, *sshPort, *stateDir)
+		if *mode == "cluster" {
+			log.Printf("cohere-hc coordinator listening on %s (mode=%s, raft=%s, transport=%s, node=%s, witness=%t, ssh_port=%d, state=%s)",
+				baseURL, *mode, *raftAddr, *transportMode, *nodeID, *witness, *sshPort, *stateDir)
+		} else {
+			log.Printf("cohere-hc coordinator listening on %s (mode=%s, transport=%s, node=%s, ssh_port=%d, state=%s)",
+				baseURL, *mode, *transportMode, *nodeID, *sshPort, *stateDir)
+		}
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
