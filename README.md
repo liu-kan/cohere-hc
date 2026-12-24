@@ -1,5 +1,7 @@
 # Cohere HC (`cohere-hc`)
 
+**English** | [简体中文](README.zh-CN.md)
+
 `cohere-hc` is a standalone, single-binary Go task coordinator and native Herdr JS Mod built on top of **`herdr-core` (`hc`)**, **`herdr-app`**, and **embedded Raft**.
 
 It scales smoothly from **1 machine (coordinating multiple local coding agents)** to **2+1 Witness or 3+ node high-availability clusters over Tailscale Mesh**—with zero external database dependencies and optional **zero Herdr/hc components on coordinator nodes**.
@@ -107,6 +109,17 @@ When an eligible non-witness voter improves latency over the current Leader by a
   ```
 - **Later-started node named-parameter override**: when a new node joins or restarts with explicit parameters, **only the named parameters it sets** override the existing cluster policy while unset parameters preserve the cluster's current values. You can also inspect or patch live via `cohere-hc coord cluster rtt-policy [--lt-torr N] [--lt-times N] [--lt-timeout 60s]`.
 
+### Raft timing defaults and overrides
+
+These defaults apply when `<state-dir>/coord.json` is absent or the relevant key is omitted. Override either key in that file or in the file selected by `coord serve --config`.
+
+| `coord.json` key | Default | Effect |
+| --- | --- | --- |
+| `raft_commit_timeout` | `1s` | Sets Raft's `CommitTimeout`. A higher value reduces empty `AppendEntries` calls during idle periods and can delay when followers apply an already-committed entry. New writes still trigger replication immediately. |
+| `raft_election_timeout` | `1500ms` | Sets `HeartbeatTimeout` and the base `ElectionTimeout`. `LeaderLeaseTimeout` is half that value (`750ms` by default). A witness doubles only its candidate `ElectionTimeout` (`3s` by default). A higher value reduces heartbeat traffic and increases the time to detect a failed leader. |
+
+Use Go duration strings such as `"500ms"` or `"2s"`. Each node reads these settings at startup. For a cluster-wide change, use the same values on all voting nodes and restart them one at a time.
+
 ### Full Explicit Flags (Custom Ports / Node IDs / Multi-Instance on One Host)
 
 ```bash
@@ -134,7 +147,7 @@ cohere-hc host add --ssh liuk@gpu-c.tailnet.ts.net --ssh-port 2222 --slots 4 --g
 
 # Intermittent laptop / macOS node — dual-compatible routes (share the same permanent core.id):
 #   Route B (Zero-sshd outbound reverse bridge, recommended for personal Macs):
-#     Click "接入本机 Agent" in the Herdr Mod Hosts tab, run:
+#     Click "Connect Local Agent" in the Herdr Mod Hosts tab, or run:
 cohere-hc worker --name macbook --ephemeral=true --schedule-mode overflow
 #     Or auto-start at login via LaunchAgent / systemd user service:
 ./scripts/install.sh --role desktop --with-worker
@@ -155,17 +168,17 @@ cohere-hc coord cluster status
 In addition to DAG tasks, operators can click inside the `Panels` tab of the `cohere-hc` Herdr Mod (or run CLI `cohere-hc panel ...`) to spawn, inspect, message, hand off context, or call another Agent panel across the same or different `herdr-core` hosts—with automatic OSC 7501 monitoring and Raft-persisted auto-reply.
 
 **Herdr Sidebar UI Quick Guide (`Cohere HC` Mod)**:
-- **Header**: `刷新` syncs cluster & panels; `×` hides the sidebar (re-open via Command Palette → **`Cohere HC: Open / Toggle Overlay`** and click **`恢复侧栏`**, or switch to the `cohere-hc` layout).
-- **Tabs**: `Panels` (live cross-node agent panels), `Inbox` (approvals + `blocked` intervention alerts), `Tasks`, `Hosts`, `Artifacts`.
-- **Top Controls**: **`+ 新建 Agent Panel`** spawns an interactive agent (`Lead Agent`, `Worker Agent`, `Claude`, `Codex`, `Gemini`, `Pi`, `Shell`) on any online node with optional `☑ 在当前 Space 显示`; **`用当前聚焦面板为源`** marks the focused terminal as the active source panel.
-- **Per-Panel Buttons**:
-  - **`聚焦`**: focus open pane (`pane.focus`) or peek background terminal (`terminal.peek`).
-  - **`预览`**: read the latest 60 lines from any local/remote panel inline via the coordinator.
-  - **`发消息`**: send text to the panel (with optional `☑ 仅 idle 发送`).
-  - **`调用/回传`**: dispatch a sub-task to the panel and optionally **`☑ 自动回传源面板`**—the Raft Leader watches OSC 7501 status (`blocked` alerts in `Inbox`, completion auto-relays output/result file back to the source panel even if `herdr-app` closes or the Leader fails over).
-  - **`转交上下文`** (shown on non-source panels once a source panel is selected): excerpt the source panel's latest 60 lines + optional note and inject into the target panel.
-  - **`设为源` / `★ 当前源`**, **`中断`** (`hc interrupt`), **`结束`** (`hc kill`).
-- **Typical 3-step workflow**: click **`设为源`** on Panel A → click **`调用/回传`** on Panel B → enter the sub-task with **`☑ 自动回传源面板`** checked and submit.
+- **Header**: `+` spawns a new cross-node agent session; `↻` refreshes cluster & panels; `×` hides the sidebar or closes the overlay (re-open via Command Palette → **`Cohere HC: Open / Toggle Overlay`** and click **`Restore Dock`**, or choose **`Cohere HC: Switch to Cohere Layout`**).
+- **Primary Tabs**: **`Sessions`** (live cross-node agent session orchestration), **`Hosts`** (two-zone host cards with click-through telemetry & `Connect Local Agent` onboarding), **`Inbox`** (approvals + `blocked` intervention alerts, synced to the macOS Dock badge), **`Tasks`** (`DAG Tasks` | `Artifacts` switcher). The **`⚙`** settings button at the right end of the tab bar is shown **only** when the active layout is **`Cohere HC`** (`cohere-hc` or a clone of it), and automatically hidden in all other layouts and overlays/panes.
+- **Language Switching**: Follows your OS language automatically by default. Override it anytime via **`Cmd+Shift+P`** → **`Cohere HC: Language...`** (`Follow System` / `Simplified Chinese` / `English`, persisted in `~/.config/herdr-app/shared.json`).
+- **Top Session Controls**: filter pills (**`All`**, **`Attention`**, **`Working`**, **`Done`**) and the source chip (**`Use Focused as Source`** → **`Source: host · name ×`**). Sessions are grouped by urgency (`Needs Attention` → `Done` → `Working` → `Idle` → `Shell` → `Finished`).
+- **Per-Row Expanded Actions** (click any row to expand; one row open at a time):
+  - **`Call`** (primary button): dispatch a sub-task to the panel with optional **`Auto-reply`** and **`Send if idle`**, then click **`Dispatch Call`**—the Raft Leader watches OSC 7501 status (`blocked` alerts in `Inbox`, completion auto-relays output or a result file back to the source panel even if `herdr-app` closes or the Leader fails over).
+  - **`Focus`** (plus quick **`↗`** icon on each row): focus an open pane (`pane.focus`) or peek a background terminal (`terminal.peek`).
+  - **`Preview`**: read the latest 60 lines from any local or remote panel inline via the coordinator.
+  - **`Send`**: send text to the panel (with optional **`Send if idle`**).
+  - Secondary row: **`Set Source`** / **`★ Source`**, **`Handoff`** (shown on non-source panels once a source panel is selected; excerpts the source panel's latest 60 lines + optional note), **`Rename`** (live panels), **`Interrupt`** (`hc interrupt`), **`Kill`** (`hc kill`).
+- **Typical 3-step workflow**: click **`Use Focused as Source`** (or **`Set Source`** on Panel A) → expand Panel B and click **`Call`** → enter the sub-task with **`Auto-reply`** checked and click **`Dispatch Call`**.
 
 ```bash
 # List live agent panels across all online herdr-core nodes
