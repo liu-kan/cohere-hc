@@ -14,6 +14,7 @@ import {
   resolveThemeBorders,
   isLightHexColor,
   isLightTheme,
+  isCohereHCLayout,
   shouldShowAppSettingsButton,
   hostDotColor,
   classifyAgentBrand,
@@ -652,6 +653,7 @@ test("isLightTheme and shouldShowAppSettingsButton handle dark/light themes and 
   assert.equal(isLightTheme({ surface: "#FFFFFF", canvas: "#F5F5F4" }), true);
 
   const cohereLayout = {
+    title: "Cohere HC",
     type: "row",
     children: [
       { id: "cohere-hc", content: { mod: "cohere-hc" } },
@@ -659,27 +661,38 @@ test("isLightTheme and shouldShowAppSettingsButton handle dark/light themes and 
     ],
   };
   const mainLayout = {
+    title: "Herdr",
     type: "row",
     children: [
-      { id: "side", content: { mod: "sheet-side" } },
       { id: "cohere-hc", content: { mod: "cohere-hc" } },
+      { id: "work", type: "column", children: [{ content: { mod: "tabs" } }] },
     ],
   };
-  const customOnlyCohere = {
+  const mainEditedNoTitle = {
     type: "row",
     children: [
       { id: "cohere-hc", content: { mod: "cohere-hc" } },
-      { id: "tabs", content: { mod: "tabs" } },
+      { content: { mod: "tabs" } },
     ],
   };
 
+  assert.equal(isCohereHCLayout("cohere-hc", cohereLayout), true);
+  assert.equal(isCohereHCLayout("", { title: "Cohere HC" }), true);
+  assert.equal(isCohereHCLayout("cohere-hc", { type: "row", children: [] }), true);
+  assert.equal(isCohereHCLayout("my-cohere", { cloned_from: { name: "cohere-hc" } }), true);
+  assert.equal(isCohereHCLayout("main", mainLayout), false);
+  assert.equal(isCohereHCLayout("main-edited", mainEditedNoTitle), false);
+  assert.equal(isCohereHCLayout("cohere-hc", { title: "Herdr" }), false);
+
   assert.equal(shouldShowAppSettingsButton("cohere-hc", cohereLayout, {}), true);
+  assert.equal(shouldShowAppSettingsButton("", { title: "Cohere HC" }, {}), true);
+  assert.equal(shouldShowAppSettingsButton("cohere-hc", { type: "row", children: [] }, {}), true);
   assert.equal(shouldShowAppSettingsButton("my-cohere", { cloned_from: { name: "cohere-hc" } }, {}), true);
   assert.equal(shouldShowAppSettingsButton("main", mainLayout, {}), false);
+  assert.equal(shouldShowAppSettingsButton("main-edited", mainEditedNoTitle, {}), false);
+  assert.equal(shouldShowAppSettingsButton("cohere-hc", { title: "Herdr" }, {}), false);
   assert.equal(shouldShowAppSettingsButton("cohere-hc", cohereLayout, { overlay: "ov1" }), false);
   assert.equal(shouldShowAppSettingsButton("cohere-hc", cohereLayout, { pane: "p1" }), false);
-  assert.equal(shouldShowAppSettingsButton("custom", mainLayout, {}), false);
-  assert.equal(shouldShowAppSettingsButton("custom", customOnlyCohere, {}), true);
 
   assert.equal(classifyHostKind({ name: "liuks-macbook-pro", ephemeral: true, transport_mode: "reverse_hc" }).lightBannerBg, "#EEF2FF");
   assert.equal(classifyHostKind({ name: "gpu.pve", total_resources: { gpu: 2 } }).lightBannerBg, "#ECFDF5");

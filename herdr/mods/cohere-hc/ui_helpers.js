@@ -124,36 +124,29 @@ export function isLightTheme(t = {}) {
   return isLightHexColor(bg);
 }
 
-const NATIVE_SETTINGS_MODS = new Set(["sheet-side", "workspace-chrome", "win98"]);
+/**
+ * Returns true ONLY when the active Herdr layout is `Cohere HC` (`cohere-hc` or a clone of it).
+ * Prefers the live `layout()` tree's `cloned_from` / `title` when present so a stale `shared("layout")`
+ * name cannot cause false positives on other layouts (e.g. `Herdr` / `main`).
+ */
+export function isCohereHCLayout(activeLayoutName, layoutTree = null) {
+  const name = String(activeLayoutName || "").trim().toLowerCase();
+  const title = typeof layoutTree?.title === "string" ? layoutTree.title.trim().toLowerCase() : "";
+  const clonedFrom =
+    typeof layoutTree?.cloned_from?.name === "string" ? layoutTree.cloned_from.name.trim().toLowerCase() : "";
 
-function hasVisibleMod(node, modSet) {
-  if (!node || typeof node !== "object" || node.hidden) return false;
-  if (node.content && typeof node.content === "object" && modSet.has(node.content.mod)) {
-    return true;
-  }
-  if (Array.isArray(node.children)) {
-    for (const child of node.children) {
-      if (hasVisibleMod(child, modSet)) return true;
-    }
-  }
-  return false;
+  if (clonedFrom === "cohere-hc") return true;
+  if (title) return title === "cohere hc" || title === "cohere-hc";
+  return name === "cohere-hc";
 }
 
 /**
- * Shows the Herdr App settings button (`app.settings`) ONLY when Cohere HC runs in an
- * exclusive layout without Herdr's native sidebar settings chrome (e.g. `cohere-hc` layout
- * or a clone/custom layout that lacks `sheet-side` / `workspace-chrome` / `win98`).
+ * Shows the Herdr App settings button (`app.settings`) ONLY when Cohere HC is rendered
+ * inside the active `Cohere HC` layout (not as an overlay, pane, or sidebar in another layout).
  */
 export function shouldShowAppSettingsButton(activeLayoutName, layoutTree = null, modProps = null) {
   if (modProps?.overlay || modProps?.pane) return false;
-  const name = String(activeLayoutName || "").trim();
-  if (name === "cohere-hc" || layoutTree?.cloned_from?.name === "cohere-hc") {
-    return true;
-  }
-  if (layoutTree && typeof layoutTree === "object") {
-    return hasVisibleMod(layoutTree, new Set(["cohere-hc"])) && !hasVisibleMod(layoutTree, NATIVE_SETTINGS_MODS);
-  }
-  return false;
+  return isCohereHCLayout(activeLayoutName, layoutTree);
 }
 
 /**
