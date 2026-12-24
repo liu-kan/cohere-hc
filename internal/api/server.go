@@ -550,7 +550,19 @@ func (s *Server) handleWorkerEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "host_id is required"})
 		return
 	}
-	if err := s.Coord.ReverseHub.PublishEvents(p.HostID, p.Events); err != nil {
+	// Drop cross-machine `<machine>/<id>` mirror events so paired `hc machine` peers never loop back.
+	localEvents := make([]transport.TerminalEvent, 0, len(p.Events))
+	for _, ev := range p.Events {
+		if strings.Contains(ev.Terminal, "/") {
+			continue
+		}
+		localEvents = append(localEvents, ev)
+	}
+	if len(localEvents) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": 0})
+		return
+	}
+	if err := s.Coord.ReverseHub.PublishEvents(p.HostID, localEvents); err != nil {
 		if errors.Is(err, transport.ErrWorkerNotRegistered) {
 			writeJSON(w, http.StatusGone, map[string]any{"error": "worker_not_registered"})
 			return
@@ -558,7 +570,7 @@ func (s *Server) handleWorkerEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": len(p.Events)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": len(localEvents)})
 }
 
 func (s *Server) handleWorkerUnregister(w http.ResponseWriter, r *http.Request) {

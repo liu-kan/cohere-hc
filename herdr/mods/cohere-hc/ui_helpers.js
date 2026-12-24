@@ -58,16 +58,21 @@ export const AGENT_BRANDS = {
 
 /**
  * Safely normalizes #rgb, #rrggbb, or #rrggbbaa hex color strings into #rrggbbaa.
+ * For 8-digit #rrggbbaa inputs (like Herdr's translucent `theme().border`, e.g. `#ffffff14`),
+ * `alphaHex` is MULTIPLIED with the existing alpha instead of overwriting it so subtle borders
+ * never get accidentally boosted into bright opaque white lines.
  * GPUI Kit strictly requires `#...` hex strings (never `rgba(...)` or `transparent`).
  */
 export function withAlpha(hexColor, alphaHex = "ff", fallback = "#888888") {
   let cleanAlpha = String(alphaHex || "ff").replace(/^0x/i, "").trim().toLowerCase();
   if (cleanAlpha.length === 1) cleanAlpha = cleanAlpha + cleanAlpha;
   if (!/^[0-9a-f]{2}$/.test(cleanAlpha)) cleanAlpha = "ff";
+  const targetAlpha = parseInt(cleanAlpha, 16);
 
   const raw = typeof hexColor === "string" ? hexColor.trim() : "";
   const body = raw.startsWith("#") ? raw.slice(1) : "";
   let rgb = "";
+  let baseAlpha = 255;
   if (/^[0-9a-f]{3}$/i.test(body)) {
     rgb = body
       .split("")
@@ -77,11 +82,46 @@ export function withAlpha(hexColor, alphaHex = "ff", fallback = "#888888") {
     rgb = body;
   } else if (/^[0-9a-f]{8}$/i.test(body)) {
     rgb = body.slice(0, 6);
+    baseAlpha = parseInt(body.slice(6, 8), 16);
   } else {
     const fb = String(fallback || "#888888").replace(/^#/, "");
     rgb = /^[0-9a-f]{6}$/i.test(fb) ? fb : "888888";
   }
-  return `#${rgb.toLowerCase()}${cleanAlpha}`;
+
+  const finalAlpha = Math.max(0, Math.min(255, Math.round((baseAlpha * targetAlpha) / 255)));
+  return `#${rgb.toLowerCase()}${finalAlpha.toString(16).padStart(2, "0")}`;
+}
+
+/**
+ * Dynamically resolves panel boundary & divider colors from Herdr's active theme()
+ * and live layout() tree so cards/hairlines match Herdr's native pane dividers 1:1.
+ */
+export function resolveThemeBorders(t = {}, layoutTree = null) {
+  const resolveColorToken = (val) => {
+    if (typeof val !== "string") return "";
+    const s = val.trim();
+    if (!s) return "";
+    if (s.startsWith("#")) return s;
+    if (t && typeof t[s] === "string" && t[s].trim().startsWith("#")) {
+      return t[s].trim();
+    }
+    return "";
+  };
+
+  const line =
+    resolveColorToken(layoutTree?.divider?.color) ||
+    resolveColorToken(layoutTree?.colors?.border) ||
+    resolveColorToken(t?.border) ||
+    "#ffffff14";
+
+  return {
+    line,
+    card: line,
+    hairline: withAlpha(line, "8c"),
+    pill: withAlpha(line, "a6"),
+    activeNeutralBorder: resolveColorToken(t?.input) || line,
+    activeUnderline: resolveColorToken(t?.accent) || resolveColorToken(t?.working) || "#E5B48C",
+  };
 }
 
 /** Deterministic vivid dot color for a host name or ID (Photo 1 & 4 style). */

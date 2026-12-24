@@ -176,7 +176,7 @@ func MeasureNodeRTT(
 	var sum int64
 	var count int64
 	for _, h := range targetHosts {
-		t := hostToRTTTarget(report.TargetMode, h)
+		t := hostToRTTTarget(selfNodeID, report.TargetMode, h)
 		if d, pErr := probe(ctx, selfNodeID, t); pErr == nil {
 			ms := d.Milliseconds()
 			report.TargetRTTs[h.ID] = ms
@@ -190,9 +190,16 @@ func MeasureNodeRTT(
 	return report
 }
 
-func hostToRTTTarget(kind string, h domain.Host) RTTTarget {
-	if h.TransportMode == "local_hc" || (h.SSHTarget == "" && h.HCMachineName == "") {
-		return RTTTarget{Kind: kind, ID: h.ID, Local: true}
+func hostToRTTTarget(selfNodeID, kind string, h domain.Host) RTTTarget {
+	if h.TransportMode == "reverse_hc" && h.SSHTarget == "" {
+		return RTTTarget{Kind: kind, ID: h.ID}
+	}
+	if (h.TransportMode == "local_hc" || h.TransportMode == "") && h.SSHTarget == "" && h.HCMachineName == "" {
+		isSelf := selfNodeID == "" || h.Name == selfNodeID || h.Name == "localhost"
+		if isSelf {
+			return RTTTarget{Kind: kind, ID: h.ID, Local: true}
+		}
+		return RTTTarget{Kind: kind, ID: h.ID}
 	}
 	addr := strings.TrimSpace(h.SSHTarget)
 	port := h.SSHPort

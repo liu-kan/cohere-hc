@@ -4,6 +4,7 @@ import { createModController, groupPanelsByAttention } from "../controller.js";
 import { navigateToAttempt, navigateToPanel } from "../nav.js";
 import {
   withAlpha,
+  resolveThemeBorders,
   hostDotColor,
   classifyAgentBrand,
   classifyHostKind,
@@ -487,11 +488,26 @@ test("configureHost updates ephemeral/schedule_mode and connectLocalWorker spawn
 });
 
 test("ui_helpers classifies agent brands, host kinds, paths, cluster pills, host summaries, and filters", () => {
-  // withAlpha handles #rgb, #rrggbb, #rrggbbaa, and invalid fallback
+  // withAlpha handles #rgb, #rrggbb, proportional scaling for 8-digit #rrggbbaa, and invalid fallback
   assert.equal(withAlpha("#fff", "22"), "#ffffff22");
   assert.equal(withAlpha("#38BDF8", "1a"), "#38bdf81a");
   assert.equal(withAlpha("#38BDF8FF", "33"), "#38bdf833");
+  assert.equal(withAlpha("#ffffff14", "88"), "#ffffff0b");
   assert.equal(withAlpha("transparent", "44", "#112233"), "#11223344");
+
+  // dynamic theme & layout divider color resolution
+  const defBorders = resolveThemeBorders({ border: "#ffffff14", input: "#ffffff24", accent: "#a7b4c6" }, null);
+  assert.equal(defBorders.line, "#ffffff14");
+  assert.equal(defBorders.card, "#ffffff14");
+  assert.equal(defBorders.hairline, "#ffffff0b");
+  assert.equal(defBorders.activeNeutralBorder, "#ffffff24");
+  assert.equal(defBorders.activeUnderline, "#a7b4c6");
+  const layoutBorders = resolveThemeBorders(
+    { border: "#ffffff14", custom_div: "#2a2d34" },
+    { divider: { width: 1, color: "custom_div" } }
+  );
+  assert.equal(layoutBorders.line, "#2a2d34");
+  assert.equal(layoutBorders.card, "#2a2d34");
 
   // deterministic host dot color
   assert.equal(hostDotColor("gpu.pve"), hostDotColor("gpu.pve"));
@@ -570,4 +586,34 @@ test("ui_helpers classifies agent brands, host kinds, paths, cluster pills, host
   const filteredWork = filterPanelGroups(grouped, "working", "");
   assert.equal(filteredWork.groups.length, 1);
   assert.equal(filteredWork.groups[0].panels.length, 2);
+});
+
+test("controller filters out leaked cross-machine mirror panels on non-hc_machine hosts", async () => {
+  const ctrl = createModController({
+    checking: () => false,
+    exec: async (_bin, args) => {
+      if (args[1] === "snapshot") return { code: 0, stdout: JSON.stringify(SAMPLE_SNAPSHOT), stderr: "" };
+      if (args[1] === "panels") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            panels: [
+              { host_id: "core-mac", host_name: "mac", address: "t1", state: "live", osc_state: "idle" },
+              { host_id: "core-mac", host_name: "mac", address: "10.140.109.159/t30", state: "live", osc_state: "working" },
+              { host_id: "core-b", host_name: "node-b", hc_machine_name: "nodeb", address: "nodeb/t3", state: "live", osc_state: "working" },
+            ],
+            panel_calls: [],
+          }),
+          stderr: "",
+        };
+      }
+      throw new Error("unexpected args");
+    },
+  });
+  const vm = await ctrl.refresh();
+  assert.deepEqual(
+    vm.panels.map((p) => p.address),
+    ["nodeb/t3", "t1"]
+  );
+  assert.equal(vm.panelCount, 2);
 });

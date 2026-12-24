@@ -1079,3 +1079,76 @@ func TestClusterFollowerLocalHCBridgeToPureSSHLeader(t *testing.T) {
 		t.Fatalf("panel.send via pure-SSH Leader hz1 failed: %v", err)
 	}
 }
+
+func TestListPanelsAndWorkerEventsDropCrossMachineMirrors(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "cohere.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	mt := transport.NewMockTransport()
+	macID := transport.HostIdentity{CoreID: "core-mac", CoreName: "liuks-mbp", Online: true}
+	mt.AddHost(macID, "")
+	// One genuine local terminal and one leaked `<machine>/<id>` mirror terminal from paired gpu.pve.
+	mt.Terminals["core-mac"] = map[string]*transport.TerminalInfo{
+		"t1": {
+			Address: "t1", State: "live", Cwd: "/Users/liuk/src/loomr", Argv: []string{"zsh"},
+		},
+		"10.140.109.159/t30": {
+			Address: "10.140.109.159/t30", State: "live", Cwd: "/mnt/src/strata_serv", Argv: []string{"pi"},
+			Status: &transport.OSCStatus{State: "working"},
+		},
+	}
+
+	revHub := transport.NewReverseWorkerHub(10 * time.Second)
+	coord := api.NewCoordinator(st, mt, dir)
+	coord.ReverseHub = revHub
+	if err := st.UpsertHost(ctx, domain.Host{
+		ID: "core-mac", Name: "liuks-mbp", TransportMode: "local_hc", Online: true, TotalResources: domain.ResourceSpec{Slots: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revHub.RegisterSession("core-mac", macID, 10*time.Second)
+
+	// ListPanels MUST exclude `10.140.109.159/t30` and keep only `t1`.
+	listed, err := coord.ListPanels(ctx, "core-mac", false)
+	if err != nil {
+		t.Fatalf("ListPanels: %v", err)
+	}
+	if len(listed.Panels) != 1 || listed.Panels[0].Address != "t1" {
+		t.Fatalf("expected only bare local panel t1 (remote mirror dropped), got %+v", listed.Panels)
+	}
+
+	// handleWorkerEvents MUST drop `10.140.109.159/t30` events and accept only bare `t1` events.
+	tokens := api.ServerTokens{HumanToken: "h-tok-loop", AgentToken: "a-tok-loop", ClusterSecret: "c-sec-loop"}
+	srv := httptest.NewServer(api.NewServer(coord, tokens).Handler())
+	defer srv.Close()
+
+	evCh, err := revHub.SubscribeEvents(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := api.NewClient(api.ClientConfig{CoordinatorURL: srv.URL, Token: tokens.HumanToken, Role: domain.RoleHuman, ActorName: "mac"})
+	if err := cli.WorkerPostEvents(ctx, "core-mac", []transport.TerminalEvent{
+		{Seq: 1, Type: "status", Terminal: "10.140.109.159/t30"},
+		{Seq: 2, Type: "status", Terminal: "t1"},
+	}); err != nil {
+		t.Fatalf("WorkerPostEvents: %v", err)
+	}
+	select {
+	case ev := <-evCh:
+		if ev.Terminal != "t1" {
+			t.Fatalf("expected only local event t1, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for filtered local event t1")
+	}
+	select {
+	case extra := <-evCh:
+		t.Fatalf("unexpected leaked mirror event: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

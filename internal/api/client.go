@@ -316,27 +316,38 @@ func (c *Client) ClusterPatchRTTPolicy(ctx context.Context, patch domain.Cluster
 // even when the desktop does not open an inbound listening port.
 func (c *Client) ReportHerdrAppHeartbeat(ctx context.Context, clientID, probeAddr string, peers []domain.ClusterPeer) error {
 	rtts := make(map[string]int64)
-	probeCli := &http.Client{Timeout: 2 * time.Second}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	probeCli := &http.Client{Timeout: 1200 * time.Millisecond}
 	for _, p := range peers {
 		if p.HTTPURL == "" || p.Witness {
 			continue
 		}
-		u := strings.TrimRight(p.HTTPURL, "/") + "/v1/health"
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			continue
-		}
-		start := time.Now()
-		resp, err := probeCli.Do(req)
-		if err != nil {
-			continue
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			rtts[p.NodeID] = time.Since(start).Milliseconds()
-		}
+		peer := p
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			u := strings.TrimRight(peer.HTTPURL, "/") + "/v1/health"
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				return
+			}
+			start := time.Now()
+			resp, err := probeCli.Do(req)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ms := time.Since(start).Milliseconds()
+				mu.Lock()
+				rtts[peer.NodeID] = ms
+				mu.Unlock()
+			}
+		}()
 	}
+	wg.Wait()
 	return c.doJSON(ctx, http.MethodPost, "/v1/cluster/herdr-app/heartbeat", domain.HerdrAppPresence{
 		ClientID:     clientID,
 		ProbeAddr:    probeAddr,
@@ -375,16 +386,21 @@ func (c *Client) WorkerRegister(ctx context.Context, req WorkerRegisterRequest) 
 }
 
 // WorkerPoll long-polls the active Leader for the next ReverseRPCRequest for hostID.
+// Uses a bounded per-poll deadline so Wi-Fi <-> 5G/hotspot network handoffs recover before lease expiry.
 func (c *Client) WorkerPoll(ctx context.Context, hostID string, waitMS int) (*transport.ReverseRPCRequest, error) {
 	q := url.Values{}
 	q.Set("host_id", hostID)
+	waitDur := 6 * time.Second
 	if waitMS > 0 {
 		q.Set("wait_ms", strconv.Itoa(waitMS))
+		waitDur = time.Duration(waitMS) * time.Millisecond
 	}
+	pollCtx, cancel := context.WithTimeout(ctx, waitDur+4*time.Second)
+	defer cancel()
 	var out struct {
 		Request *transport.ReverseRPCRequest `json:"request"`
 	}
-	err := c.doJSON(ctx, http.MethodGet, "/v1/worker/poll?"+q.Encode(), nil, nil, &out)
+	err := c.doJSON(pollCtx, http.MethodGet, "/v1/worker/poll?"+q.Encode(), nil, nil, &out)
 	return out.Request, err
 }
 

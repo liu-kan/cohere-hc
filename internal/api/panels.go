@@ -158,6 +158,10 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 				continue
 			}
 		}
+		// Skip disconnected reverse_hc-only hosts silently so ListPanels never stalls waiting on gone laptops.
+		if h.TransportMode == "reverse_hc" && h.SSHTarget == "" && (c.ReverseHub == nil || !c.ReverseHub.HasActiveSession(h.ID)) {
+			continue
+		}
 		targets = append(targets, h)
 	}
 
@@ -173,7 +177,11 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			timeout := 5 * time.Second
+			if host.TransportMode == "reverse_hc" || host.Ephemeral {
+				timeout = 2200 * time.Millisecond
+			}
+			hCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			terms, tErr := c.Transport.ListTerminals(hCtx, transport.TargetFromHost(host), nil, includeFinished)
 			mu.Lock()
@@ -184,6 +192,10 @@ func (c *Coordinator) ListPanels(ctx context.Context, hostIDFilter string, inclu
 			}
 			for _, ti := range terms {
 				if ti.Labels["cohere.worker"] == "1" {
+					continue
+				}
+				// Defense-in-depth: exclude remote `<machine>/<id>` mirror terminals reflected from paired hc machines.
+				if host.HCMachineName == "" && strings.Contains(ti.Address, "/") {
 					continue
 				}
 				oscState := ""

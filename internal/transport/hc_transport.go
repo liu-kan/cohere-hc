@@ -269,12 +269,18 @@ func (h *HCTargetTransport) ListTerminals(ctx context.Context, target HostTarget
 	if err := h.callRPC(ctx, "terminal.list", params, &res); err != nil {
 		return nil, err
 	}
-	// Filter by target machine prefix when specified.
+	// Filter out remote `<machine>/<id>` mirrors when listing a core's own local terminals,
+	// and match the exact machine prefix when targeting a paired `hc machine` peer.
+	var filtered []TerminalInfo
 	if target.HCMachineName == "" {
-		return res.Terminals, nil
+		for _, t := range res.Terminals {
+			if !strings.Contains(t.Address, "/") {
+				filtered = append(filtered, t)
+			}
+		}
+		return filtered, nil
 	}
 	prefix := target.HCMachineName + "/"
-	var filtered []TerminalInfo
 	for _, t := range res.Terminals {
 		if strings.HasPrefix(t.Address, prefix) {
 			filtered = append(filtered, t)

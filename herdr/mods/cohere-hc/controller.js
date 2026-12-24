@@ -455,7 +455,11 @@ export function createModController(env = {}) {
       banner = `Connected (Single) · #${client.lastSeq}`;
     }
 
-    const panelGroups = groupPanelsByAttention(client.panels);
+    // Defense-in-depth: never display remote `<machine>/<id>` mirror terminals on non-hc_machine hosts.
+    const cleanPanels = (client.panels || []).filter(
+      (p) => Boolean(p?.hc_machine_name) || !String(p?.address || "").includes("/")
+    );
+    const panelGroups = groupPanelsByAttention(cleanPanels);
     const orderedPanels = panelGroups.flatMap((g) => g.panels);
 
     return {

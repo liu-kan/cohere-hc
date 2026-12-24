@@ -312,7 +312,13 @@ func (s *SSHDirectTransport) ListTerminals(ctx context.Context, target HostTarge
 	if err := s.callRPC(ctx, target, "terminal.list", params, &res); err != nil {
 		return nil, err
 	}
-	return res.Terminals, nil
+	var filtered []TerminalInfo
+	for _, t := range res.Terminals {
+		if !strings.Contains(t.Address, "/") {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered, nil
 }
 
 func (s *SSHDirectTransport) SubscribeEvents(ctx context.Context, labelFilter map[string]string) (<-chan TerminalEvent, error) {

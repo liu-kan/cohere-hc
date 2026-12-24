@@ -924,6 +924,10 @@ func cmdWorker(args []string) error {
 				if ctx.Err() != nil {
 					return
 				}
+				// Drop remote `<machine>/<id>` mirror events so paired `hc machine` peers never loop back.
+				if strings.Contains(ev.Terminal, "/") {
+					continue
+				}
 				ev.HostID = id.CoreID
 				pErr := cli.WorkerPostEvents(ctx, id.CoreID, []transport.TerminalEvent{ev})
 				if pErr != nil && strings.Contains(pErr.Error(), "worker_not_registered") {
@@ -1775,6 +1779,21 @@ func cmdMod(args []string) error {
 		if cst == nil || cst.Mode != "cluster" || !cst.HasQuorum {
 			return
 		}
+		stampDir := filepath.Dir(cfg.CachePath)
+		if cfg.CachePath == "" || stampDir == "." || stampDir == "" {
+			stampDir = os.TempDir()
+		}
+		stampPath := filepath.Join(stampDir, "herdr_app_hb.stamp")
+		if raw, err := os.ReadFile(stampPath); err == nil {
+			if fi, statErr := os.Stat(stampPath); statErr == nil &&
+				time.Since(fi.ModTime()) < 25*time.Second &&
+				strings.TrimSpace(string(raw)) == cst.LeaderID {
+				return
+			}
+		}
+		_ = os.MkdirAll(stampDir, 0o700)
+		_ = os.WriteFile(stampPath, []byte(cst.LeaderID), 0o600)
+
 		clientID := cfg.HerdrAppID
 		if clientID == "" {
 			hn, _ := os.Hostname()
@@ -1783,7 +1802,7 @@ func cmdMod(args []string) error {
 			}
 			clientID = "herdr-app-" + hn
 		}
-		hbCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		hbCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
 		_ = cli.ReportHerdrAppHeartbeat(hbCtx, clientID, cfg.HerdrAppProbeAddr, cst.Peers)
 	}

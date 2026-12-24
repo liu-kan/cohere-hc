@@ -26,6 +26,7 @@ import { createModController } from "./controller.js";
 import { formatBytes } from "./cards.js";
 import {
   withAlpha,
+  resolveThemeBorders,
   hostDotColor,
   classifyAgentBrand,
   classifyHostKind,
@@ -247,6 +248,7 @@ export default class CohereHCMod extends View {
   }
 
   palette(t) {
+    const borders = resolveThemeBorders(t, checking() ? null : layout());
     const warm = t.working || "#E5B48C";
     const emerald = t.done || "#34D399";
     const coral = t.blocked || "#F87171";
@@ -256,14 +258,38 @@ export default class CohereHCMod extends View {
     const fg = t.foreground || "#F3F4F6";
     const surface = t.surface || "#1F2126";
     const raised = t.raised || "#282A30";
+    const selected = t.selected || raised;
     const canvas = t.canvas || t.background || "#16181C";
     const chrome = t.chrome || canvas;
-    const border = t.border || "#32353D";
+    const border = borders.line;
     const hover = t.hover || "#30333B";
     const input = t.input || border;
     const solid = t.solid || fg;
     const solidFg = t.solid_foreground || canvas;
-    return { warm, emerald, coral, sky, muted, dim, fg, surface, raised, canvas, chrome, border, hover, input, solid, solidFg };
+    return {
+      warm,
+      emerald,
+      coral,
+      sky,
+      muted,
+      dim,
+      fg,
+      surface,
+      raised,
+      selected,
+      canvas,
+      chrome,
+      border,
+      borderCard: borders.card,
+      borderHairline: borders.hairline,
+      borderPill: borders.pill,
+      activeNeutralBorder: borders.activeNeutralBorder,
+      activeUnderline: borders.activeUnderline,
+      hover,
+      input,
+      solid,
+      solidFg,
+    };
   }
 
   statusColor(t, st) {
@@ -356,7 +382,7 @@ export default class CohereHCMod extends View {
     const disabled = Boolean(opts.disabled);
     const fg = opts.color || (active ? p.warm : p.muted);
     const bg = active ? withAlpha(p.warm, "22") : withAlpha(p.raised, "88");
-    const borderCol = active ? withAlpha(p.warm, "66") : withAlpha(p.border, "aa");
+    const borderCol = active ? withAlpha(p.warm, "66") : p.borderPill;
 
     return div()
       .id(id)
@@ -386,13 +412,13 @@ export default class CohereHCMod extends View {
     const bg = active
       ? toneColor
         ? withAlpha(toneColor, "29")
-        : p.raised
+        : p.selected
       : withAlpha(p.surface, "cc");
     const borderCol = active
       ? toneColor
         ? withAlpha(toneColor, "77")
-        : withAlpha(p.fg, "44")
-      : withAlpha(p.border, "bb");
+        : p.activeNeutralBorder
+      : p.borderPill;
     const fg = active ? (toneColor || p.fg) : p.muted;
 
     return div()
@@ -442,7 +468,7 @@ export default class CohereHCMod extends View {
         ? withAlpha(p.coral, "55")
         : active
           ? withAlpha(p.warm, "77")
-          : withAlpha(p.border, "cc");
+          : p.borderPill;
 
     return h_flex()
       .id(id)
@@ -537,7 +563,7 @@ export default class CohereHCMod extends View {
       .gap(8)
       .bg(p.chrome)
       .border_b_1()
-      .border_color(withAlpha(p.border, "aa"))
+      .border_color(p.borderCard)
       .child(
         // Row 1: Brand icon + title + live cluster pill + clean icon actions
         h_flex()
@@ -734,7 +760,7 @@ export default class CohereHCMod extends View {
                     .w(active ? 22 : 0)
                     .h(2)
                     .rounded_full()
-                    .bg(active ? p.fg : withAlpha(p.fg, "00"))
+                    .bg(active ? p.activeUnderline : withAlpha(p.fg, "00"))
                 );
             })
           )
@@ -1211,13 +1237,13 @@ export default class CohereHCMod extends View {
     return v_flex()
       .id(`panel-row-${key}`)
       .w_full()
-      .when(idx > 0 && !isExpanded, (el) => el.border_t_1().border_color(withAlpha(p.border, "88")))
+      .when(idx > 0 && !isExpanded, (el) => el.border_t_1().border_color(p.borderHairline))
       .when(isExpanded, (el) =>
         el
-          .bg(withAlpha(p.warm, "10"))
+          .bg(withAlpha(p.warm, "0d"))
           .border_t_1()
           .border_b_1()
-          .border_color(withAlpha(p.warm, "4d"))
+          .border_color(withAlpha(p.warm, "2b"))
       )
       .child(
         // Compact 2-line clickable row (Photo 1 & 4 style)
@@ -1456,7 +1482,7 @@ export default class CohereHCMod extends View {
                 .w_full()
                 .pt(5)
                 .border_t_1()
-                .border_color(withAlpha(p.border, "88"))
+                .border_color(p.borderHairline)
                 .items_center()
                 .justify_between()
                 .gap(4)
@@ -1632,7 +1658,7 @@ export default class CohereHCMod extends View {
                   .rounded(8)
                   .bg("#0D0F13")
                   .border_1()
-                  .border_color(withAlpha(p.border, "cc"))
+                  .border_color(p.borderCard)
                   .overflow_y_scrollbar()
                   .child(div().text_size(11).line_height(1.4).text_color("#D1D5DB").child(text))
               );
@@ -1770,7 +1796,7 @@ export default class CohereHCMod extends View {
                 .rounded_full()
                 .bg(withAlpha(p.surface, "cc"))
                 .border_1()
-                .border_color(withAlpha(p.border, "aa"))
+                .border_color(p.borderCard)
                 .cursor_pointer()
                 .hover((s) => s.bg(p.hover).border_color(p.border))
                 .on_click((_e, cx) => {
@@ -1861,7 +1887,7 @@ export default class CohereHCMod extends View {
           .rounded(12)
           .bg(p.surface)
           .border_1()
-          .border_color(withAlpha(p.border, "aa"))
+          .border_color(p.borderCard)
           .child(
             div()
               .text_size(12)
@@ -1942,7 +1968,7 @@ export default class CohereHCMod extends View {
                 .rounded(12)
                 .bg(p.surface)
                 .border_1()
-                .border_color(withAlpha(p.border, "cc"))
+                .border_color(p.borderCard)
                 .overflow_hidden()
                 .children(
                   group.panels.map((panel, idx) =>
@@ -1975,7 +2001,7 @@ export default class CohereHCMod extends View {
               .rounded(12)
               .bg(p.surface)
               .border_1()
-              .border_color(withAlpha(p.border, "cc"))
+              .border_color(p.borderCard)
               .overflow_hidden()
               .children(
                 vm.panelCalls.slice(0, 10).map((call, idx) => {
@@ -1986,7 +2012,7 @@ export default class CohereHCMod extends View {
                     .px(10)
                     .py(8)
                     .gap(4)
-                    .when(idx > 0, (el) => el.border_t_1().border_color(withAlpha(p.border, "88")))
+                    .when(idx > 0, (el) => el.border_t_1().border_color(p.borderHairline))
                     .child(
                       h_flex()
                         .w_full()
@@ -2092,7 +2118,7 @@ export default class CohereHCMod extends View {
       .rounded(14)
       .bg(p.surface)
       .border_1()
-      .border_color(withAlpha(p.border, "cc"))
+      .border_color(p.borderCard)
       .overflow_hidden()
       .cursor_pointer()
       .hover((s) => s.border_color(withAlpha(kind.accent, "88")))
@@ -2157,7 +2183,7 @@ export default class CohereHCMod extends View {
                   .rounded(8)
                   .bg("#0C0E12e6")
                   .border_1()
-                  .border_color("#FFFFFF1a")
+                  .border_color(p.borderCard)
                   .child(
                     h_flex()
                       .gap(3)
@@ -2201,7 +2227,7 @@ export default class CohereHCMod extends View {
           .justify_between()
           .bg(p.surface)
           .border_t_1()
-          .border_color(withAlpha(p.border, "99"))
+          .border_color(p.borderHairline)
           .child(
             h_flex()
               .flex_1()
@@ -2251,7 +2277,7 @@ export default class CohereHCMod extends View {
                   .rounded(6)
                   .bg(p.raised)
                   .border_1()
-                  .border_color(withAlpha(p.border, "aa"))
+                  .border_color(p.borderCard)
                   .text_size(10)
                   .text_color(p.muted)
                   .child(modeObj.short)
@@ -2333,7 +2359,7 @@ export default class CohereHCMod extends View {
             .rounded_full()
             .bg(p.surface)
             .border_1()
-            .border_color(withAlpha(p.border, "cc"))
+            .border_color(p.borderCard)
             .cursor_pointer()
             .hover((s) => s.bg(p.hover))
             .on_click((_e, cx) => {
@@ -2366,7 +2392,7 @@ export default class CohereHCMod extends View {
         .rounded(14)
         .bg(p.surface)
         .border_1()
-        .border_color(withAlpha(p.border, "cc"))
+        .border_color(p.borderCard)
         .child(
           h_flex()
             .w_full()
@@ -2534,7 +2560,7 @@ export default class CohereHCMod extends View {
         .rounded(12)
         .bg(p.surface)
         .border_1()
-        .border_color(withAlpha(p.border, "cc"))
+        .border_color(p.borderCard)
         .child(div().text_size(11).font_semibold().text_color(p.muted).child("调度策略"))
         .child(
           h_flex()
@@ -2544,7 +2570,7 @@ export default class CohereHCMod extends View {
             .rounded(9)
             .bg(p.canvas)
             .border_1()
-            .border_color(withAlpha(p.border, "88"))
+            .border_color(p.borderHairline)
             .children(
               SCHED_OPTIONS.map((opt) => {
                 const active = effectiveMode === opt.id;
@@ -2590,7 +2616,7 @@ export default class CohereHCMod extends View {
         .rounded(12)
         .bg(p.surface)
         .border_1()
-        .border_color(withAlpha(p.border, "cc"))
+        .border_color(p.borderCard)
         .child(
           h_flex()
             .w_full()
@@ -2658,7 +2684,7 @@ export default class CohereHCMod extends View {
         .rounded(12)
         .bg(p.surface)
         .border_1()
-        .border_color(withAlpha(p.border, "cc"))
+        .border_color(p.borderCard)
         .child(
           h_flex()
             .w_full()
@@ -2691,7 +2717,7 @@ export default class CohereHCMod extends View {
             .w_full()
             .pt(6)
             .border_t_1()
-            .border_color(withAlpha(p.border, "88"))
+            .border_color(p.borderHairline)
             .gap(5)
             .child(
               h_flex()
@@ -2859,7 +2885,7 @@ export default class CohereHCMod extends View {
           .rounded(12)
           .bg(p.surface)
           .border_1()
-          .border_color(withAlpha(p.border, "aa"))
+          .border_color(p.borderCard)
           .text_size(12)
           .text_color(p.muted)
           .child(allHosts.length === 0 ? "暂无已注册主机节点。" : "当前筛选条件下没有匹配主机。")
@@ -2886,7 +2912,7 @@ export default class CohereHCMod extends View {
           .rounded(14)
           .bg(p.surface)
           .border_1()
-          .border_color(withAlpha(p.border, "aa"))
+          .border_color(p.borderCard)
           .child(svg("mods/cohere-hc/icons/ic-check.svg").w(20).h(20).text_color(p.emerald))
           .child(div().text_size(12).font_semibold().text_color(p.fg).child("收件箱已清空"))
           .child(div().text_size(11).text_color(p.muted).child("当前没有待审批任务或阻塞提醒。")),
@@ -2963,7 +2989,7 @@ export default class CohereHCMod extends View {
         .rounded(9)
         .bg(p.surface)
         .border_1()
-        .border_color(withAlpha(p.border, "aa"))
+        .border_color(p.borderCard)
         .child(
           div()
             .id("subtab-tasks")
@@ -3017,7 +3043,7 @@ export default class CohereHCMod extends View {
             .rounded(12)
             .bg(p.surface)
             .border_1()
-            .border_color(withAlpha(p.border, "aa"))
+            .border_color(p.borderCard)
             .text_size(12)
             .text_color(p.muted)
             .child("暂无已验证产物。")
@@ -3030,7 +3056,7 @@ export default class CohereHCMod extends View {
           .rounded(12)
           .bg(p.surface)
           .border_1()
-          .border_color(withAlpha(p.border, "cc"))
+          .border_color(p.borderCard)
           .overflow_hidden()
           .children(
             vm.artifacts.map((a, idx) =>
@@ -3039,7 +3065,7 @@ export default class CohereHCMod extends View {
                 .px(11)
                 .py(9)
                 .gap(3)
-                .when(idx > 0, (el) => el.border_t_1().border_color(withAlpha(p.border, "88")))
+                .when(idx > 0, (el) => el.border_t_1().border_color(p.borderHairline))
                 .child(div().text_size(11).font_semibold().text_color(p.fg).truncate().child(a.logical_uri))
                 .child(
                   div()
@@ -3062,7 +3088,7 @@ export default class CohereHCMod extends View {
           .rounded(12)
           .bg(p.surface)
           .border_1()
-          .border_color(withAlpha(p.border, "aa"))
+          .border_color(p.borderCard)
           .text_size(12)
           .text_color(p.muted)
           .child("暂无调度任务。")
@@ -3076,7 +3102,7 @@ export default class CohereHCMod extends View {
         .rounded(12)
         .bg(p.surface)
         .border_1()
-        .border_color(withAlpha(p.border, "cc"))
+        .border_color(p.borderCard)
         .overflow_hidden()
         .children(
           vm.tasks.map((task, idx) => {
@@ -3086,7 +3112,7 @@ export default class CohereHCMod extends View {
               .px(11)
               .py(9)
               .gap(3)
-              .when(idx > 0, (el) => el.border_t_1().border_color(withAlpha(p.border, "88")))
+              .when(idx > 0, (el) => el.border_t_1().border_color(p.borderHairline))
               .child(
                 h_flex()
                   .w_full()

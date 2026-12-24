@@ -203,12 +203,17 @@ func (c *Coordinator) SyncHosts(ctx context.Context) ([]domain.Host, error) {
 	}
 
 	// 2. Sync hc machine remotes (if local hc is present).
+	// Never overwrite a host already managed directly via local_hc, ssh_hc, or reverse_hc.
 	if machines, err := c.Transport.ListMachines(ctx); err == nil {
+		localCoreID := c.GetLocalCoreID()
 		for _, m := range machines {
-			if m.CoreID == "" {
+			if m.CoreID == "" || (localCoreID != "" && m.CoreID == localCoreID) {
 				continue
 			}
 			existing, gErr := c.Store.GetHost(ctx, m.CoreID)
+			if gErr == nil && (existing.TransportMode == "local_hc" || existing.TransportMode == "ssh_hc" || existing.TransportMode == "reverse_hc") {
+				continue
+			}
 			h := domain.Host{
 				ID:                      m.CoreID,
 				Name:                    m.Host,
@@ -642,6 +647,9 @@ func (c *Coordinator) runFollowerLocalHCBridge(fCtx, rootCtx context.Context) {
 				for ev := range evCh {
 					if sessCtx.Err() != nil {
 						return
+					}
+					if strings.Contains(ev.Terminal, "/") {
+						continue
 					}
 					ev.HostID = id.CoreID
 					_ = lCli.WorkerPostEvents(sessCtx, id.CoreID, []transport.TerminalEvent{ev})
