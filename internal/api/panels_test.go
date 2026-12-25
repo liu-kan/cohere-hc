@@ -898,6 +898,9 @@ func (r *reverseTestRouter) ReadTerminal(ctx context.Context, target transport.H
 func (r *reverseTestRouter) SendTerminal(ctx context.Context, target transport.HostTarget, req transport.SendTerminalReq) (transport.SendTerminalResult, error) {
 	return r.pick(target).SendTerminal(ctx, target, req)
 }
+func (r *reverseTestRouter) WaitTerminal(ctx context.Context, target transport.HostTarget, req transport.WaitTerminalReq) (transport.WaitTerminalResult, error) {
+	return r.pick(target).WaitTerminal(ctx, target, req)
+}
 func (r *reverseTestRouter) LabelTerminal(ctx context.Context, target transport.HostTarget, addr string, labels map[string]string) error {
 	return r.pick(target).LabelTerminal(ctx, target, addr, labels)
 }
@@ -1357,5 +1360,290 @@ func TestBuildAgentSpawnArgvMultiAgentCLIs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExtractPanelCallAnswerAndUTF8RuneSafety(t *testing.T) {
+	// Reproduce the exact real-world screen capture with Chinese benchmark history + request anchor + TUI footer.
+	rawScreen := strings.Join([]string{
+		"HLE 纯文本评测已完成 1,976 / 2,158 题（91.6%），还剩 182 题。当前运行的是 Qwen4-35B-A3B。",
+		"┌──────────────┬─────────────────────┐",
+		"│ SciBench     │ 50.00%（346 / 692） │",
+		"└──────────────┴─────────────────────┘",
+		"",
+		"[cohere-request id=pcall_demo123 from=gpuPVE/t23]",
+		"现在空闲可用的GPU有几块？",
+		"",
+		"我会查一下当前的 GPU 占用和预约状态。",
+		"现在有 2 块 GPU 空闲且可立即分配：GPU 2 和 GPU 3，都是 GTX 1080 Ti。",
+		"GPU 0 正在跑评测，GPU 1 仍被同一评测任务预约。",
+		"",
+		"────────────────────────────────────────────────────────",
+		"",
+		"────────────────────────────────────────────────────────",
+		"/mnt/leil-ec/data/workspace/src/strata_serv",
+		"↑3.2M ↓229k R93M CH99.9% $0.998 43.2%/1.1M (auto)",
+	}, "\n")
+
+	got := api.ExtractPanelCallAnswer(rawScreen, "pcall_demo123", "现在空闲可用的GPU有几块？", 3500)
+	if strings.ContainsRune(got, '\uFFFD') {
+		t.Fatalf("expected zero UTF-8 replacement chars, got %q", got)
+	}
+	if strings.Contains(got, "Qwen4-35B") || strings.Contains(got, "SciBench") {
+		t.Fatalf("expected prior history stripped, got %q", got)
+	}
+	if strings.Contains(got, "strata_serv") || strings.Contains(got, "CH99.9%") {
+		t.Fatalf("expected trailing TUI footer stripped, got %q", got)
+	}
+	if !strings.Contains(got, "现在有 2 块 GPU 空闲且可立即分配") || !strings.Contains(got, "GPU 1 仍被同一评测任务预约") {
+		t.Fatalf("expected full clean answer retained, got %q", got)
+	}
+
+	// Verify rune-safe truncation on long Chinese text never splits a multi-byte character.
+	longCN := strings.Repeat("完成评测结果正常！", 200)
+	// Inject a deliberate invalid UTF-8 byte sequence to ensure sanitization.
+	dirty := string([]byte{0xe5, 0xae}) + longCN
+	trimmed := api.ExtractPanelCallAnswer(dirty, "", "", 50)
+	if strings.ContainsRune(trimmed, '\uFFFD') {
+		t.Fatalf("expected sanitized valid UTF-8 after truncation, got %q", trimmed)
+	}
+	if !strings.HasPrefix(trimmed, "...(truncated)\n") {
+		t.Fatalf("expected truncation prefix, got %q", trimmed)
+	}
+
+	// Verify <cohere-result> tag extraction takes precedence over surrounding noise.
+	tagged := "old noise\n[cohere-request id=pcall_t1]\nq\n<cohere-result>\nGPU 2 & 3 free\n</cohere-result>\nfooter"
+	if res := api.ExtractPanelCallAnswer(tagged, "pcall_t1", "q", 500); res != "GPU 2 & 3 free" {
+		t.Fatalf("expected tagged inner result, got %q", res)
+	}
+}
+
+func TestCrossTopologyReverseHCChildrenWaitAndPanelReply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Simulated topology:
+	// - MacBook (core-mac) connected solely via outbound reverse_hc (no SSH, behind NAT)
+	// - Isolated compute nodes B (core-b) and C (core-c) reachable only by coordinator
+	macMT := transport.NewMockTransport()
+	macMT.AddHost(transport.HostIdentity{CoreID: "core-mac", CoreName: "macbook", Online: true}, "")
+	macTerm, err := macMT.RunTerminal(ctx, transport.HostTarget{HostID: "core-mac"}, transport.RunTerminalReq{
+		Argv: []string{"claude"}, Name: "lead",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	macMT.EmitOSC("core-mac", macTerm.Address, transport.OSCStatus{State: "working"})
+
+	serverMT := transport.NewMockTransport()
+	serverMT.AddHost(transport.HostIdentity{CoreID: "core-b", CoreName: "node-b", Online: true}, "")
+	serverMT.AddHost(transport.HostIdentity{CoreID: "core-c", CoreName: "node-c", Online: true}, "")
+
+	revHub := transport.NewReverseWorkerHub(10 * time.Second)
+	router := &reverseTestRouter{gpu: serverMT, rev: revHub}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "cohere.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	coord := api.NewCoordinator(st, router, t.TempDir())
+	coord.ReverseHub = revHub
+
+	tokens := api.ServerTokens{HumanToken: "h-tok-xt", AgentToken: "a-tok-xt", ClusterSecret: "c-sec-xt"}
+	srv := httptest.NewServer(api.NewServer(coord, tokens).Handler())
+	defer srv.Close()
+
+	macWorkerCli := api.NewClient(api.ClientConfig{CoordinatorURL: srv.URL, Token: tokens.HumanToken, Role: domain.RoleHuman, ActorName: "mac-worker"})
+	if _, err := macWorkerCli.WorkerRegister(ctx, api.WorkerRegisterRequest{
+		Identity: transport.HostIdentity{CoreID: "core-mac", CoreName: "macbook", Online: true},
+	}); err != nil {
+		t.Fatalf("register mac reverse worker: %v", err)
+	}
+	// Run MacBook reverse worker poll loop in background.
+	go func() {
+		for ctx.Err() == nil {
+			req, pErr := macWorkerCli.WorkerPoll(ctx, "core-mac", 3000)
+			if pErr != nil || req == nil {
+				continue
+			}
+			resp := transport.ExecuteReverseRPC(ctx, macMT, "core-mac", *req)
+			_ = macWorkerCli.WorkerRespond(ctx, "core-mac", resp)
+		}
+	}()
+
+	// Register node-b and node-c in coordinator.
+	for _, h := range []domain.Host{
+		{ID: "core-b", Name: "node-b", Online: true, TransportMode: "ssh_hc", SSHTarget: "u@node-b", TotalResources: domain.ResourceSpec{Slots: 2}},
+		{ID: "core-c", Name: "node-c", Online: true, TransportMode: "ssh_hc", SSHTarget: "u@node-c", TotalResources: domain.ResourceSpec{Slots: 2}},
+	} {
+		if err := st.UpsertHost(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	agentCli := api.NewClient(api.ClientConfig{CoordinatorURL: srv.URL, Token: tokens.AgentToken, Role: domain.RoleAgent, ActorName: "agent-mac"})
+
+	// 1. MacBook dispatches two parallel NoPanel calls (B & C) with auto result files and pull-first default (auto_reply=false).
+	respB, err := agentCli.Command(ctx, "xt-call-b", "panel.call", api.CallPanelRequest{
+		SourceHostID:   "core-mac",
+		SourceTerminal: macTerm.Address,
+		TargetHostID:   "node-b",
+		SpawnArgv:      []string{"claude"},
+		NoPanel:        true,
+		AutoClean:      true,
+		ResultFile:     "auto",
+		Prompt:         "Check GPU status on B",
+	})
+	if err != nil {
+		t.Fatalf("call B: %v", err)
+	}
+	var callB domain.PanelCall
+	_ = json.Unmarshal(respB.Result, &callB)
+	if !strings.HasPrefix(callB.ResultFile, "/tmp/cohere-hc-result-"+callB.ID) {
+		t.Fatalf("expected auto result_file allocated, got %q", callB.ResultFile)
+	}
+
+	respC, err := agentCli.Command(ctx, "xt-call-c", "panel.call", api.CallPanelRequest{
+		SourceHostID:   "core-mac",
+		SourceTerminal: macTerm.Address,
+		TargetHostID:   "node-c",
+		SpawnArgv:      []string{"grok"},
+		NoPanel:        true,
+		AutoClean:      true,
+		Prompt:         "Check disk on C",
+	})
+	if err != nil {
+		t.Fatalf("call C: %v", err)
+	}
+	var callC domain.PanelCall
+	_ = json.Unmarshal(respC.Result, &callC)
+
+	// 2. While both B and C are still working, panel.wait returns healthy check-in (ended=false, check_in=true, should_wait=true).
+	serverMT.EmitOSC("core-b", callB.TargetTerminal, transport.OSCStatus{State: "working"})
+	serverMT.EmitOSC("core-c", callC.TargetTerminal, transport.OSCStatus{State: "working"})
+	checkIn, err := agentCli.WaitPanelCalls(ctx, api.WaitPanelCallsRequest{
+		SourceHostID:   "core-mac",
+		SourceTerminal: macTerm.Address,
+		ChildrenMode:   "any",
+		TimeoutSec:     1,
+	})
+	if err != nil || checkIn.Ended || !checkIn.CheckIn || !checkIn.ShouldWait || checkIn.RecommendedAction != "wait" {
+		t.Fatalf("expected healthy check-in, got res=%+v err=%v", checkIn, err)
+	}
+
+	// 3. Node B reports cleanly via HTTP side-channel `panel.reply` -> wakes `wait --children any` immediately!
+	waitAnyCh := make(chan api.WaitPanelCallsResponse, 1)
+	go func() {
+		r, _ := agentCli.WaitPanelCalls(ctx, api.WaitPanelCallsRequest{
+			SourceHostID:   "core-mac",
+			SourceTerminal: macTerm.Address,
+			ChildrenMode:   "any",
+			TimeoutSec:     5,
+		})
+		waitAnyCh <- r
+	}()
+	time.Sleep(150 * time.Millisecond)
+	if _, err := agentCli.Command(ctx, "xt-reply-b", "panel.reply", api.ReplyPanelCallRequest{
+		CallID: callB.ID,
+		Text:   "GPU 2 & GPU 3 free on node-b",
+	}); err != nil {
+		t.Fatalf("panel.reply B: %v", err)
+	}
+	select {
+	case resAny := <-waitAnyCh:
+		if !resAny.Ended || resAny.Reason != "completed" || resAny.RecommendedAction != "consume_result" {
+			t.Fatalf("unexpected wait --children any result: %+v", resAny)
+		}
+		var sawB bool
+		for _, cv := range resAny.Calls {
+			if cv.Call.ID == callB.ID && cv.Call.ReplyText == "GPU 2 & GPU 3 free on node-b" {
+				sawB = true
+			}
+		}
+		if !sawB {
+			t.Fatalf("expected call B reply in wait result: %+v", resAny.Calls)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for wait --children any wakeup after panel.reply")
+	}
+
+	// 4. Node C hits blocked -> `wait --children all` wakes up immediately with escalate_blocked!
+	serverMT.EmitOSC("core-c", callC.TargetTerminal, transport.OSCStatus{State: "blocked", Msg: "Approve rm?"})
+	resBlk, err := agentCli.WaitPanelCalls(ctx, api.WaitPanelCallsRequest{
+		CallIDs:    []string{callB.ID, callC.ID},
+		Mode:       "all",
+		TimeoutSec: 5,
+	})
+	if err != nil || !resBlk.Ended || resBlk.Reason != "blocked" || resBlk.RecommendedAction != "escalate_blocked" {
+		t.Fatalf("expected immediate escalate_blocked wakeup, got res=%+v err=%v", resBlk, err)
+	}
+
+	// 5. Verify idle-gated FIFO delivery for explicit AutoReply=true calls targeting busy reverse_hc MacBook terminal.
+	r1, err := agentCli.Command(ctx, "fifo-1", "panel.call", api.CallPanelRequest{
+		SourceHostID:   "core-mac",
+		SourceTerminal: macTerm.Address,
+		TargetHostID:   "node-b",
+		SpawnArgv:      []string{"claude"},
+		NoPanel:        true,
+		AutoReply:      true,
+		Prompt:         "First FIFO task",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fifo1 domain.PanelCall
+	_ = json.Unmarshal(r1.Result, &fifo1)
+	time.Sleep(25 * time.Millisecond)
+
+	r2, err := agentCli.Command(ctx, "fifo-2", "panel.call", api.CallPanelRequest{
+		SourceHostID:   "core-mac",
+		SourceTerminal: macTerm.Address,
+		TargetHostID:   "node-c",
+		SpawnArgv:      []string{"grok"},
+		NoPanel:        true,
+		AutoReply:      true,
+		Prompt:         "Second FIFO task",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fifo2 domain.PanelCall
+	_ = json.Unmarshal(r2.Result, &fifo2)
+
+	// Second finishes FIRST while MacBook source panel is still WORKING -> must hold in pending_reply!
+	if _, err := agentCli.Command(ctx, "fifo-reply-2", "panel.reply", api.ReplyPanelCallRequest{
+		CallID: fifo2.ID,
+		Text:   "ANSWER-SECOND",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agentCli.Command(ctx, "fifo-reply-1", "panel.reply", api.ReplyPanelCallRequest{
+		CallID: fifo1.ID,
+		Text:   "ANSWER-FIRST",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.ReconcilePanelCalls(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if msgs := macMT.GetSentMessages(); len(msgs) != 0 {
+		t.Fatalf("expected zero messages delivered while macOS source panel is working, got %+v", msgs)
+	}
+
+	// MacBook source panel becomes idle -> FIFO delivers ANSWER-FIRST before ANSWER-SECOND with <cohere-reply> envelope!
+	macMT.EmitOSC("core-mac", macTerm.Address, transport.OSCStatus{State: "idle"})
+	if err := coord.ReconcilePanelCalls(ctx); err != nil {
+		t.Fatal(err)
+	}
+	msgs := macMT.GetSentMessages()
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 FIFO auto-reply messages on idle, got %d: %+v", len(msgs), msgs)
+	}
+	if !strings.Contains(msgs[0].Text, "ANSWER-FIRST") || !strings.Contains(msgs[0].Text, "<cohere-reply>") {
+		t.Fatalf("expected FIRST FIFO message first in <cohere-reply>, got %q", msgs[0].Text)
+	}
+	if !strings.Contains(msgs[1].Text, "ANSWER-SECOND") || !strings.Contains(msgs[1].Text, "<cohere-reply>") {
+		t.Fatalf("expected SECOND FIFO message second in <cohere-reply>, got %q", msgs[1].Text)
 	}
 }

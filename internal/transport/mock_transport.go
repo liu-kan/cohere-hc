@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/liu-kan/cohere-hc/internal/domain"
 )
@@ -35,6 +36,7 @@ type MockTransport struct {
 	SentMessages []MockSentMessage
 	NextTermNum  map[string]int
 	EventCh      chan TerminalEvent
+	waitNotify   chan struct{}
 
 	// Fault injection knobs
 	DropRunReceipt     map[string]bool // hostID -> launch succeeds on node but returns error to coordinator
@@ -58,6 +60,7 @@ func NewMockTransport() *MockTransport {
 		Screens:        make(map[string]map[string]string),
 		NextTermNum:    make(map[string]int),
 		EventCh:        make(chan TerminalEvent, 256),
+		waitNotify:     make(chan struct{}),
 		DropRunReceipt: make(map[string]bool),
 		FailInterrupt:  make(map[string]bool),
 		FailKill:       make(map[string]bool),
@@ -164,6 +167,22 @@ func (m *MockTransport) RunTerminal(_ context.Context, target HostTarget, req Ru
 	return handle, nil
 }
 
+func (m *MockTransport) broadcastWaitLocked() {
+	if m.waitNotify == nil {
+		m.waitNotify = make(chan struct{})
+		return
+	}
+	close(m.waitNotify)
+	m.waitNotify = make(chan struct{})
+}
+
+func (m *MockTransport) getWaitChLocked() <-chan struct{} {
+	if m.waitNotify == nil {
+		m.waitNotify = make(chan struct{})
+	}
+	return m.waitNotify
+}
+
 // FinishTerminal simulates terminal exit and emits a finished event.
 func (m *MockTransport) FinishTerminal(hostID, addr string, exitCode int, reason string) {
 	m.mu.Lock()
@@ -175,6 +194,7 @@ func (m *MockTransport) FinishTerminal(hostID, addr string, exitCode int, reason
 		ti.Reason = reason
 		labels = ti.Labels
 	}
+	m.broadcastWaitLocked()
 	m.mu.Unlock()
 	m.EventCh <- TerminalEvent{
 		Type:     "finished",
@@ -200,6 +220,7 @@ func (m *MockTransport) EmitOSC(hostID, addr string, status OSCStatus) {
 		}
 		labels = ti.Labels
 	}
+	m.broadcastWaitLocked()
 	m.mu.Unlock()
 	st := status
 	m.EventCh <- TerminalEvent{
@@ -237,6 +258,7 @@ func (m *MockTransport) DeleteTerminal(hostID, addr string) {
 	if m.Terminals[hostID] != nil {
 		delete(m.Terminals[hostID], addr)
 	}
+	m.broadcastWaitLocked()
 }
 
 func (m *MockTransport) ListTerminals(_ context.Context, target HostTarget, labels map[string]string, includeFinished bool) ([]TerminalInfo, error) {
@@ -327,6 +349,56 @@ func (m *MockTransport) SendTerminal(_ context.Context, target HostTarget, req S
 		Status:  curStatus,
 		Turn:    ti.Turn,
 	}, nil
+}
+
+func (m *MockTransport) WaitTerminal(ctx context.Context, target HostTarget, req WaitTerminalReq) (WaitTerminalResult, error) {
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
+	defer timer.Stop()
+
+	for {
+		m.mu.Lock()
+		if m.Offline[target.HostID] {
+			m.mu.Unlock()
+			return WaitTerminalResult{}, fmt.Errorf("host %s offline", target.HostID)
+		}
+		var ti *TerminalInfo
+		if m.Terminals[target.HostID] != nil {
+			ti = m.Terminals[target.HostID][req.Terminal]
+		}
+		if ti == nil {
+			m.mu.Unlock()
+			return WaitTerminalResult{}, fmt.Errorf("terminal %s not found on %s", req.Terminal, target.HostID)
+		}
+		curStatus := ""
+		if ti.Status != nil {
+			curStatus = ti.Status.State
+		}
+		turn := ti.Turn
+		if ti.State == "finished" {
+			ec := ti.ExitCode
+			m.mu.Unlock()
+			return WaitTerminalResult{Terminal: req.Terminal, Ended: true, Reason: "exit", Turn: turn, ExitCode: ec}, nil
+		}
+		if curStatus == "blocked" || curStatus == "error" || (curStatus != "" && curStatus != "working" && (req.AfterTurn == nil || turn > *req.AfterTurn)) {
+			m.mu.Unlock()
+			return WaitTerminalResult{Terminal: req.Terminal, Ended: true, Reason: "status", Status: curStatus, Turn: turn}, nil
+		}
+		waitCh := m.getWaitChLocked()
+		m.mu.Unlock()
+
+		select {
+		case <-waitCh:
+			continue
+		case <-ctx.Done():
+			return WaitTerminalResult{Terminal: req.Terminal, Ended: false, Reason: "timeout", Status: curStatus, Turn: turn}, nil
+		case <-timer.C:
+			return WaitTerminalResult{Terminal: req.Terminal, Ended: false, Reason: "timeout", Status: curStatus, Turn: turn}, nil
+		}
+	}
 }
 
 func (m *MockTransport) LabelTerminal(_ context.Context, target HostTarget, addr string, labels map[string]string) error {

@@ -557,8 +557,8 @@ Use either the installer script or manual symlinks:
 
 #### 4. Typical 3-Step Workflow (Panel A Calls Panel B with Auto-Reply)
 1. Click **`Use Focused as Source`**, or expand Panel A and click **`Set Source`** (adds an orange pin badge on its icon).
-2. Expand target Panel B (same host or remote host) → click **`Call`** → enter the sub-task → keep **`Auto-reply`** checked → click **`Dispatch Call`**.
-3. Track `waiting` / `blocked` / `pending_reply` / `replied` live in **`Cross-Panel Calls`** at the bottom; when B completes, its result is injected back into Panel A automatically.
+2. Expand target Panel B (same host or remote host) → click **`Call`** → enter the sub-task (`Auto-reply` defaults to off so your focused panel stays clean; enable it only when you want idle-gated `<cohere-reply>` wakeup) → click **`Dispatch Call`**.
+3. Track `waiting` / `blocked` / `pending_reply` / `replied` live in **`Cross-Panel Calls`** at the bottom. Click any call card to expand the **full clean reply** (no UTF-8 garbling or prior history), copy it, or click **`Insert to Source`** when ready.
 
 ---
 
@@ -582,7 +582,7 @@ With the `cohere-hc` layout loaded, verify each item interactively:
   - Run `cohere-hc skill install --target all` (or `./scripts/install.sh --role desktop|worker|coordinator`, or push remotely with `cohere-hc skill install --host all --target all`) and confirm `SKILL.md` is installed across all 10 agent ecosystems (`~/.claude/skills/`, `~/.codex/skills/`, `~/.grok/skills/`, `~/.copilot/skills/`, `~/.gemini/skills/`, `~/.gemini/config/skills/`, `~/.pi/agent/skills/`, `~/.config/opencode/skills/`, `~/.cursor/skills/`, and `~/.agents/skills/cohere-hc-panels/SKILL.md`), plus `~/.config/herdr-core/templates/cohere-lead.md`, `cohere-worker.md`, and `~/.config/herdr-app/AGENTS.local.md`.
   - Confirm `agent.json` (`role: "agent"`) is auto-maintained on non-witness coordinators (and picked up automatically when `client.json` is absent or via `COHERE_HC_CLIENT_CONFIG`), start `Lead Agent` (`cohere-lead` template) in `herdr-app`, and verify:
     1. Child agent cards show `by <actor>` / `from <source>` labels in the Mod.
-    2. **Panel & NoPanel flows** work both in-node (omitting `--host` or passing `self`) and cross-node (`--host <name|core.id>`): `panel spawn` / `read` / `send` / `handoff` / `call` / `wait`, headless `panel call --no-panel --auto-clean --wait`, and one-shot `panel exec [--raw]`.
+    2. **Panel & NoPanel flows** work both in-node (omitting `--host` or passing `self`) and cross-node (`--host <name|core.id>`): `panel spawn` / `read` / `send` / `handoff` / `call` / `status` / `reply` / `wait [--children any|all]`, headless `panel call --no-panel --auto-clean --result-file auto --wait -- <argv...>`, and one-shot `panel exec [--raw]`.
     3. Attempting `--force` on a `blocked` prompt returns `403 agent_force_forbidden`, attempting `panel kill` on an ordinary user shell returns `403 agent_panel_scope_forbidden`, and attempting `approve plan` returns `403 agent_role_forbidden`.
 - [ ] **Global pool & all 4 approval card categories**:
   - Open **`Inbox`** and verify plan approvals, busy exceptions, transfers (inbound/outbound), and question / review / `unknown` safety-lock cards along with the Dock unread badge (`setBadge`).

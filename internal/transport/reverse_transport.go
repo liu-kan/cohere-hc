@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -380,6 +381,45 @@ func (h *ReverseWorkerHub) SendTerminal(ctx context.Context, target HostTarget, 
 	return res, nil
 }
 
+// WaitTerminal slices long waits into <=40s worker RPC calls so each round-trip stays well inside
+// the worker's 60s per-RPC context budget while preserving full timeout semantics.
+func (h *ReverseWorkerHub) WaitTerminal(ctx context.Context, target HostTarget, req WaitTerminalReq) (WaitTerminalResult, error) {
+	if strings.TrimSpace(req.Terminal) == "" {
+		return WaitTerminalResult{}, errors.New("WaitTerminal requires terminal address")
+	}
+	total := req.TimeoutSec
+	if total <= 0 {
+		total = 60
+	}
+	deadline := time.Now().Add(time.Duration(total) * time.Second)
+	var last WaitTerminalResult
+	for {
+		rem := int(time.Until(deadline).Seconds())
+		if rem <= 0 {
+			rem = 1
+		}
+		if rem > 40 {
+			rem = 40
+		}
+		sliceReq := req
+		sliceReq.TimeoutSec = rem
+		var res WaitTerminalResult
+		if err := h.call(ctx, target.HostID, "wait_terminal", sliceReq, &res); err != nil {
+			return WaitTerminalResult{}, err
+		}
+		last = res
+		if res.Ended || res.Reason != "timeout" || !time.Now().Before(deadline.Add(-500*time.Millisecond)) {
+			if last.Terminal == "" {
+				last.Terminal = req.Terminal
+			}
+			return last, nil
+		}
+		if ctx.Err() != nil {
+			return WaitTerminalResult{Terminal: req.Terminal, Ended: false, Reason: "timeout", Status: last.Status, Turn: last.Turn}, nil
+		}
+	}
+}
+
 func (h *ReverseWorkerHub) LabelTerminal(ctx context.Context, target HostTarget, addr string, labels map[string]string) error {
 	return h.call(ctx, target.HostID, "label_terminal", map[string]any{"addr": addr, "labels": labels}, nil)
 }
@@ -505,6 +545,17 @@ func ExecuteReverseRPC(ctx context.Context, local NodeTransport, hostID string, 
 			return fail(err)
 		}
 		out, err := local.SendTerminal(ctx, target, p)
+		if err != nil {
+			return fail(err)
+		}
+		marshal(out)
+
+	case "wait_terminal":
+		var p WaitTerminalReq
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return fail(err)
+		}
+		out, err := local.WaitTerminal(ctx, target, p)
 		if err != nil {
 			return fail(err)
 		}

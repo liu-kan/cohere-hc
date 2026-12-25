@@ -136,3 +136,93 @@ func TestHCTargetTransportRealSession(t *testing.T) {
 		t.Fatalf("VerifyMount mismatch: res=%+v err=%v", res, err)
 	}
 }
+
+func TestTransportWaitTerminalAndCLIFallback(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHC := filepath.Join(tmp, "hc-compat")
+	// Fake hc binary: `connect` returns JSON-RPC -32601 (method not found) for every non-hello method,
+	// forcing HCTargetTransport to transparently fall back to standard single-terminal CLI subcommands.
+	script := `#!/bin/sh
+cmd="$1"
+shift
+case "$cmd" in
+  connect)
+    while IFS= read -r line; do
+      case "$line" in
+        *'"method":"hello"'*)
+          echo '{"jsonrpc":"2.0","id":1,"result":{"core":{"id":"c1","name":"n1"},"version":"9.9.9"}}'
+          ;;
+        *'"id":2'*)
+          echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"method not found"}}'
+          ;;
+      esac
+    done
+    ;;
+  run)
+    echo '{"address":"t42","labels":{"cohere.panel":"1"},"pid":4242}'
+    ;;
+  get)
+    echo '{"address":"t42","state":"live","status":{"state":"working","msg":"running"},"turn":3}'
+    ;;
+  read)
+    echo "line1"
+    echo "line2"
+    ;;
+  send)
+    echo '{"started":true,"status":"idle","turn":3}'
+    ;;
+  wait)
+    echo '{"terminal":"t42","ended":true,"reason":"status","status":"done","turn":4}'
+    ;;
+  *)
+    echo "unexpected cmd: $cmd" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeHC, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := NewHCTargetTransport(fakeHC)
+	ctx := context.Background()
+	target := HostTarget{HostID: "c1"}
+
+	handle, err := tr.RunTerminal(ctx, target, RunTerminalReq{
+		Argv:   []string{"claude"},
+		Labels: map[string]string{"cohere.panel": "1"},
+	})
+	if err != nil || handle.Address != "t42" || handle.PID != 4242 {
+		t.Fatalf("CLI fallback RunTerminal failed: handle=%+v err=%v", handle, err)
+	}
+
+	ti, err := tr.GetTerminal(ctx, target, "t42")
+	if err != nil || ti.Address != "t42" || ti.Status == nil || ti.Status.State != "working" {
+		t.Fatalf("CLI fallback GetTerminal failed: ti=%+v err=%v", ti, err)
+	}
+
+	rd, err := tr.ReadTerminal(ctx, target, "t42", 20)
+	if err != nil || rd.How != "cli" || !bytes.Contains([]byte(rd.Text), []byte("line2")) {
+		t.Fatalf("CLI fallback ReadTerminal failed: rd=%+v err=%v", rd, err)
+	}
+
+	sr, err := tr.SendTerminal(ctx, target, SendTerminalReq{Terminal: "t42", Text: "hello"})
+	if err != nil || sr.Turn != 3 || sr.Started == nil || !*sr.Started {
+		t.Fatalf("CLI fallback SendTerminal failed: sr=%+v err=%v", sr, err)
+	}
+
+	wr, err := tr.WaitTerminal(ctx, target, WaitTerminalReq{Terminal: "t42", TimeoutSec: 5})
+	if err != nil || !wr.Ended || wr.Reason != "status" || wr.Status != "done" || wr.Turn != 4 {
+		t.Fatalf("CLI fallback WaitTerminal failed: wr=%+v err=%v", wr, err)
+	}
+
+	// Verify MockTransport check-in timeout semantics (ended=false, reason="timeout").
+	mt := NewMockTransport()
+	mt.AddHost(HostIdentity{CoreID: "m1", CoreName: "mock", Online: true}, "")
+	mh, _ := mt.RunTerminal(ctx, HostTarget{HostID: "m1"}, RunTerminalReq{Argv: []string{"claude"}})
+	mt.EmitOSC("m1", mh.Address, OSCStatus{State: "working"})
+	mwr, err := mt.WaitTerminal(ctx, HostTarget{HostID: "m1"}, WaitTerminalReq{Terminal: mh.Address, TimeoutSec: 1})
+	if err != nil || mwr.Ended || mwr.Reason != "timeout" || mwr.Status != "working" {
+		t.Fatalf("expected MockTransport timeout check-in, got mwr=%+v err=%v", mwr, err)
+	}
+}

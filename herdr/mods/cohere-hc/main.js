@@ -329,15 +329,16 @@ export default class CohereHCMod extends View {
     // Per-panel active composer: null | { mode: "send" | "call" | "handoff", hostId, address, hostName }
     this.activeComposer = null;
     this.composerIfIdle = false;
-    this.composerAutoReply = true;
+    this.composerAutoReply = false;
 
     // Inline rename states (created once in init, released in close)
     this.renamingHostId = null;
     this.renamingPanelKey = null;
     this.createTextStates(initialLang);
 
-    // Expanded screen previews & collapsed session groups
+    // Expanded screen previews, expanded call ledger entries & collapsed session groups
     this.expandedPreviews = new Set();
+    this.expandedCallIds = new Set();
     this.collapsedPanelGroups = new Set();
 
     this.ctrl = createModController({
@@ -474,6 +475,9 @@ export default class CohereHCMod extends View {
           await this.ctrl.tickEvents();
           if (this.ctrl.state.activeTab === "panels" && this.ctrl.client.online) {
             await this.ctrl.refreshPanels("", false);
+            if (this.expandedPreviews.size > 0) {
+              await this.ctrl.refreshOpenPreviews(this.expandedPreviews);
+            }
           }
           this.syncBadge();
         } finally {
@@ -2399,21 +2403,38 @@ export default class CohereHCMod extends View {
               .border_color(p.borderCard)
               .overflow_hidden()
               .children(
-                vm.panelCalls.slice(0, 10).map((call, idx) => {
+                vm.panelCalls.slice(0, 12).map((call, idx) => {
                   const active = call.status === "waiting" || call.status === "blocked" || call.status === "pending_reply";
                   const stCol = this.statusColor(t, call.status);
+                  const isExpanded = this.expandedCallIds.has(call.id);
+                  const replyOneLine = call.reply_text
+                    ? call.reply_text.replace(/\s+/g, " ").trim().slice(0, 140)
+                    : "";
+                  const hasInsertTarget = Boolean(vm.selectedSource?.address || call.source_terminal);
                   return v_flex()
+                    .id(`call-card-${call.id}`)
                     .w_full()
                     .px(10)
                     .py(8)
                     .gap(4)
                     .when(idx > 0, (el) => el.border_t_1().border_color(p.borderHairline))
+                    .when(isExpanded, (el) => el.bg(withAlpha(p.warm, "0c")))
                     .child(
                       h_flex()
+                        .id(`call-head-${call.id}`)
                         .w_full()
                         .items_center()
                         .justify_between()
                         .gap(6)
+                        .cursor_pointer()
+                        .on_click((_e, cx) => {
+                          if (this.expandedCallIds.has(call.id)) {
+                            this.expandedCallIds.delete(call.id);
+                          } else {
+                            this.expandedCallIds.add(call.id);
+                          }
+                          cx.notify();
+                        })
                         .child(
                           div()
                             .flex_1()
@@ -2425,36 +2446,192 @@ export default class CohereHCMod extends View {
                             .child(`${call.source_terminal || "operator"} → ${call.target_terminal}`)
                         )
                         .child(
-                          div()
-                            .px(6)
-                            .py(1)
-                            .rounded_full()
-                            .bg(withAlpha(stCol, "20"))
-                            .text_size(10)
-                            .text_color(stCol)
-                            .child(call.status)
+                          h_flex()
+                            .items_center()
+                            .gap(5)
+                            .flex_shrink_0()
+                            .child(
+                              div()
+                                .px(6)
+                                .py(1)
+                                .rounded_full()
+                                .bg(withAlpha(stCol, "20"))
+                                .text_size(10)
+                                .text_color(stCol)
+                                .child(call.status)
+                            )
+                            .child(
+                              svg(`mods/cohere-hc/icons/${isExpanded ? "ic-chevron-down.svg" : "ic-chevron-right.svg"}`)
+                                .w(11)
+                                .h(11)
+                                .text_color(p.dim)
+                            )
                         )
                     )
-                    .child(div().text_size(11).text_color(p.muted).truncate().child(call.prompt || ""))
-                    .when(Boolean(call.blocked_message), (el) =>
-                      el.child(
-                        div()
-                          .text_size(10)
-                          .text_color(p.coral)
-                          .truncate()
-                          .child(tr(lang, "call_blocked_prefix", { msg: call.blocked_message }))
-                      )
+                    .when(!isExpanded, (el) =>
+                      el
+                        .child(
+                          div()
+                            .id(`call-summary-${call.id}`)
+                            .text_size(11)
+                            .text_color(p.muted)
+                            .truncate()
+                            .cursor_pointer()
+                            .on_click((_e, cx) => {
+                              this.expandedCallIds.add(call.id);
+                              cx.notify();
+                            })
+                            .child(call.prompt || "")
+                        )
+                        .when(Boolean(call.blocked_message), (sub) =>
+                          sub.child(
+                            div()
+                              .text_size(10)
+                              .text_color(p.coral)
+                              .truncate()
+                              .child(tr(lang, "call_blocked_prefix", { msg: call.blocked_message }))
+                          )
+                        )
+                        .when(Boolean(replyOneLine), (sub) =>
+                          sub.child(
+                            div()
+                              .id(`call-reply-preview-${call.id}`)
+                              .text_size(10)
+                              .text_color(p.emerald)
+                              .truncate()
+                              .cursor_pointer()
+                              .on_click((_e, cx) => {
+                                this.expandedCallIds.add(call.id);
+                                cx.notify();
+                              })
+                              .child(tr(lang, "call_reply_prefix", { text: replyOneLine }))
+                          )
+                        )
                     )
-                    .when(Boolean(call.reply_text), (el) =>
-                      el.child(
-                        div()
-                          .text_size(10)
-                          .text_color(p.emerald)
-                          .truncate()
-                          .child(tr(lang, "call_reply_prefix", { text: call.reply_text.slice(0, 140) }))
-                      )
+                    .when(isExpanded, (el) =>
+                      el
+                        .child(
+                          v_flex()
+                            .w_full()
+                            .gap(2)
+                            .pt(2)
+                            .child(div().text_size(10).font_semibold().text_color(p.dim).child(tr(lang, "call_prompt_full_label")))
+                            .child(
+                              div()
+                                .text_size(11)
+                                .line_height(1.4)
+                                .text_color(p.muted)
+                                .child(call.prompt || "")
+                            )
+                        )
+                        .when(Boolean(call.blocked_message), (sub) =>
+                          sub.child(
+                            div()
+                              .text_size(11)
+                              .text_color(p.coral)
+                              .child(tr(lang, "call_blocked_prefix", { msg: call.blocked_message }))
+                          )
+                        )
+                        .when(Boolean(call.reply_text), (sub) =>
+                          sub.child(
+                            v_flex()
+                              .w_full()
+                              .gap(3)
+                              .pt(2)
+                              .child(div().text_size(10).font_semibold().text_color(p.emerald).child(tr(lang, "call_reply_full_label")))
+                              .child(
+                                v_flex()
+                                  .id(`call-reply-full-${call.id}`)
+                                  .w_full()
+                                  .max_h(240)
+                                  .p(8)
+                                  .rounded(6)
+                                  .bg(p.isLight ? t.background || "#F8FAFC" : "#0D0F13")
+                                  .border_1()
+                                  .border_color(p.borderCard)
+                                  .overflow_y_scrollbar()
+                                  .child(
+                                    div()
+                                      .text_size(11)
+                                      .line_height(1.45)
+                                      .text_color(p.isLight ? p.fg : "#E5E7EB")
+                                      .child(call.reply_text)
+                                  )
+                              )
+                          )
+                        )
+                        .when(Boolean(call.error_message), (sub) =>
+                          sub.child(div().text_size(10).text_color(p.coral).child(call.error_message))
+                        )
+                        .child(
+                          h_flex()
+                            .gap(5)
+                            .pt(3)
+                            .flex_wrap()
+                            .when(Boolean(call.reply_text), (bar) =>
+                              bar.child(
+                                this.actionButton(
+                                  t,
+                                  `call-copy-${call.id}`,
+                                  tr(lang, "btn_copy_reply"),
+                                  (_e, cx) => {
+                                    cx.write_to_clipboard(call.reply_text);
+                                    this.ctrl.setNotice("success", tr(lang, "notice_reply_copied"));
+                                    cx.notify();
+                                  },
+                                  { compact: true }
+                                )
+                              )
+                            )
+                            .when(Boolean(call.reply_text && hasInsertTarget), (bar) =>
+                              bar.child(
+                                this.actionButton(
+                                  t,
+                                  `call-insert-${call.id}`,
+                                  tr(lang, "btn_insert_source"),
+                                  (_e, cx) => {
+                                    cx.spawn(async (cx) => {
+                                      await this.ctrl.insertCallReplyToSource(call);
+                                      cx.notify();
+                                    });
+                                  },
+                                  { primary: true, compact: true, disabled: !vm.writesEnabled }
+                                )
+                              )
+                            )
+                            .child(
+                              this.actionButton(
+                                t,
+                                `call-jump-${call.id}`,
+                                tr(lang, "btn_jump_target"),
+                                (_e, cx) => {
+                                  cx.spawn(async (cx) => {
+                                    await this.ctrl.focusPanel({ host_id: call.target_host_id, address: call.target_terminal }, "auto");
+                                    cx.notify();
+                                  });
+                                },
+                                { compact: true }
+                              )
+                            )
+                            .when(active, (bar) =>
+                              bar.child(
+                                this.actionButton(
+                                  t,
+                                  `call-cancel-${call.id}`,
+                                  tr(lang, "btn_cancel"),
+                                  (_e, cx) => {
+                                    cx.spawn(async (cx) => {
+                                      await this.ctrl.cancelPanelCall(call.id, false);
+                                      cx.notify();
+                                    });
+                                  },
+                                  { danger: true, compact: true, disabled: !vm.writesEnabled }
+                                )
+                              )
+                            )
+                        )
                     )
-                    .when(active, (el) =>
+                    .when(!isExpanded && active, (el) =>
                       el.child(
                         h_flex()
                           .gap(5)

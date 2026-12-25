@@ -28,9 +28,10 @@ This machine uses ` + "`cohere-hc`" + ` to coordinate coding agents across **in-
 
 - Run ` + "`cohere-hc --skill`" + ` for the full agent coordination manual.
 - Inspect online nodes and live panels with ` + "`cohere-hc host ls`" + ` and ` + "`cohere-hc panel ls`" + ` (omit ` + "`--host`" + ` or pass ` + "`self`" + ` for this node; pass a host name or ` + "`core.id`" + ` for another node).
-- **Panel mode** (interactive, optionally visible with ` + "`--space <id>`" + `): ` + "`cohere-hc panel spawn`" + ` or ` + "`cohere-hc panel call --spawn-argv '[\"claude\"]' --auto-reply=true`" + `.
-- **NoPanel mode** (headless background, zero window clutter): ` + "`cohere-hc panel call --no-panel --auto-clean --wait --spawn-argv '[\"claude\"]' --prompt \"...\"`" + ` or one-shot ` + "`cohere-hc panel exec [--host <name|self>] [--raw] -- <argv...>`" + `.
-- Wait cleanly without ` + "`sleep`" + ` via ` + "`cohere-hc panel wait <call_id>`" + ` (or ` + "`--wait`" + ` on ` + "`panel call`" + `).
+- **Panel mode** (interactive, optionally visible with ` + "`--space <id>`" + `): ` + "`cohere-hc panel spawn`" + ` or ` + "`cohere-hc panel call --to-host <id> --result-file auto --prompt \"...\" -- claude`" + `.
+- **NoPanel mode** (headless background, zero window clutter): ` + "`cohere-hc panel call --no-panel --auto-clean --result-file auto --wait --prompt \"...\" -- claude`" + ` or one-shot ` + "`cohere-hc panel exec [--host <name|self>] [--raw] -- <argv...>`" + `.
+- **Pull-first status & wait**: ` + "`cohere-hc panel call`" + ` defaults to ` + "`--auto-reply=false`" + ` so results stay out of your stdin. Check live progress with ` + "`cohere-hc panel status <call_id>`" + ` and wait without ` + "`sleep`" + ` via ` + "`cohere-hc panel wait <call_id>`" + ` or ` + "`cohere-hc panel wait --children any|all --timeout 60s`" + ` (check-in timeout exits 0 with ` + "`should_wait: true`" + `).
+- **Child reporting**: spawned sub-agents receive ` + "`$COHERE_CALL_ID`" + ` and report clean conclusions via ` + "`cohere-hc panel reply --text \"...\"`" + ` (or ` + "`--file <path>`" + ` / ` + "`--blocked \"<reason>\"`" + `).
 - Never use ` + "`--force`" + ` to bypass a ` + "`blocked`" + ` permission prompt; inspect with ` + "`cohere-hc panel read`" + ` and alert the human operator.
 ` + agentsLocalEnd
 

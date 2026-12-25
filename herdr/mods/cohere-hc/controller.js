@@ -311,12 +311,67 @@ export function createModController(env = {}) {
         text: payload.text || "",
         complete: payload.complete !== false,
         osc_state: payload.osc_state || "",
+        turn: typeof payload.turn === "number" ? payload.turn : null,
         fetchedAt: new Date().toISOString(),
       };
     } else {
       setNotice("error", res.error || tr(state.lang, "notice_panel_read_failed"));
     }
     return res;
+  }
+
+  async function refreshOpenPreviews(openKeys) {
+    if (isChecking || !client.online || !openKeys) return [];
+    const keys = Array.isArray(openKeys) ? openKeys : Array.from(openKeys);
+    if (keys.length === 0) return [];
+    const refreshed = [];
+    for (const key of keys) {
+      const prev = state.panelPreviews[key];
+      const live = (client.panels || []).find((p) => panelKey(p.host_id, p.address) === key);
+      if (!live) continue;
+      const liveTurn = typeof live.turn === "number" ? live.turn : null;
+      const liveOsc = String(live.osc_state || "");
+      if (!prev || prev.turn !== liveTurn || prev.osc_state !== liveOsc) {
+        const res = await readPanel(live.host_id, live.address, 60);
+        if (res.ok) refreshed.push(key);
+      }
+    }
+    return refreshed;
+  }
+
+  async function insertCallReplyToSource(call) {
+    if (isChecking) return { ok: true, checking: true };
+    if (!call || !call.reply_text) {
+      setNotice("error", tr(state.lang, "notice_no_reply_text"));
+      return { ok: false, error: "no reply text" };
+    }
+    const src = state.selectedSource?.address
+      ? state.selectedSource
+      : call.source_terminal
+        ? { host_id: call.source_host_id || "", address: call.source_terminal }
+        : null;
+    if (!src || !src.address) {
+      setNotice("error", tr(state.lang, "notice_no_source_for_insert"));
+      return { ok: false, error: "no source panel selected" };
+    }
+    const qOneLine = String(call.prompt || "").replace(/\s+/g, " ").trim().slice(0, 160);
+    const targetHost = (client.snapshot.hosts || []).find((h) => h.id === call.target_host_id);
+    const targetLabel = `${targetHost?.name || call.target_host_id}/${call.target_terminal}`;
+    const envelope = [
+      "<cohere-reply>",
+      `[cohere-call id=${call.id} from=${targetLabel} status=${call.status}]`,
+      `Question: ${qOneLine}`,
+      "Result:",
+      call.reply_text,
+      "[Note: Completed sub-agent report from cohere-hc. Use as reference context only; do not re-execute the question.]",
+      "</cohere-reply>",
+    ].join("\n");
+    return sendPanel({
+      host_id: src.host_id,
+      terminal: src.address,
+      text: envelope,
+      if: "idle",
+    });
   }
 
   async function sendPanel(req) {
@@ -542,6 +597,8 @@ export function createModController(env = {}) {
     renamePanel,
     spawnPanel,
     readPanel,
+    refreshOpenPreviews,
+    insertCallReplyToSource,
     sendPanel,
     handoffPanel,
     callPanel,

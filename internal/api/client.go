@@ -496,6 +496,23 @@ func (c *Client) GetPanelCall(ctx context.Context, callID string) (domain.PanelC
 	return out, err
 }
 
+func (c *Client) GetPanelCallStatus(ctx context.Context, callID string, includeTail bool) (PanelCallStatusView, error) {
+	q := url.Values{}
+	q.Set("id", callID)
+	if !includeTail {
+		q.Set("tail", "false")
+	}
+	var out PanelCallStatusView
+	err := c.doJSON(ctx, http.MethodGet, "/v1/panel-calls/status?"+q.Encode(), nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) WaitPanelCalls(ctx context.Context, req WaitPanelCallsRequest) (WaitPanelCallsResponse, error) {
+	var out WaitPanelCallsResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/panel-calls/wait", req, nil, &out)
+	return out, err
+}
+
 func (c *Client) Events(ctx context.Context, since int64, limit int) (EventsResponse, error) {
 	q := url.Values{}
 	q.Set("since", strconv.FormatInt(since, 10))

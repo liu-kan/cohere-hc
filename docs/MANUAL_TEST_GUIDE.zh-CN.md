@@ -557,8 +557,8 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
 
 #### 4. 典型 3 步联动示例（面板 A 调面板 B 干活并自动回收结果）
 1. 点击顶部 **`取当前聚焦为源`**，或在源会话 A 展开后点 **`设为源`**（图标左上角出现橙色图钉）；
-2. 点击同节点或远端节点目标会话 B 展开 → 点 **`调用`** → 填写子任务 → 保持 **`自动回传`** 选中 → 点 **`派发调用`**；
-3. 底部 `跨面板调用记录` 实时追踪 `waiting` / `blocked` / `pending_reply` / `replied` 状态，B 完成后结果自动注入回面板 A。
+2. 点击同节点或远端节点目标会话 B 展开 → 点 **`调用`** → 填写子任务（默认关闭 **`自动回传`** 以免打乱源面板上下文；仅需后台完成后自动唤醒时再勾选）→ 点 **`派发调用`**；
+3. 底部 `跨面板调用记录` 实时追踪 `waiting` / `blocked` / `pending_reply` / `replied` 状态；点击任意调用卡片即可**展开查看完整干净回答**（无乱码、无旧历史混入），并可一键 **`复制回答`** 或按需 **`插入源面板`**。
 
 ---
 
@@ -582,7 +582,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
   - 执行 `cohere-hc skill install --target all`（或通过 `./scripts/install.sh --role desktop|worker|coordinator` 自动安装，或用 `cohere-hc skill install --host all --target all` 远端批量下发），确认 `SKILL.md` 已写入全部 10 个 Agent 目录（`~/.claude/skills/`、`~/.codex/skills/`、`~/.grok/skills/`、`~/.copilot/skills/`、`~/.gemini/skills/`、`~/.gemini/config/skills/`、`~/.pi/agent/skills/`、`~/.config/opencode/skills/`、`~/.cursor/skills/` 与 `~/.agents/skills/cohere-hc-panels/SKILL.md`），以及 `~/.config/herdr-core/templates/cohere-lead.md`、`cohere-worker.md` 与 `~/.config/herdr-app/AGENTS.local.md`。
   - 确认非 Witness 协调端已自动维护 `agent.json`（`role: "agent"`，无 `client.json` 时自动回退读取，也支持 `COHERE_HC_CLIENT_CONFIG`）；在 `herdr-app` 中启动 `Lead Agent`（`cohere-lead` 模板）并复核：
     1. 子 Agent 卡片在 Mod 中标注 `by <actor>` / `from <source>`；
-    2. **Panel 与 NoPanel 流程**在本机（省略 `--host` 或传 `self`）与跨节点（`--host <节点名|core.id>`）下均正常：`panel spawn / read / send / handoff / call / wait`、无界面 `panel call --no-panel --auto-clean --wait` 及一次性 `panel exec [--raw]`；
+    2. **Panel 与 NoPanel 流程**在本机（省略 `--host` 或传 `self`）与跨节点（`--host <节点名|core.id>`）下均正常：`panel spawn / read / send / handoff / call / status / reply / wait [--children any|all]`、无界面 `panel call --no-panel --auto-clean --result-file auto --wait -- <argv...>` 及一次性 `panel exec [--raw]`；
     3. Agent 尝试 `--force` 绕过 `blocked` 提示返回 `403 agent_force_forbidden`，尝试 `panel kill` 普通用户 shell 返回 `403 agent_panel_scope_forbidden`，尝试 `approve plan` 仍返回 `403 agent_role_forbidden`。
 - [ ] **全局池与 4 类审批卡完整展示与操作**：
   - 切换 **`审批`** 标签页，复核计划审批、忙碌豁免、传输审批（入站/回传）、问答/产物签收/`unknown` 安全锁卡片及 Dock 未读角标（`setBadge`）。

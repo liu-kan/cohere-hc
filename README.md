@@ -193,11 +193,13 @@ cohere-hc panel rename --host "$CORE_B" --terminal t1 --name "gpu-benchmark"
 cohere-hc panel send --host "$CORE_B" --terminal t1 --if idle --text "Check GPU memory"
 cohere-hc panel handoff --from-host "$CORE_A" --from t1 --to-host "$CORE_B" --to t1 --note "Profile this bottleneck"
 
-# Call another agent panel with Raft-backed auto-reply back to the source panel on completion
+# Call another agent panel (pull-first by default: --auto-reply=false keeps caller stdin clean)
 # (--from-host and --from auto-detect from $COHERE_HOST_ID / local hc and $HC_TERMINAL_ID)
 cohere-hc panel call --to-host "$CORE_B" --to t1 \
-  --auto-reply=true --prompt "Run benchmark suite and summarize p99 latency"
-cohere-hc panel wait <call_id> --timeout 180s
+  --result-file auto --wait --timeout 60s --prompt "Run benchmark suite and summarize p99 latency"
+cohere-hc panel status <call_id>
+cohere-hc panel wait --children any --timeout 60s
+cohere-hc panel reply <call_id> --text "Summary ready"
 cohere-hc panel calls
 ```
 
@@ -227,11 +229,11 @@ cohere-hc coord write-agent-config --actor agent-gpu --dest ~/.config/cohere-hc/
 
 **2×2 In-Node / Cross-Node × Panel / NoPanel Quick Reference**:
 - **Omit `--host` / `--to-host` (or pass `self`)** to target the caller agent's own node automatically via local `hc` / `$COHERE_HOST_ID`; pass a **host name** (e.g. `gpu.pve`), **`core.id` prefix** (`>= 6` chars), or full `core.id` to target another node.
-- **Panel mode** (interactive terminal, optional `--space <id>`): `cohere-hc panel spawn` or `cohere-hc panel call --to <addr> --auto-reply=true`.
+- **Panel mode** (interactive terminal, optional `--space <id>`): `cohere-hc panel spawn` or `cohere-hc panel call --to <addr> --result-file auto --wait`.
 - **NoPanel mode** (headless background or one-shot RPC, works even outside `hc` when `$HC_TERMINAL_ID` is empty):
   ```bash
-  # Headless sub-agent with automatic cleanup and synchronous JSON reply (--wait defaults --auto-reply=false)
-  cohere-hc panel call --to-host gpu.pve --no-panel --auto-clean --wait --spawn-argv '["claude"]' --prompt "Summarize failing tests"
+  # Headless sub-agent with automatic cleanup and bounded check-in wait (--auto-reply defaults to false)
+  cohere-hc panel call --to-host gpu.pve --no-panel --auto-clean --result-file auto --wait --prompt "Summarize failing tests" -- claude
 
   # Headless one-shot command on this node or any remote node (including zero-sshd reverse_hc laptops)
   cohere-hc panel exec --host gpu.pve --raw -- pytest -q tests/smoke.py

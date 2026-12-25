@@ -6,18 +6,28 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/liu-kan/cohere-hc/internal/domain"
+	"github.com/liu-kan/cohere-hc/internal/store"
 	"github.com/liu-kan/cohere-hc/internal/transport"
 )
 
 const (
 	maxPanelExcerptChars = 3500
 	defaultReadLines     = 80
+	callExtractReadLines = 200
+)
+
+var (
+	ansiCSIRegexp  = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	ansiOSCRegexp  = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	dividerLineReg = regexp.MustCompile(`^[\s]*[─━═\-]{16,}[\s]*$`)
 )
 
 // PanelListResult aggregates live/finished panels across all managed hosts.
@@ -102,6 +112,57 @@ type CallPanelRequest struct {
 	Force          bool     `json:"force,omitempty"`
 }
 
+// ReplyPanelCallRequest allows a sub-agent to report a clean result or blocker via the HTTP side-channel.
+type ReplyPanelCallRequest struct {
+	CallID     string `json:"call_id"`
+	Text       string `json:"text,omitempty"`
+	ResultFile string `json:"result_file,omitempty"`
+	Blocked    string `json:"blocked,omitempty"`
+}
+
+// PanelCallTargetLive describes the real-time status of a call's target terminal.
+type PanelCallTargetLive struct {
+	HostID     string `json:"host_id"`
+	HostName   string `json:"host_name"`
+	Terminal   string `json:"terminal"`
+	State      string `json:"state,omitempty"`
+	OSCState   string `json:"osc_state,omitempty"`
+	OSCMessage string `json:"osc_message,omitempty"`
+	Turn       uint64 `json:"turn,omitempty"`
+	RecentTail string `json:"recent_tail,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// PanelCallStatusView is the agent-friendly decision envelope returned by `panel status` and `panel wait`.
+type PanelCallStatusView struct {
+	Call              domain.PanelCall     `json:"call"`
+	TargetLive        *PanelCallTargetLive `json:"target_live,omitempty"`
+	ElapsedSec        int64                `json:"elapsed_sec"`
+	Ended             bool                 `json:"ended"`
+	ShouldWait        bool                 `json:"should_wait"`
+	RecommendedAction string               `json:"recommended_action"` // wait | consume_result | escalate_blocked | handle_error
+}
+
+// WaitPanelCallsRequest waits across one or more calls (or all active children of a source panel).
+type WaitPanelCallsRequest struct {
+	CallIDs        []string `json:"call_ids,omitempty"`
+	SourceHostID   string   `json:"source_host_id,omitempty"`
+	SourceTerminal string   `json:"source_terminal,omitempty"`
+	ChildrenMode   string   `json:"children_mode,omitempty"` // "" | "any" | "all"
+	Mode           string   `json:"mode,omitempty"`          // "any" | "all"
+	TimeoutSec     int      `json:"timeout_sec,omitempty"`
+}
+
+// WaitPanelCallsResponse mirrors bounded check-in wait semantics (timeout is healthy: ended=false, check_in=true).
+type WaitPanelCallsResponse struct {
+	Ended             bool                  `json:"ended"`
+	CheckIn           bool                  `json:"check_in"`
+	Reason            string                `json:"reason"` // completed | blocked | failed | canceled | timeout | no_calls
+	ShouldWait        bool                  `json:"should_wait"`
+	RecommendedAction string                `json:"recommended_action"` // wait | consume_result | escalate_blocked | handle_error
+	Calls             []PanelCallStatusView `json:"calls"`
+}
+
 func stripMachinePrefix(id string) string {
 	id = strings.TrimSpace(id)
 	if idx := strings.LastIndex(id, "/"); idx >= 0 && idx+1 < len(id) {
@@ -110,12 +171,20 @@ func stripMachinePrefix(id string) string {
 	return id
 }
 
-func trimPanelExcerpt(raw string, maxChars int) string {
-	if maxChars <= 0 {
-		maxChars = maxPanelExcerptChars
+func sanitizeTerminalText(raw string) string {
+	clean := strings.ToValidUTF8(raw, "")
+	clean = ansiOSCRegexp.ReplaceAllString(clean, "")
+	clean = ansiCSIRegexp.ReplaceAllString(clean, "")
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "\n")
+	return clean
+}
+
+func trimPanelExcerpt(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = maxPanelExcerptChars
 	}
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	// Trim leading and trailing blank lines.
+	lines := strings.Split(sanitizeTerminalText(raw), "\n")
 	start := 0
 	for start < len(lines) && strings.TrimSpace(lines[start]) == "" {
 		start++
@@ -125,11 +194,124 @@ func trimPanelExcerpt(raw string, maxChars int) string {
 		end--
 	}
 	cleaned := strings.Join(lines[start:end], "\n")
-	if len(cleaned) <= maxChars {
+	runes := []rune(cleaned)
+	if len(runes) <= maxRunes {
 		return cleaned
 	}
-	// Keep the tail (most recent agent output).
-	return "...(truncated)\n" + cleaned[len(cleaned)-maxChars:]
+	// Slice strictly on rune boundaries to prevent split UTF-8 replacement characters.
+	tail := string(runes[len(runes)-maxRunes:])
+	if !utf8.ValidString(tail) {
+		tail = strings.ToValidUTF8(tail, "")
+	}
+	return "...(truncated)\n" + tail
+}
+
+func isBareTUIPromptLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return trimmed == "›" || trimmed == "❯" || trimmed == ">" || trimmed == "$ " || trimmed == "$"
+}
+
+func stripTrailingTUIChrome(lines []string) []string {
+	end := len(lines)
+	for end > 0 && (strings.TrimSpace(lines[end-1]) == "" || isBareTUIPromptLine(lines[end-1])) {
+		end--
+	}
+	if end == 0 {
+		return nil
+	}
+	// Strip trailing TUI status/footer blocks delimited by horizontal dividers within the last 12 lines.
+	scanFloor := end - 12
+	if scanFloor < 0 {
+		scanFloor = 0
+	}
+	dividerIdx := -1
+	for i := end - 1; i >= scanFloor; i-- {
+		if dividerLineReg.MatchString(lines[i]) {
+			dividerIdx = i
+		} else if dividerIdx != -1 && strings.TrimSpace(lines[i]) != "" {
+			// Check if there is another divider right above (an empty input box between two dividers).
+			if i > scanFloor && dividerLineReg.MatchString(lines[i-1]) {
+				continue
+			}
+			break
+		}
+	}
+	if dividerIdx >= 0 {
+		// Ensure it really looks like a footer block (short lines / empty input box / status path).
+		footerLines := end - dividerIdx
+		if footerLines <= 12 {
+			end = dividerIdx
+		}
+	}
+	for end > 0 && (strings.TrimSpace(lines[end-1]) == "" || isBareTUIPromptLine(lines[end-1])) {
+		end--
+	}
+	return lines[:end]
+}
+
+// ExtractPanelCallAnswer extracts the clean incremental answer produced after a `[cohere-request ...]`
+// anchor (or inside `<cohere-result>...</cohere-result>` tags), stripping prior history, echoed prompt
+// lines, ANSI codes, trailing TUI dividers/status bars, and invalid UTF-8 sequences.
+func ExtractPanelCallAnswer(rawScreen, callID, prompt string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = maxPanelExcerptChars
+	}
+	clean := sanitizeTerminalText(rawScreen)
+	lines := strings.Split(clean, "\n")
+
+	// Locate the most recent request anchor.
+	anchorIdx := -1
+	if strings.TrimSpace(callID) != "" {
+		needle := "[cohere-request id=" + strings.TrimSpace(callID)
+		for i := len(lines) - 1; i >= 0; i-- {
+			if strings.Contains(lines[i], needle) {
+				anchorIdx = i
+				break
+			}
+		}
+	}
+	if anchorIdx < 0 {
+		for i := len(lines) - 1; i >= 0; i-- {
+			if strings.Contains(lines[i], "[cohere-request ") {
+				anchorIdx = i
+				break
+			}
+		}
+	}
+
+	candidates := lines
+	if anchorIdx >= 0 && anchorIdx+1 < len(lines) {
+		candidates = lines[anchorIdx+1:]
+		// Skip leading blank lines and echoed prompt lines.
+		promptLines := strings.Split(sanitizeTerminalText(prompt), "\n")
+		pSet := make(map[string]bool, len(promptLines))
+		for _, pl := range promptLines {
+			if t := strings.TrimSpace(pl); t != "" {
+				pSet[t] = true
+			}
+		}
+		start := 0
+		for start < len(candidates) {
+			trimmed := strings.TrimSpace(candidates[start])
+			if trimmed == "" || pSet[trimmed] || strings.HasPrefix(trimmed, "[cohere-hc] Write your final concise result") {
+				start++
+				continue
+			}
+			break
+		}
+		candidates = candidates[start:]
+	}
+
+	joined := strings.Join(candidates, "\n")
+	if sIdx := strings.LastIndex(joined, "<cohere-result>"); sIdx >= 0 {
+		inner := joined[sIdx+len("<cohere-result>"):]
+		if eIdx := strings.Index(inner, "</cohere-result>"); eIdx >= 0 {
+			return trimPanelExcerpt(inner[:eIdx], maxRunes)
+		}
+	}
+
+	candidates = stripTrailingTUIChrome(candidates)
+	return trimPanelExcerpt(strings.Join(candidates, "\n"), maxRunes)
 }
 
 func (c *Coordinator) resolveHost(ctx context.Context, hostID string) (domain.Host, error) {
@@ -661,7 +843,8 @@ func (c *Coordinator) HandoffPanel(ctx context.Context, req HandoffPanelRequest)
 }
 
 // CallPanel dispatches a sub-task from an optional source panel to an existing or newly spawned target panel,
-// persisting the call in Raft so the Leader monitors completion and auto-replies even if herdr-app closes.
+// persisting the call in Raft so the Leader tracks progress, supports pull-based `panel wait` / `panel status`,
+// and delivers optional idle-gated FIFO `<cohere-reply>` envelopes even if herdr-app closes.
 func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, req CallPanelRequest) (domain.PanelCall, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return domain.PanelCall{}, errors.New("prompt is required")
@@ -683,15 +866,31 @@ func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, re
 	if req.AutoClean && targetTerminal != "" {
 		return domain.PanelCall{}, errors.New("auto_clean is only allowed when spawning a new panel with spawn_argv")
 	}
-	var sentTurn uint64
 
+	callID := store.NewID("pcall")
+	resultFile := strings.TrimSpace(req.ResultFile)
+	isAutoResultFile := strings.EqualFold(resultFile, "auto")
+	if isAutoResultFile {
+		resultFile = fmt.Sprintf("/tmp/cohere-hc-result-%s.md", callID)
+	}
+	effectivePrompt := req.Prompt
+	if isAutoResultFile {
+		effectivePrompt = fmt.Sprintf("%s\n\n[cohere-hc] Write your final concise result to %s (or run: cohere-hc panel reply %s --file %s) before finishing.",
+			req.Prompt, resultFile, callID, resultFile)
+	}
+
+	var sentTurn uint64
 	if targetTerminal == "" {
 		if len(req.SpawnArgv) == 0 {
 			return domain.PanelCall{}, errors.New("either target_terminal or spawn_argv is required")
 		}
 		spawnLabels := map[string]string{
 			"cohere.call_source": srcLabel,
+			"cohere.call_id":     callID,
 			"cohere.created_by":  actor,
+		}
+		if srcLabel != "" {
+			spawnLabels["cohere.parent"] = srcLabel
 		}
 		if req.NoPanel {
 			spawnLabels["cohere.nopanel"] = "1"
@@ -699,12 +898,16 @@ func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, re
 		if req.AutoClean {
 			spawnLabels["cohere.auto_clean"] = "1"
 		}
+		spawnEnv := map[string]string{
+			"COHERE_CALL_ID": callID,
+		}
 		spawned, sErr := c.SpawnPanel(ctx, SpawnPanelRequest{
 			HostID:     dstHost.ID,
 			Name:       req.SpawnName,
 			Argv:       req.SpawnArgv,
-			Prompt:     req.Prompt,
+			Prompt:     effectivePrompt,
 			Cwd:        req.SpawnCwd,
+			Env:        spawnEnv,
 			HerdrSpace: req.HerdrSpace,
 			HerdrTab:   req.HerdrTab,
 			NoPanel:    req.NoPanel,
@@ -716,9 +919,9 @@ func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, re
 		targetTerminal = spawned.Address
 		sentTurn = 0
 	} else {
-		msg := req.Prompt
+		msg := fmt.Sprintf("[cohere-request id=%s]\n%s", callID, effectivePrompt)
 		if srcLabel != "" {
-			msg = fmt.Sprintf("[cohere-request from=%s]\n%s", srcLabel, req.Prompt)
+			msg = fmt.Sprintf("[cohere-request id=%s from=%s]\n%s", callID, srcLabel, effectivePrompt)
 		}
 		sendRes, sErr := c.Transport.SendTerminal(ctx, transport.TargetFromHost(dstHost), transport.SendTerminalReq{
 			Terminal: targetTerminal,
@@ -733,13 +936,14 @@ func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, re
 	}
 
 	pc := domain.PanelCall{
+		ID:             callID,
 		SourceHostID:   srcHostID,
 		SourceTerminal: req.SourceTerminal,
 		TargetHostID:   dstHost.ID,
 		TargetTerminal: targetTerminal,
 		Prompt:         req.Prompt,
 		AutoReply:      req.AutoReply,
-		ResultFile:     strings.TrimSpace(req.ResultFile),
+		ResultFile:     resultFile,
 		SentTurn:       sentTurn,
 		Status:         domain.PanelCallWaiting,
 		CreatedBy:      actor,
@@ -750,8 +954,76 @@ func (c *Coordinator) CallPanel(ctx context.Context, commandID, actor string, re
 	}
 	var created domain.PanelCall
 	_ = json.Unmarshal(ar.Result, &created)
+	c.notifyCallUpdated()
 	c.Wake()
 	return created, nil
+}
+
+// ReplyPanelCall records an explicit sub-agent report (text, result file, or blocked reason) via the HTTP
+// side-channel, bypassing terminal screen scraping and immediately waking any waiting parent caller.
+func (c *Coordinator) ReplyPanelCall(ctx context.Context, commandID, actor string, req ReplyPanelCallRequest) (domain.PanelCall, error) {
+	callID := strings.TrimSpace(req.CallID)
+	if callID == "" {
+		return domain.PanelCall{}, errors.New("call_id is required")
+	}
+	pc, err := c.Store.GetPanelCall(ctx, callID)
+	if err != nil {
+		return domain.PanelCall{}, err
+	}
+	if blocked := strings.TrimSpace(req.Blocked); blocked != "" {
+		ar := c.ApplyCmd(ctx, "panel_call.update", commandID, actor, map[string]any{
+			"call_id":         pc.ID,
+			"status":          domain.PanelCallBlocked,
+			"blocked_message": blocked,
+		})
+		if ar.Err != nil {
+			return domain.PanelCall{}, ar.Err
+		}
+		var updated domain.PanelCall
+		_ = json.Unmarshal(ar.Result, &updated)
+		c.notifyCallUpdated()
+		c.Wake()
+		return updated, nil
+	}
+
+	replyText := strings.TrimSpace(req.Text)
+	targetHost, hErr := c.Store.GetHost(ctx, pc.TargetHostID)
+	var target transport.HostTarget
+	var tiPtr *transport.TerminalInfo
+	if hErr == nil {
+		target = transport.TargetFromHost(targetHost)
+		if ti, gErr := c.Transport.GetTerminal(ctx, target, pc.TargetTerminal); gErr == nil {
+			tiPtr = &ti
+		}
+	}
+	if replyText == "" {
+		resFile := strings.TrimSpace(req.ResultFile)
+		if resFile == "" {
+			resFile = pc.ResultFile
+		}
+		if resFile != "" && hErr == nil {
+			resp, eErr := c.Transport.Exec(ctx, target, transport.ExecReq{
+				Argv:       []string{"cat", resFile},
+				TimeoutSec: 15,
+			})
+			if eErr == nil && resp.Code != nil && *resp.Code == 0 && len(resp.Stdout) > 0 {
+				replyText = trimPanelExcerpt(string(resp.Stdout), maxPanelExcerptChars)
+			}
+		}
+	}
+	if replyText == "" {
+		if hErr != nil {
+			return domain.PanelCall{}, errors.New("text or readable result_file is required")
+		}
+		replyText = c.capturePanelCallOutput(ctx, pc, target)
+	} else {
+		replyText = trimPanelExcerpt(replyText, maxPanelExcerptChars)
+	}
+
+	updated := c.completePanelCallWithText(ctx, commandID, actor, pc, targetHost, target, tiPtr, replyText, false)
+	c.notifyCallUpdated()
+	c.Wake()
+	return updated, nil
 }
 
 // CancelPanelCall cancels an active PanelCall and optionally terminates the target terminal.
@@ -776,11 +1048,51 @@ func (c *Coordinator) CancelPanelCall(ctx context.Context, commandID, actor, cal
 	}
 	var updated domain.PanelCall
 	_ = json.Unmarshal(ar.Result, &updated)
+	c.notifyCallUpdated()
 	return updated, nil
 }
 
-// ReconcilePanelCalls checks all waiting/blocked panel calls on the active Leader,
-// tracks OSC 7501 blocked/error states for Inbox alerts, and auto-delivers replies to source panels.
+func formatAutoReplyEnvelope(pc domain.PanelCall, targetHostName, replyText string) string {
+	promptOneLine := strings.Join(strings.Fields(sanitizeTerminalText(pc.Prompt)), " ")
+	if r := []rune(promptOneLine); len(r) > 160 {
+		promptOneLine = string(r[:160]) + "..."
+	}
+	if targetHostName == "" {
+		targetHostName = pc.TargetHostID
+	}
+	return fmt.Sprintf("<cohere-reply>\n[cohere-call id=%s from=%s/%s status=completed]\nQuestion: %s\nResult:\n%s\n[Note: Completed sub-agent report from cohere-hc. Use as reference context only; do not re-execute the question.]\n</cohere-reply>",
+		pc.ID, targetHostName, pc.TargetTerminal, promptOneLine, replyText)
+}
+
+func (c *Coordinator) isSourcePanelBusy(ctx context.Context, srcTarget transport.HostTarget, srcTerm string) (bool, string) {
+	srcTI, err := c.Transport.GetTerminal(ctx, srcTarget, srcTerm)
+	if err != nil || srcTI.Status == nil {
+		return false, ""
+	}
+	switch srcTI.Status.State {
+	case "working", "blocked", "error":
+		return true, srcTI.Status.State
+	default:
+		return false, ""
+	}
+}
+
+func (c *Coordinator) cleanupAutoResultFile(ctx context.Context, pc domain.PanelCall, target transport.HostTarget) {
+	if pc.ResultFile == "" {
+		return
+	}
+	autoPrefix := fmt.Sprintf("/tmp/cohere-hc-result-%s", pc.ID)
+	if strings.HasPrefix(pc.ResultFile, autoPrefix) {
+		_, _ = c.Transport.Exec(ctx, target, transport.ExecReq{
+			Argv:       []string{"rm", "-f", pc.ResultFile},
+			TimeoutSec: 5,
+		})
+	}
+}
+
+// ReconcilePanelCalls checks all waiting/blocked/pending_reply panel calls on the active Leader,
+// tracks OSC 7501 blocked/error states for Inbox alerts, and enforces idle-gated per-source FIFO
+// ordering for auto-reply delivery.
 func (c *Coordinator) ReconcilePanelCalls(ctx context.Context) error {
 	if !c.Applier.IsLeader() || c.Applier.IsWitness() {
 		return nil
@@ -790,161 +1102,225 @@ func (c *Coordinator) ReconcilePanelCalls(ctx context.Context) error {
 		return err
 	}
 
-	for _, pc := range activeCalls {
-		// Retry deferred auto-reply delivery once the sleeping/offline source host reconnects.
-		if pc.Status == domain.PanelCallPendingReply {
-			c.retryPendingPanelReply(ctx, pc)
-			continue
+	// Process oldest -> newest so per-source FIFO auto-reply order is strictly preserved.
+	blockedFIFO := make(map[string]bool)
+	for i := len(activeCalls) - 1; i >= 0; i-- {
+		pc := activeCalls[i]
+		srcKey := ""
+		if pc.AutoReply && pc.SourceTerminal != "" {
+			srcKey = pc.SourceHostID + ":" + pc.SourceTerminal
 		}
-		targetHost, hErr := c.Store.GetHost(ctx, pc.TargetHostID)
-		if hErr != nil {
-			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
-				"call_id":       pc.ID,
-				"status":        domain.PanelCallFailed,
-				"error_message": fmt.Sprintf("target host %s not found", pc.TargetHostID),
-			})
-			continue
-		}
-		target := transport.TargetFromHost(targetHost)
-		ti, gErr := c.Transport.GetTerminal(ctx, target, pc.TargetTerminal)
-		if gErr != nil {
-			// If host is merely temporarily unreachable, keep waiting; if terminal disappeared on online host, fail.
-			if strings.Contains(gErr.Error(), "not found") {
-				_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
-					"call_id":       pc.ID,
-					"status":        domain.PanelCallFailed,
-					"error_message": gErr.Error(),
-				})
-			}
-			continue
-		}
+		deferDelivery := srcKey != "" && blockedFIFO[srcKey]
 
-		// Case 1: Target terminal exited.
-		if ti.State == "finished" {
-			if ti.ExitCode != nil && *ti.ExitCode != 0 {
-				_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
-					"call_id":       pc.ID,
-					"status":        domain.PanelCallFailed,
-					"error_message": fmt.Sprintf("target terminal exited with code %d", *ti.ExitCode),
-				})
-				continue
-			}
-			c.completePanelCall(ctx, pc, targetHost, target, &ti)
-			continue
-		}
-
-		if ti.Status == nil {
-			continue
-		}
-
-		// Case 2: Target needs human intervention (blocked / error) -> surface in Mod Inbox.
-		switch ti.Status.State {
-		case "blocked", "error":
-			msg := ti.Status.Msg
-			if msg == "" {
-				msg = fmt.Sprintf("target panel reported %s", ti.Status.State)
-			}
-			if pc.Status != domain.PanelCallBlocked || pc.BlockedMessage != msg {
-				_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
-					"call_id":         pc.ID,
-					"status":          domain.PanelCallBlocked,
-					"blocked_message": msg,
-				})
-			}
-		case "working":
-			if pc.Status == domain.PanelCallBlocked {
-				_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
-					"call_id": pc.ID,
-					"status":  domain.PanelCallWaiting,
-				})
-			}
-		case "done":
-			if ti.Turn > pc.SentTurn || pc.SentTurn == 0 {
-				c.completePanelCall(ctx, pc, targetHost, target, &ti)
-			}
-		case "idle":
-			if ti.Turn > pc.SentTurn {
-				c.completePanelCall(ctx, pc, targetHost, target, &ti)
-			}
+		stillPending := c.reconcileOnePanelCall(ctx, pc, deferDelivery)
+		if srcKey != "" && stillPending {
+			blockedFIFO[srcKey] = true
 		}
 	}
 	return nil
 }
 
-func (c *Coordinator) completePanelCall(ctx context.Context, pc domain.PanelCall, targetHost domain.Host, target transport.HostTarget, ti *transport.TerminalInfo) {
+// reconcileOnePanelCall advances a single PanelCall and returns true if it remains undelivered.
+func (c *Coordinator) reconcileOnePanelCall(ctx context.Context, pc domain.PanelCall, deferDelivery bool) bool {
+	if pc.Status == domain.PanelCallPendingReply {
+		if deferDelivery {
+			return true
+		}
+		return c.retryPendingPanelReply(ctx, pc)
+	}
+	targetHost, hErr := c.Store.GetHost(ctx, pc.TargetHostID)
+	if hErr != nil {
+		_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+			"call_id":       pc.ID,
+			"status":        domain.PanelCallFailed,
+			"error_message": fmt.Sprintf("target host %s not found", pc.TargetHostID),
+		})
+		c.notifyCallUpdated()
+		return false
+	}
+	target := transport.TargetFromHost(targetHost)
+	ti, gErr := c.Transport.GetTerminal(ctx, target, pc.TargetTerminal)
+	if gErr != nil {
+		if strings.Contains(gErr.Error(), "not found") {
+			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+				"call_id":       pc.ID,
+				"status":        domain.PanelCallFailed,
+				"error_message": gErr.Error(),
+			})
+			c.notifyCallUpdated()
+			return false
+		}
+		return true
+	}
+
+	// Case 1: Target terminal exited.
+	if ti.State == "finished" {
+		if ti.ExitCode != nil && *ti.ExitCode != 0 {
+			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+				"call_id":       pc.ID,
+				"status":        domain.PanelCallFailed,
+				"error_message": fmt.Sprintf("target terminal exited with code %d", *ti.ExitCode),
+			})
+			c.notifyCallUpdated()
+			return false
+		}
+		updated := c.completePanelCall(ctx, pc, targetHost, target, &ti, deferDelivery)
+		c.notifyCallUpdated()
+		return updated.Status == domain.PanelCallPendingReply
+	}
+
+	if ti.Status == nil {
+		return true
+	}
+
+	// Case 2: Target needs human intervention (blocked / error) -> surface in Mod Inbox.
+	switch ti.Status.State {
+	case "blocked", "error":
+		msg := ti.Status.Msg
+		if msg == "" {
+			msg = fmt.Sprintf("target panel reported %s", ti.Status.State)
+		}
+		if pc.Status != domain.PanelCallBlocked || pc.BlockedMessage != msg {
+			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+				"call_id":         pc.ID,
+				"status":          domain.PanelCallBlocked,
+				"blocked_message": msg,
+			})
+			c.notifyCallUpdated()
+		}
+		return true
+	case "working":
+		if pc.Status == domain.PanelCallBlocked {
+			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+				"call_id": pc.ID,
+				"status":  domain.PanelCallWaiting,
+			})
+			c.notifyCallUpdated()
+		}
+		return true
+	case "done":
+		if ti.Turn > pc.SentTurn || pc.SentTurn == 0 {
+			updated := c.completePanelCall(ctx, pc, targetHost, target, &ti, deferDelivery)
+			c.notifyCallUpdated()
+			return updated.Status == domain.PanelCallPendingReply
+		}
+	case "idle":
+		if ti.Turn > pc.SentTurn {
+			updated := c.completePanelCall(ctx, pc, targetHost, target, &ti, deferDelivery)
+			c.notifyCallUpdated()
+			return updated.Status == domain.PanelCallPendingReply
+		}
+	}
+	return true
+}
+
+func (c *Coordinator) completePanelCall(ctx context.Context, pc domain.PanelCall, targetHost domain.Host, target transport.HostTarget, ti *transport.TerminalInfo, deferDelivery bool) domain.PanelCall {
 	replyText := c.capturePanelCallOutput(ctx, pc, target)
+	return c.completePanelCallWithText(ctx, "", "coordinator", pc, targetHost, target, ti, replyText, deferDelivery)
+}
+
+func (c *Coordinator) completePanelCallWithText(ctx context.Context, commandID, actor string, pc domain.PanelCall, targetHost domain.Host, target transport.HostTarget, ti *transport.TerminalInfo, replyText string, deferDelivery bool) domain.PanelCall {
 	if ti != nil && ti.Labels["cohere.auto_clean"] == "1" && ti.Labels["cohere.panel"] == "1" && ti.State != "finished" {
+		c.cleanupAutoResultFile(ctx, pc, target)
 		_ = c.Transport.InterruptTerminal(ctx, target, pc.TargetTerminal)
 		_ = c.Transport.KillTerminal(ctx, target, pc.TargetTerminal)
 	}
 	errNote := ""
 
 	if pc.AutoReply && pc.SourceHostID != "" && pc.SourceTerminal != "" {
+		if deferDelivery {
+			ar := c.ApplyCmd(ctx, "panel_call.update", commandID, actor, map[string]any{
+				"call_id":       pc.ID,
+				"status":        domain.PanelCallPendingReply,
+				"reply_text":    replyText,
+				"error_message": "queued behind an earlier auto-reply for FIFO delivery",
+			})
+			var updated domain.PanelCall
+			_ = json.Unmarshal(ar.Result, &updated)
+			return updated
+		}
 		srcHost, err := c.Store.GetHost(ctx, pc.SourceHostID)
 		if err != nil {
 			errNote = fmt.Sprintf("source host %s unavailable; reply stored", pc.SourceHostID)
 		} else if !srcHost.Online {
-			// Source laptop/workstation is asleep or offline: queue reply safely in Raft until reconnect.
-			_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+			ar := c.ApplyCmd(ctx, "panel_call.update", commandID, actor, map[string]any{
 				"call_id":       pc.ID,
 				"status":        domain.PanelCallPendingReply,
 				"reply_text":    replyText,
 				"error_message": fmt.Sprintf("source host %s offline; queued for auto-reply on reconnect", srcHost.Name),
 			})
-			return
+			var updated domain.PanelCall
+			_ = json.Unmarshal(ar.Result, &updated)
+			return updated
 		} else {
 			srcTarget := transport.TargetFromHost(srcHost)
-			formatted := fmt.Sprintf("[cohere-call id=%s from=%s/%s]\n%s", pc.ID, targetHost.Name, pc.TargetTerminal, replyText)
+			if busy, busyState := c.isSourcePanelBusy(ctx, srcTarget, pc.SourceTerminal); busy {
+				ar := c.ApplyCmd(ctx, "panel_call.update", commandID, actor, map[string]any{
+					"call_id":       pc.ID,
+					"status":        domain.PanelCallPendingReply,
+					"reply_text":    replyText,
+					"error_message": fmt.Sprintf("source panel %s is %s; holding reply until idle", pc.SourceTerminal, busyState),
+				})
+				var updated domain.PanelCall
+				_ = json.Unmarshal(ar.Result, &updated)
+				return updated
+			}
+			formatted := formatAutoReplyEnvelope(pc, targetHost.Name, replyText)
 			if _, sendErr := c.Transport.SendTerminal(ctx, srcTarget, transport.SendTerminalReq{
 				Terminal: pc.SourceTerminal,
 				Text:     formatted,
 			}); sendErr != nil {
-				// If source terminal is temporarily blocked, retry on next reconcile cycle.
-				if strings.Contains(sendErr.Error(), "blocked") {
-					return
-				}
 				if !strings.Contains(sendErr.Error(), "not found") {
-					// Transient disconnect (e.g. lid closed mid-flight): hold safely as pending_reply.
-					_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+					ar := c.ApplyCmd(ctx, "panel_call.update", commandID, actor, map[string]any{
 						"call_id":       pc.ID,
 						"status":        domain.PanelCallPendingReply,
 						"reply_text":    replyText,
 						"error_message": fmt.Sprintf("source host temporarily unreachable (%v); queued for auto-reply", sendErr),
 					})
-					return
+					var updated domain.PanelCall
+					_ = json.Unmarshal(ar.Result, &updated)
+					return updated
 				}
 				errNote = fmt.Sprintf("auto-reply delivery failed: %v", sendErr)
 			}
 		}
 	}
 
-	_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
+	ar := c.ApplyCmd(ctx, "panel_call.update", commandID, actor, map[string]any{
 		"call_id":       pc.ID,
 		"status":        domain.PanelCallReplied,
 		"reply_text":    replyText,
 		"error_message": errNote,
 	})
+	var updated domain.PanelCall
+	_ = json.Unmarshal(ar.Result, &updated)
+	return updated
 }
 
-func (c *Coordinator) retryPendingPanelReply(ctx context.Context, pc domain.PanelCall) {
+func (c *Coordinator) retryPendingPanelReply(ctx context.Context, pc domain.PanelCall) bool {
 	if !pc.AutoReply || pc.SourceHostID == "" || pc.SourceTerminal == "" {
 		_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
 			"call_id":    pc.ID,
 			"status":     domain.PanelCallReplied,
 			"reply_text": pc.ReplyText,
 		})
-		return
+		c.notifyCallUpdated()
+		return false
 	}
 	srcHost, err := c.Store.GetHost(ctx, pc.SourceHostID)
 	if err != nil || !srcHost.Online {
-		return
+		return true
+	}
+	srcTarget := transport.TargetFromHost(srcHost)
+	if busy, _ := c.isSourcePanelBusy(ctx, srcTarget, pc.SourceTerminal); busy {
+		return true
 	}
 	targetName := pc.TargetHostID
 	if th, tErr := c.Store.GetHost(ctx, pc.TargetHostID); tErr == nil && th.Name != "" {
 		targetName = th.Name
 	}
-	formatted := fmt.Sprintf("[cohere-call id=%s from=%s/%s]\n%s", pc.ID, targetName, pc.TargetTerminal, pc.ReplyText)
-	if _, sendErr := c.Transport.SendTerminal(ctx, transport.TargetFromHost(srcHost), transport.SendTerminalReq{
+	formatted := formatAutoReplyEnvelope(pc, targetName, pc.ReplyText)
+	if _, sendErr := c.Transport.SendTerminal(ctx, srcTarget, transport.SendTerminalReq{
 		Terminal: pc.SourceTerminal,
 		Text:     formatted,
 	}); sendErr != nil {
@@ -955,8 +1331,10 @@ func (c *Coordinator) retryPendingPanelReply(ctx context.Context, pc domain.Pane
 				"reply_text":    pc.ReplyText,
 				"error_message": "source terminal closed before reconnect; reply preserved in call log",
 			})
+			c.notifyCallUpdated()
+			return false
 		}
-		return
+		return true
 	}
 	_ = c.ApplyCmd(ctx, "panel_call.update", "", "coordinator", map[string]any{
 		"call_id":       pc.ID,
@@ -964,6 +1342,8 @@ func (c *Coordinator) retryPendingPanelReply(ctx context.Context, pc domain.Pane
 		"reply_text":    pc.ReplyText,
 		"error_message": "",
 	})
+	c.notifyCallUpdated()
+	return false
 }
 
 func (c *Coordinator) capturePanelCallOutput(ctx context.Context, pc domain.PanelCall, target transport.HostTarget) string {
@@ -976,13 +1356,312 @@ func (c *Coordinator) capturePanelCallOutput(ctx context.Context, pc domain.Pane
 			return trimPanelExcerpt(string(resp.Stdout), maxPanelExcerptChars)
 		}
 	}
-	readRes, err := c.Transport.ReadTerminal(ctx, target, pc.TargetTerminal, defaultReadLines)
+	readRes, err := c.Transport.ReadTerminal(ctx, target, pc.TargetTerminal, callExtractReadLines)
 	if err != nil {
 		return fmt.Sprintf("(completed; unable to read output: %v)", err)
 	}
-	trimmed := trimPanelExcerpt(readRes.Text, maxPanelExcerptChars)
-	if trimmed == "" {
+	extracted := ExtractPanelCallAnswer(readRes.Text, pc.ID, pc.Prompt, maxPanelExcerptChars)
+	if extracted == "" {
 		return "(completed with empty screen output)"
 	}
-	return trimmed
+	return extracted
+}
+
+func classifyCallAction(pc domain.PanelCall) (ended bool, shouldWait bool, action string) {
+	switch pc.Status {
+	case domain.PanelCallReplied, domain.PanelCallPendingReply:
+		return true, false, "consume_result"
+	case domain.PanelCallBlocked:
+		return true, false, "escalate_blocked"
+	case domain.PanelCallFailed, domain.PanelCallCanceled:
+		return true, false, "handle_error"
+	default:
+		return false, true, "wait"
+	}
+}
+
+// GetPanelCallStatus performs an immediate single-call reconcile (on the active Leader) and returns
+// a structured decision view with live OSC 7501 state and optional recent terminal tail.
+func (c *Coordinator) GetPanelCallStatus(ctx context.Context, callID string, includeTail bool) (PanelCallStatusView, error) {
+	pc, err := c.Store.GetPanelCall(ctx, strings.TrimSpace(callID))
+	if err != nil {
+		return PanelCallStatusView{}, err
+	}
+	if c.Applier.IsLeader() && !c.Applier.IsWitness() && (pc.Status == domain.PanelCallWaiting || pc.Status == domain.PanelCallBlocked || pc.Status == domain.PanelCallPendingReply) {
+		_ = c.reconcileOnePanelCall(ctx, pc, false)
+		if fresh, fErr := c.Store.GetPanelCall(ctx, pc.ID); fErr == nil {
+			pc = fresh
+		}
+	}
+
+	ended, shouldWait, action := classifyCallAction(pc)
+	elapsed := int64(time.Since(pc.CreatedAt).Seconds())
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	view := PanelCallStatusView{
+		Call:              pc,
+		ElapsedSec:        elapsed,
+		Ended:             ended,
+		ShouldWait:        shouldWait,
+		RecommendedAction: action,
+	}
+
+	targetHost, hErr := c.Store.GetHost(ctx, pc.TargetHostID)
+	if hErr != nil {
+		view.TargetLive = &PanelCallTargetLive{
+			HostID:   pc.TargetHostID,
+			Terminal: pc.TargetTerminal,
+			Error:    hErr.Error(),
+		}
+		return view, nil
+	}
+	live := &PanelCallTargetLive{
+		HostID:   targetHost.ID,
+		HostName: targetHost.Name,
+		Terminal: pc.TargetTerminal,
+	}
+	target := transport.TargetFromHost(targetHost)
+	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	ti, gErr := c.Transport.GetTerminal(pCtx, target, pc.TargetTerminal)
+	if gErr != nil {
+		live.Error = gErr.Error()
+	} else {
+		live.State = ti.State
+		live.Turn = ti.Turn
+		if ti.Status != nil {
+			live.OSCState = ti.Status.State
+			live.OSCMessage = ti.Status.Msg
+		}
+		if includeTail && ti.State == "live" {
+			if readRes, rErr := c.Transport.ReadTerminal(pCtx, target, pc.TargetTerminal, 25); rErr == nil {
+				live.RecentTail = trimPanelExcerpt(readRes.Text, 1200)
+			}
+		}
+	}
+	view.TargetLive = live
+	return view, nil
+}
+
+// WaitPanelCalls waits across one or more calls (or all active children matching source_host_id/source_terminal
+// inside Raft's panel_calls table) by fanning out single-terminal WaitTerminal calls across targets.
+// Timeouts return a healthy check-in envelope (`ended=false, check_in=true, should_wait=true`).
+func (c *Coordinator) WaitPanelCalls(ctx context.Context, req WaitPanelCallsRequest) (WaitPanelCallsResponse, error) {
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	} else if timeoutSec > 600 {
+		timeoutSec = 600
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.ChildrenMode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(req.Mode))
+	}
+	if mode != "any" && mode != "all" {
+		mode = "all"
+	}
+
+	var calls []domain.PanelCall
+	if len(req.CallIDs) > 0 {
+		for _, id := range req.CallIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			pc, err := c.Store.GetPanelCall(ctx, id)
+			if err != nil {
+				return WaitPanelCallsResponse{}, err
+			}
+			calls = append(calls, pc)
+		}
+	} else if strings.TrimSpace(req.ChildrenMode) != "" {
+		srcTerm := strings.TrimSpace(req.SourceTerminal)
+		srcHostID := strings.TrimSpace(req.SourceHostID)
+		if srcHostID != "" {
+			if sh, err := c.resolveHost(ctx, srcHostID); err == nil {
+				srcHostID = sh.ID
+			}
+		}
+		allActive, err := c.Store.ListPanelCalls(ctx, 200, domain.PanelCallWaiting, domain.PanelCallBlocked)
+		if err != nil {
+			return WaitPanelCallsResponse{}, err
+		}
+		for _, pc := range allActive {
+			if srcTerm != "" && pc.SourceTerminal != srcTerm {
+				continue
+			}
+			if srcHostID != "" && pc.SourceHostID != "" && pc.SourceHostID != srcHostID {
+				continue
+			}
+			calls = append(calls, pc)
+		}
+	} else {
+		return WaitPanelCallsResponse{}, errors.New("call_ids or children_mode (any|all) is required")
+	}
+
+	if len(calls) == 0 {
+		return WaitPanelCallsResponse{
+			Ended:             true,
+			Reason:            "no_calls",
+			ShouldWait:        false,
+			RecommendedAction: "consume_result",
+			Calls:             []PanelCallStatusView{},
+		}, nil
+	}
+
+	evalViews := func(includeTail bool) (views []PanelCallStatusView, satisfied bool, reason string, action string) {
+		views = make([]PanelCallStatusView, 0, len(calls))
+		doneCount := 0
+		anyBlocked := false
+		anyFailed := false
+		for _, orig := range calls {
+			v, err := c.GetPanelCallStatus(ctx, orig.ID, includeTail)
+			if err != nil {
+				continue
+			}
+			views = append(views, v)
+			switch v.Call.Status {
+			case domain.PanelCallBlocked:
+				anyBlocked = true
+			case domain.PanelCallFailed, domain.PanelCallCanceled:
+				anyFailed = true
+			case domain.PanelCallReplied, domain.PanelCallPendingReply:
+				doneCount++
+			}
+		}
+		if anyBlocked {
+			return views, true, "blocked", "escalate_blocked"
+		}
+		if mode == "any" && (doneCount > 0 || anyFailed) {
+			if anyFailed && doneCount == 0 {
+				return views, true, "failed", "handle_error"
+			}
+			return views, true, "completed", "consume_result"
+		}
+		if mode == "all" && anyFailed {
+			return views, true, "failed", "handle_error"
+		}
+		if mode == "all" && doneCount == len(views) {
+			return views, true, "completed", "consume_result"
+		}
+		return views, false, "timeout", "wait"
+	}
+
+	// Fast check before starting fan-out WaitTerminal goroutines.
+	if views, satisfied, reason, action := evalViews(false); satisfied {
+		return WaitPanelCallsResponse{
+			Ended:             true,
+			CheckIn:           false,
+			Reason:            reason,
+			ShouldWait:        false,
+			RecommendedAction: action,
+			Calls:             views,
+		}, nil
+	}
+
+	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
+	waitCtx, cancelWait := context.WithDeadline(ctx, deadline)
+	defer cancelWait()
+
+	eventCh := make(chan struct{}, len(calls)+4)
+	signalEvent := func() {
+		select {
+		case eventCh <- struct{}{}:
+		default:
+		}
+	}
+
+	var wg sync.WaitGroup
+	for _, orig := range calls {
+		pc := orig
+		if pc.Status != domain.PanelCallWaiting {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			targetHost, err := c.Store.GetHost(waitCtx, pc.TargetHostID)
+			if err != nil {
+				signalEvent()
+				return
+			}
+			var afterTurn *uint64
+			if pc.SentTurn > 0 {
+				t := pc.SentTurn
+				afterTurn = &t
+			}
+			rem := int(time.Until(deadline).Seconds())
+			if rem <= 0 {
+				rem = 1
+			}
+			_, _ = c.Transport.WaitTerminal(waitCtx, transport.TargetFromHost(targetHost), transport.WaitTerminalReq{
+				Terminal:   pc.TargetTerminal,
+				TimeoutSec: rem,
+				AfterTurn:  afterTurn,
+			})
+			signalEvent()
+		}()
+	}
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		wakeCh := c.callWakeChannel()
+		select {
+		case <-wakeCh:
+		case <-eventCh:
+		case <-ticker.C:
+		case <-timer.C:
+			cancelWait()
+			wg.Wait()
+			views, satisfied, reason, action := evalViews(true)
+			if satisfied {
+				return WaitPanelCallsResponse{
+					Ended:             true,
+					CheckIn:           false,
+					Reason:            reason,
+					ShouldWait:        false,
+					RecommendedAction: action,
+					Calls:             views,
+				}, nil
+			}
+			return WaitPanelCallsResponse{
+				Ended:             false,
+				CheckIn:           true,
+				Reason:            "timeout",
+				ShouldWait:        true,
+				RecommendedAction: "wait",
+				Calls:             views,
+			}, nil
+		case <-ctx.Done():
+			cancelWait()
+			wg.Wait()
+			views, _, _, _ := evalViews(true)
+			return WaitPanelCallsResponse{
+				Ended:             false,
+				CheckIn:           true,
+				Reason:            "timeout",
+				ShouldWait:        true,
+				RecommendedAction: "wait",
+				Calls:             views,
+			}, nil
+		}
+
+		if views, satisfied, reason, action := evalViews(false); satisfied {
+			cancelWait()
+			wg.Wait()
+			return WaitPanelCallsResponse{
+				Ended:             true,
+				CheckIn:           false,
+				Reason:            reason,
+				ShouldWait:        false,
+				RecommendedAction: action,
+				Calls:             views,
+			}, nil
+		}
+	}
 }

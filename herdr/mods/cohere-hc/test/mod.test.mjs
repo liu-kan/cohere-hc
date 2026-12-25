@@ -1275,3 +1275,82 @@ test("resolveDockControlMode, shouldShowClosePanelButton, and Dock/Undock orches
   assert.equal(u3.method, "overlay_hide");
   assert.deepEqual(undockCmds3, [{ cmd: "layout.hide", args: { id: "cohere-hc" } }]);
 });
+
+test("refreshOpenPreviews tracks turn/osc_state changes and insertCallReplyToSource sends idle-gated cohere-reply envelope", async () => {
+  const calls = [];
+  let panelsData = [
+    { host_id: "h1", host_name: "gpu.pve", address: "t34", state: "live", osc_state: "working", turn: 10 },
+  ];
+  let readText = "working line";
+
+  const ctrl = createModController({
+    checking: () => false,
+    exec: async (_bin, args) => {
+      if (args[1] === "snapshot") {
+        return { code: 0, stdout: JSON.stringify(SAMPLE_SNAPSHOT), stderr: "" };
+      }
+      if (args[1] === "panels") {
+        return { code: 0, stdout: JSON.stringify({ panels: panelsData, panel_calls: [] }), stderr: "" };
+      }
+      if (args[1] === "action") {
+        const ai = args.indexOf("--action");
+        const pi = args.indexOf("--payload");
+        const action = args[ai + 1];
+        const payload = JSON.parse(args[pi + 1]);
+        calls.push({ action, payload });
+        if (action === "panel.read") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                text: readText,
+                osc_state: panelsData[0].osc_state,
+                turn: panelsData[0].turn,
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true, result: { ok: true } }), stderr: "" };
+      }
+      throw new Error(`unexpected exec: ${args.join(" ")}`);
+    },
+  });
+
+  await ctrl.refresh();
+  await ctrl.readPanel("h1", "t34", 60);
+  assert.equal(ctrl.getViewModel().panelPreviews["h1:t34"].turn, 10);
+
+  // Unchanged turn/osc_state -> no redundant read.
+  const r0 = await ctrl.refreshOpenPreviews(new Set(["h1:t34"]));
+  assert.deepEqual(r0, []);
+
+  // Turn advances and status becomes done -> automatically refreshes open preview.
+  panelsData = [{ host_id: "h1", host_name: "gpu.pve", address: "t34", state: "live", osc_state: "done", turn: 11 }];
+  readText = "GPU 2 and GPU 3 free";
+  await ctrl.refreshPanels("", false);
+  const r1 = await ctrl.refreshOpenPreviews(new Set(["h1:t34"]));
+  assert.deepEqual(r1, ["h1:t34"]);
+  assert.equal(ctrl.getViewModel().panelPreviews["h1:t34"].text, "GPU 2 and GPU 3 free");
+
+  // insertCallReplyToSource sends a read-only <cohere-reply> envelope strictly with if:"idle".
+  ctrl.setSourcePanel({ host_id: "core-a", host_name: "desktop-a", address: "t23", name: "lead" });
+  const ins = await ctrl.insertCallReplyToSource({
+    id: "pcall_xyz",
+    target_host_id: "core-b",
+    target_terminal: "t34",
+    status: "replied",
+    prompt: "Check free GPUs",
+    reply_text: "2 GPUs free (GPU 2, GPU 3)",
+  });
+  assert.equal(ins.ok, true);
+  const sendCall = calls.find((c) => c.action === "panel.send");
+  assert.ok(sendCall);
+  assert.equal(sendCall.payload.host_id, "core-a");
+  assert.equal(sendCall.payload.terminal, "t23");
+  assert.equal(sendCall.payload.if, "idle");
+  assert.match(sendCall.payload.text, /<cohere-reply>/);
+  assert.match(sendCall.payload.text, /2 GPUs free \(GPU 2, GPU 3\)/);
+  assert.match(sendCall.payload.text, /do not re-execute/i);
+});

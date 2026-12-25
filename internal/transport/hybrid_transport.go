@@ -124,6 +124,14 @@ func (h *HybridTransport) SendTerminal(ctx context.Context, target HostTarget, r
 	return tr.SendTerminal(ctx, target, req)
 }
 
+func (h *HybridTransport) WaitTerminal(ctx context.Context, target HostTarget, req WaitTerminalReq) (WaitTerminalResult, error) {
+	tr, err := h.pick(target)
+	if err != nil {
+		return WaitTerminalResult{}, err
+	}
+	return tr.WaitTerminal(ctx, target, req)
+}
+
 func (h *HybridTransport) LabelTerminal(ctx context.Context, target HostTarget, addr string, labels map[string]string) error {
 	tr, err := h.pick(target)
 	if err != nil {

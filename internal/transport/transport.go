@@ -183,6 +183,24 @@ type SendTerminalResult struct {
 	Turn    uint64 `json:"turn"`
 }
 
+// WaitTerminalReq waits for a single terminal (never coupling to hc's multi-agent children API).
+type WaitTerminalReq struct {
+	Terminal   string  `json:"terminal"`
+	TimeoutSec int     `json:"timeout_sec,omitempty"`
+	AfterTurn  *uint64 `json:"after_turn,omitempty"`
+}
+
+// WaitTerminalResult mirrors single-terminal wait semantics (timeout is a healthy check-in: ended=false).
+type WaitTerminalResult struct {
+	Terminal string `json:"terminal"`
+	Ended    bool   `json:"ended"`
+	Reason   string `json:"reason"` // "status" | "exit" | "timeout" | "not_started"
+	Status   string `json:"status,omitempty"`
+	Turn     uint64 `json:"turn"`
+	ExitCode *int   `json:"exit_code,omitempty"`
+	Signal   *int   `json:"signal,omitempty"`
+}
+
 // TerminalEvent is emitted by hc events subscription.
 type TerminalEvent struct {
 	Seq      uint64            `json:"seq"`
@@ -242,6 +260,7 @@ type NodeTransport interface {
 	GetTerminal(ctx context.Context, target HostTarget, addr string) (TerminalInfo, error)
 	ReadTerminal(ctx context.Context, target HostTarget, addr string, lines int) (ReadTerminalResult, error)
 	SendTerminal(ctx context.Context, target HostTarget, req SendTerminalReq) (SendTerminalResult, error)
+	WaitTerminal(ctx context.Context, target HostTarget, req WaitTerminalReq) (WaitTerminalResult, error)
 	LabelTerminal(ctx context.Context, target HostTarget, addr string, labels map[string]string) error
 	SubscribeEvents(ctx context.Context, labelFilter map[string]string) (<-chan TerminalEvent, error)
 	InterruptTerminal(ctx context.Context, target HostTarget, addr string) error

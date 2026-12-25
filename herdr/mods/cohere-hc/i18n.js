@@ -182,6 +182,14 @@ export const MESSAGES = {
     call_blocked_prefix: "阻塞: {msg}",
     call_reply_prefix: "回传: {text}",
     btn_jump_target: "跳转目标",
+    btn_copy_reply: "复制回答",
+    btn_insert_source: "插入源面板",
+    call_reply_full_label: "完整回答",
+    call_prompt_full_label: "任务指令",
+    call_click_expand: "轻点展开完整回答",
+    notice_reply_copied: "已复制回答到剪贴板",
+    notice_no_reply_text: "该调用暂无可插入的回答",
+    notice_no_source_for_insert: "请先在上方选定源面板（或取当前聚焦为源）",
 
     // Hosts & Host Detail
     host_online_rtt: "在线 · {rtt} ms · {transport}",
@@ -437,6 +445,14 @@ export const MESSAGES = {
     call_blocked_prefix: "Blocked: {msg}",
     call_reply_prefix: "Reply: {text}",
     btn_jump_target: "Jump to Target",
+    btn_copy_reply: "Copy Reply",
+    btn_insert_source: "Insert to Source",
+    call_reply_full_label: "Full Reply",
+    call_prompt_full_label: "Prompt",
+    call_click_expand: "Click to expand full reply",
+    notice_reply_copied: "Copied reply to clipboard",
+    notice_no_reply_text: "No reply text available for this call",
+    notice_no_source_for_insert: "Select a source panel first (or click Use Focused as Source)",
 
     // Hosts & Host Detail
     host_online_rtt: "Online · {rtt} ms · {transport}",

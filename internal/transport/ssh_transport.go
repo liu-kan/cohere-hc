@@ -225,6 +225,29 @@ func (s *SSHDirectTransport) callRPC(ctx context.Context, target HostTarget, met
 	return nil
 }
 
+func shellQuoteArg(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func (s *SSHDirectTransport) runRemoteHC(ctx context.Context, target HostTarget, subArgs ...string) ([]byte, error) {
+	quoted := make([]string, len(subArgs))
+	for i, a := range subArgs {
+		quoted[i] = shellQuoteArg(a)
+	}
+	args, err := s.remoteCommand(target, quoted...)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, s.sshBin(), args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ssh hc %s on %s failed: %w (stderr=%s)", strings.Join(subArgs[:1], " "), target.SSHTarget, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
 func (s *SSHDirectTransport) ProbeHost(ctx context.Context, target HostTarget) (HostIdentity, error) {
 	var res struct {
 		Core struct {
@@ -287,7 +310,16 @@ func (s *SSHDirectTransport) RunTerminal(ctx context.Context, target HostTarget,
 		PID     *int              `json:"pid"`
 	}
 	if err := s.callRPC(ctx, target, "terminal.run", params, &res); err != nil {
-		return TerminalHandle{}, err
+		if !isRPCCompatError(err) {
+			return TerminalHandle{}, err
+		}
+		out, cliErr := s.runRemoteHC(ctx, target, buildCLIRunArgs(HostTarget{}, req)...)
+		if cliErr != nil {
+			return TerminalHandle{}, cliErr
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+			return TerminalHandle{}, fmt.Errorf("decode remote hc run --json: %w", err)
+		}
 	}
 	pid := 0
 	if res.PID != nil {
@@ -474,7 +506,16 @@ func (s *SSHDirectTransport) GetTerminal(ctx context.Context, target HostTarget,
 	if err := s.callRPC(ctx, target, "terminal.get", map[string]any{
 		"terminal": addr,
 	}, &res); err != nil {
-		return TerminalInfo{}, err
+		if !isRPCCompatError(err) {
+			return TerminalInfo{}, err
+		}
+		out, cliErr := s.runRemoteHC(ctx, target, "get", "--json", addr)
+		if cliErr != nil {
+			return TerminalInfo{}, cliErr
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+			return TerminalInfo{}, fmt.Errorf("decode remote hc get --json: %w", err)
+		}
 	}
 	return res, nil
 }
@@ -488,7 +529,14 @@ func (s *SSHDirectTransport) ReadTerminal(ctx context.Context, target HostTarget
 		"terminal": addr,
 		"lines":    lines,
 	}, &res); err != nil {
-		return ReadTerminalResult{}, err
+		if !isRPCCompatError(err) {
+			return ReadTerminalResult{}, err
+		}
+		out, cliErr := s.runRemoteHC(ctx, target, "read", "--lines", strconv.Itoa(lines), addr)
+		if cliErr != nil {
+			return ReadTerminalResult{}, cliErr
+		}
+		return ReadTerminalResult{Text: string(out), Complete: true, How: "cli"}, nil
 	}
 	return res, nil
 }
@@ -509,7 +557,90 @@ func (s *SSHDirectTransport) SendTerminal(ctx context.Context, target HostTarget
 	}
 	var res SendTerminalResult
 	if err := s.callRPC(ctx, target, "terminal.send", params, &res); err != nil {
-		return SendTerminalResult{}, err
+		if !isRPCCompatError(err) {
+			return SendTerminalResult{}, err
+		}
+		args := []string{"send", "--json"}
+		if req.IfStatus != "" {
+			args = append(args, "--if", req.IfStatus)
+		}
+		if req.Force {
+			args = append(args, "--force")
+		}
+		args = append(args, req.Terminal, req.Text)
+		out, cliErr := s.runRemoteHC(ctx, target, args...)
+		if cliErr != nil {
+			return SendTerminalResult{}, cliErr
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+			return SendTerminalResult{}, fmt.Errorf("decode remote hc send --json: %w", err)
+		}
+	}
+	return res, nil
+}
+
+func (s *SSHDirectTransport) WaitTerminal(ctx context.Context, target HostTarget, req WaitTerminalReq) (WaitTerminalResult, error) {
+	if strings.TrimSpace(req.Terminal) == "" {
+		return WaitTerminalResult{}, errors.New("WaitTerminal requires terminal address")
+	}
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+	if req.AfterTurn != nil {
+		if ti, gErr := s.GetTerminal(ctx, target, req.Terminal); gErr == nil {
+			if ti.State == "finished" {
+				return WaitTerminalResult{Terminal: req.Terminal, Ended: true, Reason: "exit", Turn: ti.Turn, ExitCode: ti.ExitCode}, nil
+			}
+			if ti.Status != nil && (ti.Status.State == "blocked" || ti.Status.State == "error" || (ti.Status.State != "working" && ti.Turn > *req.AfterTurn)) {
+				return WaitTerminalResult{Terminal: req.Terminal, Ended: true, Reason: "status", Status: ti.Status.State, Turn: ti.Turn}, nil
+			}
+		}
+	}
+	var res WaitTerminalResult
+	err := s.callRPC(ctx, target, "terminal.wait", map[string]any{
+		"terminal": req.Terminal,
+		"timeout":  timeoutSec,
+	}, &res)
+	if err != nil && isRPCCompatError(err) {
+		out, cliErr := s.runRemoteHC(ctx, target, "wait", "--json", "--timeout", strconv.Itoa(timeoutSec), req.Terminal)
+		if cliErr != nil {
+			return WaitTerminalResult{}, cliErr
+		}
+		if uErr := json.Unmarshal(bytes.TrimSpace(out), &res); uErr != nil {
+			return WaitTerminalResult{}, fmt.Errorf("decode remote hc wait --json: %w", uErr)
+		}
+		err = nil
+	}
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return WaitTerminalResult{Terminal: req.Terminal, Ended: false, Reason: "timeout"}, nil
+		}
+		return WaitTerminalResult{}, err
+	}
+	if res.Terminal == "" {
+		res.Terminal = req.Terminal
+	}
+	if req.AfterTurn != nil && res.Ended && res.Reason == "status" && res.Status != "blocked" && res.Status != "error" && res.Turn <= *req.AfterTurn {
+		deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return WaitTerminalResult{Terminal: req.Terminal, Ended: false, Reason: "timeout", Status: res.Status, Turn: res.Turn}, nil
+			case <-time.After(350 * time.Millisecond):
+			}
+			ti, gErr := s.GetTerminal(ctx, target, req.Terminal)
+			if gErr != nil {
+				continue
+			}
+			if ti.State == "finished" {
+				return WaitTerminalResult{Terminal: req.Terminal, Ended: true, Reason: "exit", Turn: ti.Turn, ExitCode: ti.ExitCode}, nil
+			}
+			if ti.Status != nil && (ti.Status.State == "blocked" || ti.Status.State == "error" || (ti.Status.State != "working" && ti.Turn > *req.AfterTurn)) {
+				return WaitTerminalResult{Terminal: req.Terminal, Ended: true, Reason: "status", Status: ti.Status.State, Turn: ti.Turn}, nil
+			}
+		}
+		return WaitTerminalResult{Terminal: req.Terminal, Ended: false, Reason: "timeout", Status: res.Status, Turn: res.Turn}, nil
 	}
 	return res, nil
 }

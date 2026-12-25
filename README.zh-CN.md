@@ -193,11 +193,13 @@ cohere-hc panel rename --host "$CORE_B" --terminal t1 --name "gpu-benchmark"
 cohere-hc panel send --host "$CORE_B" --terminal t1 --if idle --text "Check GPU memory"
 cohere-hc panel handoff --from-host "$CORE_A" --from t1 --to-host "$CORE_B" --to t1 --note "Profile this bottleneck"
 
-# 调用另一面板并在完成后通过 Raft 持久化机制自动回传至源面板
+# 调用另一面板（默认 Pull 模式 --auto-reply=false，不污染源面板 stdin 上下文）
 # （--from-host 与 --from 会自动从 $COHERE_HOST_ID / 本机 hc 及 $HC_TERMINAL_ID 探测）
 cohere-hc panel call --to-host "$CORE_B" --to t1 \
-  --auto-reply=true --prompt "Run benchmark suite and summarize p99 latency"
-cohere-hc panel wait <call_id> --timeout 180s
+  --result-file auto --wait --timeout 60s --prompt "Run benchmark suite and summarize p99 latency"
+cohere-hc panel status <call_id>
+cohere-hc panel wait --children any --timeout 60s
+cohere-hc panel reply <call_id> --text "Summary ready"
 cohere-hc panel calls
 ```
 
@@ -227,11 +229,11 @@ cohere-hc coord write-agent-config --actor agent-gpu --dest ~/.config/cohere-hc/
 
 **2×2 本机 / 跨节点 × Panel / NoPanel 速查**：
 - **省略 `--host` / `--to-host`（或传 `self`）**：自动经本机 `hc` / `$COHERE_HOST_ID` 路由到当前 Agent 所在节点；传入**主机名**（如 `gpu.pve`）、**`core.id` 前缀**（≥ 6 位）或完整 `core.id` 可路由到其他节点。
-- **Panel 模式**（交互式终端，可选 `--space <id>`）：`cohere-hc panel spawn` 或 `cohere-hc panel call --to <addr> --auto-reply=true`。
+- **Panel 模式**（交互式终端，可选 `--space <id>`）：`cohere-hc panel spawn` 或 `cohere-hc panel call --to <addr> --result-file auto --wait`。
 - **NoPanel 模式**（无界面后台或一次性 RPC，即使在 `hc` 外部 `$HC_TERMINAL_ID` 为空也同样可用）：
   ```bash
-  # 无界面子 Agent，完成后自动清理并同步打印 JSON 结果（--wait 默认 --auto-reply=false）
-  cohere-hc panel call --to-host gpu.pve --no-panel --auto-clean --wait --spawn-argv '["claude"]' --prompt "Summarize failing tests"
+  # 无界面子 Agent，完成后自动清理并按有界 Check-in 等待返回 JSON（默认 --auto-reply=false）
+  cohere-hc panel call --to-host gpu.pve --no-panel --auto-clean --result-file auto --wait --prompt "Summarize failing tests" -- claude
 
   # 在本机或任意远端节点执行无界面一次性命令（含免开 sshd 的 reverse_hc 笔记本）
   cohere-hc panel exec --host gpu.pve --raw -- pytest -q tests/smoke.py

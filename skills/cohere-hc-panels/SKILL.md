@@ -11,8 +11,8 @@ Use `cohere-hc` + `hc` to orchestrate helper agents and headless commands across
 
 | Scope | **Panel** (interactive terminal; optional window pane) | **NoPanel** (headless background / one-shot RPC) |
 | :--- | :--- | :--- |
-| **In-Node** (omit `--host`/`--to-host` or pass `self`) | `cohere-hc panel spawn --space <id> ...` or `panel call --to <addr> --auto-reply=true` (or `hc run --bg` when no coordinator runs) | `cohere-hc panel call --no-panel --auto-clean --wait --spawn-argv '["claude"]' --prompt "..."` or `cohere-hc panel exec [--raw] -- <argv...>` |
-| **Cross-Node** (pass `--host <name\|core.id>`) | `cohere-hc panel spawn --host "$HOST" ...` or `panel call --to-host "$HOST" --to <addr> --auto-reply=true` | `cohere-hc panel call --to-host "$HOST" --no-panel --auto-clean --wait --spawn-argv '["claude"]' --prompt "..."` or `cohere-hc panel exec --host "$HOST" [--raw] -- <argv...>` |
+| **In-Node** (omit `--host`/`--to-host` or pass `self`) | `cohere-hc panel spawn --space <id> ...` or `panel call --to <addr> --result-file auto --wait` | `cohere-hc panel call --no-panel --auto-clean --result-file auto --wait --prompt "..." -- claude` or `cohere-hc panel exec [--raw] -- <argv...>` |
+| **Cross-Node** (pass `--host <name\|core.id>`) | `cohere-hc panel spawn --host "$HOST" ...` or `panel call --to-host "$HOST" --to <addr> --result-file auto --wait` | `cohere-hc panel call --to-host "$HOST" --no-panel --auto-clean --result-file auto --wait --prompt "..." -- claude` or `cohere-hc panel exec --host "$HOST" [--raw] -- <argv...>` |
 
 Also use:
 - **`herdr-app do ...`** only when asked to change what the human sees in the desktop window (read `herdr-app --skill`).
@@ -68,28 +68,28 @@ Every spawned panel receives `COHERE_HOST_ID`, `COHERE_HOST_NAME`, and label `co
 
 ## 4. NoPanel Mode: Headless Sub-Agents & One-Shot `panel exec`
 
-Use **NoPanel** mode when you want zero UI clutter, when you are calling from outside `hc` (`$HC_TERMINAL_ID` is empty), or when you want a synchronous RPC return value:
+Use **NoPanel** mode when you want zero UI clutter, when you are calling from outside `hc` (`$HC_TERMINAL_ID` is empty), or when you want a deterministic tool-stdout return value (`--auto-reply=false` is the default so replies never pollute your terminal stdin):
 
 ```sh
-# A. Headless background sub-agent with automatic cleanup after reply capture (synchronous --wait)
-#    (--wait defaults --auto-reply=false so it returns final JSON to stdout cleanly for Panel & NoPanel callers)
+# A. Headless background sub-agent with automatic cleanup and auto result file (bounded --wait check-in)
 cohere-hc panel call \
   --to-host gpu.pve \
   --no-panel \
   --auto-clean \
+  --result-file auto \
   --wait \
-  --timeout 180s \
-  --spawn-argv '["claude"]' \
+  --timeout 120s \
   --name temp-check \
   --cwd /srv/repo \
-  --prompt "Check test failures in internal/api and summarize. Do not spawn more agents."
+  --prompt "Check test failures in internal/api and summarize. Do not spawn more agents." \
+  -- claude
 
 # B. Headless one-shot command on this node or any remote node (including zero-sshd reverse_hc laptops)
 cohere-hc panel exec --host gpu.pve --cwd /srv/repo --raw -- pytest -q tests/smoke.py
 cohere-hc panel exec --host self --timeout 60s -- uname -a
 ```
 
-`--no-panel` sets label `cohere.nopanel=1` and never attaches `herdr.space` / `herdr.tab`. `--auto-clean` is allowed **only** on newly spawned temporary panels (`--spawn-argv`) and terminates the terminal after capturing the reply (or `--result-file`).
+`--no-panel` sets label `cohere.nopanel=1` and never attaches `herdr.space` / `herdr.tab`. `--auto-clean` is allowed **only** on newly spawned temporary panels (`--spawn-argv` or trailing `-- <argv...>`) and terminates the terminal (and cleans up auto temp result files) after capturing the reply. `--result-file auto` allocates `/tmp/cohere-hc-result-<call_id>.md` on the target host and injects `$COHERE_CALL_ID`.
 
 ## 5. Query Status, Read Output, Message & Hand Off Context
 
@@ -112,34 +112,48 @@ cohere-hc panel handoff \
   --lines 60
 ```
 
-## 6. Async `panel call` with Raft-Backed Auto-Reply (Panel Callers)
+## 6. Pull-First Sub-Agent State Machine (`panel status` / `wait` / `reply`)
 
-When you are running inside an `hc` panel (`$HC_TERMINAL_ID` is set) and want to keep working while a sub-agent runs:
+`cohere-hc` manages parent-child tracking and `--children any|all` fan-out inside Raft (completely decoupled from `hc`'s internal multi-agent features; every spawned terminal uses `--no-parent` and `--no-notify`).
+
+### Parent Agent: Dispatch, Check Status & Decide Whether to Wait
 
 ```sh
-# Existing panel (async auto-reply back into your terminal)
-cohere-hc panel call \
-  --to-host gpu.pve \
-  --to "$TARGET_ADDR" \
-  --auto-reply=true \
-  --result-file /srv/exp/summary.md \
-  --prompt "Run suite B, write findings to /srv/exp/summary.md, and stop when done."
+# 1. Dispatch one or more sub-agents asynchronously (default --auto-reply=false keeps your stdin clean)
+cohere-hc panel call --to-host gpu.pve --no-panel --result-file auto \
+  --name reviewer-b --cwd /srv/repo \
+  --prompt "Review internal/api/panels.go for race conditions. Read-only; no sub-agents." \
+  -- claude
 
-# Fresh sub-agent (async auto-reply back into your terminal)
-cohere-hc panel call \
-  --to-host gpu.pve \
-  --spawn-argv '["claude"]' \
-  --name reviewer-b \
-  --cwd /srv/repo \
-  --auto-reply=true \
-  --prompt "Review internal/api/panels.go for race conditions. Read-only; no sub-agents."
+# 2. Check live status & recent tail for one call at any time
+cohere-hc panel status "$CALL_ID"
 
-# Wait synchronously without shell sleep loops, or list all calls
-cohere-hc panel wait "$CALL_ID" --timeout 180s
+# 3. Wait cleanly without shell sleep loops (single call, explicit list, or all active children)
+cohere-hc panel wait "$CALL_ID" --timeout 60s
+cohere-hc panel wait --children any --timeout 60s
+cohere-hc panel wait --children all --timeout 120s
 cohere-hc panel calls
 ```
 
-When the target finishes (`done`, `idle` on a newer turn, or clean exit `0`), the Raft Leader captures `--result-file` (if set) or the terminal output and injects `[cohere-call id=<id> from=<host>/<term>]\n<summary>` back into your panel—queuing as `pending_reply` automatically if your host temporarily sleeps.
+Always branch on `should_wait` and `recommended_action` in the JSON response:
+- **`"wait"`** (`ended: false`, `check_in: true`, exit `0`): sub-agent is healthy and still running—inspect `target_live.recent_tail`, then call `panel wait` again or do parallel local work.
+- **`"consume_result"`** (`ended: true`): read `call.reply_text` and proceed (send a follow-up with `panel call --to <addr>`, or clean up with `panel kill`).
+- **`"escalate_blocked"`** (`ended: true`): stop waiting, read the blocker via `panel read`, and ask your human operator.
+- **`"handle_error"`** (`ended: true`): inspect `call.error_message` and retry/reassign/abort.
+
+### Child Sub-Agent: Side-Channel Reporting (Works Across NAT & Isolated Networks)
+
+Even when a child cannot reach the parent directly over SSH or `hc machine`, it reports back through the coordinator via HTTP POST (`$COHERE_CALL_ID` is injected automatically on spawn):
+
+```sh
+cohere-hc panel reply --text "Found 1 race in Foo; fixed and verified."
+cohere-hc panel reply --file /tmp/cohere-hc-result-"$COHERE_CALL_ID".md
+cohere-hc panel reply --blocked "Waiting for approval to modify production config"
+```
+
+### Optional Cross-Turn Wakeup (`--auto-reply=true`)
+
+Only pass `--auto-reply=true` when you intentionally want the Raft Leader to push a completed result back into your terminal stdin after you finish your current turn. Auto-replies strictly wait until the source panel is `idle`/`done`, deliver in per-source FIFO order, queue safely as `pending_reply` if the source host sleeps, and wrap output in a read-only `<cohere-reply>` envelope so it is never mistaken for a new user instruction.
 
 ## 7. Safety Rules & Guardrails (Strictly Enforced)
 

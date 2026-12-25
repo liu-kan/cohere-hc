@@ -38,7 +38,27 @@ type Coordinator struct {
 	lastSSHProbeAt time.Time
 	lastHBWakeAt   time.Time
 	wakeCh         chan struct{}
+	callWakeMu     sync.Mutex
+	callWakeCh     chan struct{}
 	mu             sync.Mutex
+}
+
+func (c *Coordinator) callWakeChannel() <-chan struct{} {
+	c.callWakeMu.Lock()
+	defer c.callWakeMu.Unlock()
+	if c.callWakeCh == nil {
+		c.callWakeCh = make(chan struct{})
+	}
+	return c.callWakeCh
+}
+
+func (c *Coordinator) notifyCallUpdated() {
+	c.callWakeMu.Lock()
+	if c.callWakeCh != nil {
+		close(c.callWakeCh)
+	}
+	c.callWakeCh = make(chan struct{})
+	c.callWakeMu.Unlock()
 }
 
 // GetLocalCoreID returns the thread-safe local herdr-core ID for this coordinator node.

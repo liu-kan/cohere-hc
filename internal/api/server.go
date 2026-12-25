@@ -41,6 +41,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/events", s.withAuth(s.handleEvents))
 	mux.HandleFunc("/v1/panels", s.withAuth(s.handlePanels))
 	mux.HandleFunc("/v1/panel-calls", s.withAuth(s.handlePanelCalls))
+	mux.HandleFunc("/v1/panel-calls/status", s.withAuth(s.handlePanelCallStatus))
+	mux.HandleFunc("/v1/panel-calls/wait", s.withAuth(s.handlePanelCallsWait))
 	mux.HandleFunc("/v1/commands", s.withAuth(s.handleCommand))
 	mux.HandleFunc("/v1/cluster/status", s.withAuth(s.handleClusterStatus))
 	mux.HandleFunc("/v1/cluster/join", s.withAuth(s.handleClusterJoin))
@@ -795,6 +797,65 @@ func (s *Server) handlePanelCalls(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, calls)
 }
 
+func (s *Server) handlePanelCallStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
+		return
+	}
+	if !s.Coord.Applier.IsLeader() {
+		st := s.Coord.Applier.Status()
+		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
+			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			return
+		}
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id query parameter is required"})
+		return
+	}
+	includeTail := r.URL.Query().Get("tail") != "false"
+	view, err := s.Coord.GetPanelCallStatus(r.Context(), id, includeTail)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handlePanelCallsWait(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	if !s.Coord.Applier.IsLeader() {
+		st := s.Coord.Applier.Status()
+		if st.LeaderHTTPURL != "" && r.Header.Get("X-Cohere-Forwarded") == "" {
+			s.proxyToLeader(w, r, st.LeaderHTTPURL)
+			return
+		}
+	}
+	var req WaitPanelCallsRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	res, err := s.Coord.WaitPanelCalls(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // CommandRequest is the single idempotent mutation envelope.
 type CommandRequest struct {
 	CommandID string          `json:"command_id"`
@@ -823,6 +884,7 @@ var agentAllowedActions = map[string]bool{
 	"panel.send":        true,
 	"panel.handoff":     true,
 	"panel.call":        true,
+	"panel.reply":       true,
 	"panel.call_cancel": true,
 	"panel.interrupt":   true,
 	"panel.kill":        true,
@@ -1597,6 +1659,25 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b, _ := json.Marshal(call)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
+	case "panel.reply":
+		var p ReplyPanelCallRequest
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid panel.reply payload: " + err.Error()})
+			return
+		}
+		updated, err := s.Coord.ReplyPanelCall(ctx, req.CommandID, auth.Actor, p)
+		if err != nil {
+			status := http.StatusBadGateway
+			if errors.Is(err, store.ErrNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(updated)
 		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
 		return
 
