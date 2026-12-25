@@ -234,18 +234,15 @@ export function findCohereSidebarInfo(layoutTree) {
 
 /**
  * Determines which dock control button should be shown in the `Cohere HC` header:
- * - Split pane (`props.pane`): `null`
- * - `Cohere HC` layout (docked sidebar or overlay): `null`
- * - Other layouts, docked left sidebar itself: `"undock"`
+ * - Docked sidebar / split pane (`!props.overlay`): `null`
+ * - `Cohere HC` layout (overlay): `null`
  * - Other layouts, overlay when left sidebar is absent or hidden: `"dock"`
  * - Other layouts, overlay when left sidebar is already visible: `"undock"`
  */
 export function resolveDockControlMode(activeLayoutName, layoutTree = null, modProps = null) {
-  if (modProps?.pane) return null;
+  if (!modProps?.overlay) return null;
   const effectiveName = resolveEffectiveLayoutName(activeLayoutName, layoutTree);
   if (isCohereHCLayout(effectiveName, layoutTree)) return null;
-  const isOverlay = Boolean(modProps?.overlay);
-  if (!isOverlay) return "undock";
   const sidebar = findCohereSidebarInfo(layoutTree);
   if (!sidebar || sidebar.hidden) return "dock";
   return "undock";

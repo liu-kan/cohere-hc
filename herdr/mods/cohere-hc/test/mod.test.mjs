@@ -1104,11 +1104,11 @@ test("resolveDockControlMode, shouldShowClosePanelButton, and Dock/Undock orches
   assert.equal(resolveDockControlMode("cohere-hc", cohereLayout, { overlay: "ov-1" }), null);
   assert.equal(shouldShowClosePanelButton("cohere-hc", cohereLayout, { overlay: "ov-1" }), true);
 
-  // Row 3: Other layouts (main-cohere / herdr-t3), docked left sidebar itself
+  // Row 3: Other layouts (main-cohere / herdr-t3), docked left sidebar itself (no Undock button)
   assert.equal(shouldShowAppSettingsButton("main-cohere", mainCohereVisible, {}), false);
-  assert.equal(resolveDockControlMode("main-cohere", mainCohereVisible, {}), "undock");
+  assert.equal(resolveDockControlMode("main-cohere", mainCohereVisible, {}), null);
   assert.equal(shouldShowClosePanelButton("main-cohere", mainCohereVisible, {}), true);
-  assert.equal(resolveDockControlMode("herdr-t3", mainCohereVisible, {}), "undock");
+  assert.equal(resolveDockControlMode("herdr-t3", mainCohereVisible, {}), null);
 
   // Row 4: Other layouts, Overlay when sidebar absent or hidden (Fig. 1)
   assert.equal(resolveDockControlMode("main", mainShippedLayout, { overlay: "ov-1" }), "dock");
