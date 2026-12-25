@@ -1388,3 +1388,68 @@ export function resolveFocusedSourcePanel({
     title,
   };
 }
+
+/**
+ * Splits multi-line output into discrete block strings suitable for GPUI scrollable
+ * flex containers (`flex_shrink_0` children). Keeps the last `tailKeep` lines at
+ * 1-line granularity so `scroll_to_item` always lands accurately on the bottom line.
+ */
+export function splitScrollableLines(text, maxBlocks = 180) {
+  const limit = Math.max(2, Number(maxBlocks) || 180);
+  const norm = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = norm.split("\n");
+  if (lines.length === 0) return [""];
+  if (lines.length <= limit) return lines;
+
+  const tailKeep = Math.min(40, Math.floor(limit / 3));
+  const headCount = lines.length - tailKeep;
+  const maxHeadBlocks = Math.max(1, limit - tailKeep);
+  const chunkSize = Math.ceil(headCount / maxHeadBlocks);
+
+  const out = [];
+  for (let i = 0; i < headCount; i += chunkSize) {
+    out.push(lines.slice(i, Math.min(headCount, i + chunkSize)).join("\n"));
+  }
+  for (let i = headCount; i < lines.length; i++) {
+    out.push(lines[i]);
+  }
+  return out.length > 0 ? out : [""];
+}
+
+/**
+ * Estimates a definite pixel height clamped to `[minHeight, maxHeight]` so GPUI
+ * `overflow_y_scroll()` + `Scrollbar.vertical()` always receives a bounded viewport
+ * even inside an outer vertical scroll container.
+ */
+export function estimateScrollBoxHeight(
+  text,
+  {
+    minHeight = 56,
+    maxHeight = 240,
+    colsPerLine = 42,
+    linePx = 17,
+    blankLinePx = 9,
+    padPx = 18,
+  } = {}
+) {
+  const norm = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = norm.split("\n");
+  const safeCols = Math.max(8, Number(colsPerLine) || 42);
+  let total = padPx;
+
+  for (const line of lines) {
+    if (line.length === 0) {
+      total += blankLinePx;
+      continue;
+    }
+    let cols = 0;
+    for (const ch of line) {
+      const cp = ch.codePointAt(0) || 0;
+      cols += cp > 0x00ff ? 1.85 : 1;
+    }
+    const wrappedRows = Math.max(1, Math.ceil(cols / safeCols));
+    total += wrappedRows * linePx;
+  }
+
+  return Math.max(minHeight, Math.min(maxHeight, Math.round(total)));
+}

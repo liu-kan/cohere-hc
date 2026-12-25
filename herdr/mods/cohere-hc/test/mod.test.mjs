@@ -43,6 +43,8 @@ import {
   summarizeReplyTail,
   extractReplyConclusion,
   resolveFocusedSourcePanel,
+  splitScrollableLines,
+  estimateScrollBoxHeight,
 } from "../ui_helpers.js";
 
 const SAMPLE_SNAPSHOT = {
@@ -1451,12 +1453,42 @@ test("summarizeReplyTail preserves ending conclusion and main.js wires ScrollHan
   const modDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const mainSrc = fs.readFileSync(path.join(modDir, "main.js"), "utf8");
   assert.match(mainSrc, /import\s*\{[^}]*\bScrollHandle\b[^}]*\}\s*from\s*"gpui-base"/);
-  assert.match(mainSrc, /call-reply-full-\$\{call\.id\}[\s\S]*?\.track_scroll\(replyScrollHandle\)/);
+  assert.match(mainSrc, /import\s*\{[^}]*\bScrollbar\b[^}]*\}\s*from\s*"gpui-base"/);
+  assert.match(mainSrc, /renderScrollableOutputBox\([\s\S]*?\.h\(boxHeight\)[\s\S]*?\.flex_shrink_0\(\)[\s\S]*?\.overflow_y_scroll\(\)[\s\S]*?\.track_scroll\(scrollHandle\)[\s\S]*?Scrollbar\.vertical\(scrollId\)\.mode\("always"\)/);
+  assert.match(mainSrc, /scrollId:\s*`call-reply-full-\$\{call\.id\}`[\s\S]*?scrollHandle:\s*replyScrollHandle/);
+  assert.match(mainSrc, /call-view-conc-\$\{call\.id\}[\s\S]*?this\.expandCallCard\(call,\s*cx\)/);
+  assert.match(mainSrc, /call-view-full-\$\{call\.id\}[\s\S]*?this\.expandCallCard\(call,\s*cx\)/);
+  assert.match(mainSrc, /cmd\s*===\s*"tab_inbox"[\s\S]*?this\.scrollExpandedCallsForInbox\(cx\)/);
   assert.match(mainSrc, /call-reply-preview-\$\{call\.id\}[\s\S]*?\.text_ellipsis_start\(\)/);
   const renderIdx = mainSrc.indexOf("  render(cx) {");
   assert.ok(renderIdx > 0, "expected render(cx) in main.js");
   const renderBody = mainSrc.slice(renderIdx);
   assert.ok(!renderBody.includes("ScrollHandle.new("), "ScrollHandle.new() must never be called inside render(cx)");
+});
+
+test("splitScrollableLines and estimateScrollBoxHeight produce bounded bottom-anchored scroll layouts", () => {
+  // Short multi-line & CRLF normalization preserving blank lines.
+  assert.deepEqual(splitScrollableLines("line1\r\n\r\nline3\rline4"), ["line1", "", "line3", "line4"]);
+  assert.deepEqual(splitScrollableLines(""), [""]);
+
+  // Long output > maxBlocks chunks head lines while preserving last 40 individual lines.
+  const longLines = Array.from({ length: 260 }, (_, i) => `row-${i + 1}`);
+  const blocks = splitScrollableLines(longLines.join("\n"), 180);
+  assert.ok(blocks.length <= 180, `expected <= 180 blocks, got ${blocks.length}`);
+  assert.deepEqual(blocks.slice(-40), longLines.slice(-40));
+  assert.equal(blocks.join("\n"), longLines.join("\n"));
+
+  // Height estimation: compact for 1 line, scaled for medium, clamped at 240 for overflowing text.
+  const hSingle = estimateScrollBoxHeight("Done.");
+  const hMedium = estimateScrollBoxHeight("Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6");
+  const hLong = estimateScrollBoxHeight(longLines.slice(0, 40).join("\n"));
+  const hConc = estimateScrollBoxHeight(
+    Array.from({ length: 25 }, (_, i) => `结论第 ${i + 1} 行：当前 GPU 正在运行 SciBench 评测`).join("\n")
+  );
+  assert.equal(hSingle, 56);
+  assert.ok(hMedium > hSingle && hMedium < 240, `expected intermediate height, got ${hMedium}`);
+  assert.equal(hLong, 240);
+  assert.equal(hConc, 240);
 });
 
 test("extractReplyConclusion, resolveFocusedSourcePanel, dynamic Source(Focus), and immutable dispatch source", async () => {

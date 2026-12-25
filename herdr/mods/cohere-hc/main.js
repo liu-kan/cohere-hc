@@ -3,7 +3,7 @@
 // atmospheric two-zone host cards, and click-through host monitoring dashboards.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   exec,
   hc,
@@ -70,6 +70,8 @@ import {
   summarizeReplyTail,
   extractReplyConclusion,
   resolveFocusedSourcePanel,
+  splitScrollableLines,
+  estimateScrollBoxHeight,
 } from "./ui_helpers.js";
 
 const AGENT_PRESETS = [
@@ -411,6 +413,7 @@ export default class CohereHCMod extends View {
           cx.notify();
         } else if (cmd === "tab_inbox") {
           this.ctrl.setActiveTab("inbox");
+          this.scrollExpandedCallsForInbox(cx);
           cx.notify();
         } else if (cmd === "choose_language") {
           openOverlay({
@@ -465,18 +468,20 @@ export default class CohereHCMod extends View {
     }
   }
 
-  scrollHandleToBottom(handle, isStillOpenFn, cx) {
+  scrollHandleToBottom(handle, targetIndex, isStillOpenFn, cx, attempt = 0) {
     if (!handle) return;
-    handle.scroll_to_item(1);
-    if (!checking() && cx?.timer?.after) {
-      cx.timer.after(20, (cx) => {
+    const idx = Math.max(1, Number(targetIndex) || 1);
+    handle.scroll_to_item(idx);
+    if (!checking() && cx?.timer?.after && attempt < 3) {
+      const delay = attempt === 0 ? 24 : attempt === 1 ? 65 : 140;
+      cx.timer.after(delay, (cx) => {
         if (!isStillOpenFn()) return;
         try {
           const contentH = handle.content_size()?.height || 0;
           const viewH = handle.viewport_size()?.height || 0;
           const offY = handle.offset()?.y || 0;
-          if (contentH > viewH && offY + viewH < contentH - 1) {
-            handle.scroll_to_item(1);
+          if (viewH <= 0 || (contentH > viewH && offY + viewH < contentH - 2)) {
+            this.scrollHandleToBottom(handle, idx, isStillOpenFn, cx, attempt + 1);
             cx.notify();
           }
         } catch {
@@ -484,6 +489,17 @@ export default class CohereHCMod extends View {
         }
       });
     }
+  }
+
+  resolveDisplayedCallReply(call) {
+    const rawReply = call?.reply_text || "";
+    const conclusionText = extractReplyConclusion(rawReply);
+    const hasDistinctConclusion = Boolean(
+      rawReply && conclusionText && conclusionText.trim() !== rawReply.trim()
+    );
+    const showingFull = !hasDistinctConclusion || this.fullViewCallIds.has(call.id);
+    const displayedReply = showingFull ? rawReply : conclusionText;
+    return { rawReply, conclusionText, hasDistinctConclusion, showingFull, displayedReply };
   }
 
   expandCallCard(call, cx) {
@@ -494,9 +510,31 @@ export default class CohereHCMod extends View {
       handle = ScrollHandle.new();
       this.callReplyScrollHandles.set(call.id, handle);
     }
-    const sig = `${call.status || ""}:${(call.reply_text || "").length}`;
+    const { showingFull, displayedReply } = this.resolveDisplayedCallReply(call);
+    if (!displayedReply || this.ctrl?.state?.activeTab !== "inbox") {
+      this.lastScrolledReplySig.delete(call.id);
+      return;
+    }
+    const blocks = splitScrollableLines(displayedReply);
+    const targetIndex = blocks.length;
+    const sig = `${call.status || ""}:${showingFull ? "full" : "conc"}:${displayedReply.length}`;
     this.lastScrolledReplySig.set(call.id, sig);
-    this.scrollHandleToBottom(handle, () => this.expandedCallIds.has(call.id), cx);
+    this.scrollHandleToBottom(
+      handle,
+      targetIndex,
+      () => this.expandedCallIds.has(call.id) && this.ctrl?.state?.activeTab === "inbox",
+      cx
+    );
+  }
+
+  scrollExpandedCallsForInbox(cx) {
+    this.lastScrolledReplySig.clear();
+    const calls = this.ctrl?.getViewModel()?.panelCalls || [];
+    for (const call of calls) {
+      if (this.expandedCallIds.has(call.id) && call.reply_text) {
+        this.expandCallCard(call, cx);
+      }
+    }
   }
 
   collapseCallCard(callId) {
@@ -571,22 +609,79 @@ export default class CohereHCMod extends View {
         this.collapseCallCard(id);
       }
     }
+    if (this.ctrl?.state?.activeTab !== "inbox") return;
     for (const call of calls) {
       if (!this.expandedCallIds.has(call.id) || !call.reply_text) continue;
-      const sig = `${call.status || ""}:${call.reply_text.length}`;
+      const { showingFull, displayedReply } = this.resolveDisplayedCallReply(call);
+      if (!displayedReply) continue;
+      const sig = `${call.status || ""}:${showingFull ? "full" : "conc"}:${displayedReply.length}`;
       if (this.lastScrolledReplySig.get(call.id) !== sig) {
         this.expandCallCard(call, cx);
       }
     }
   }
 
-  ensurePreviewScrollToBottom(key, cx) {
+  ensurePreviewScrollToBottom(key, text, cx) {
     let handle = this.previewScrollHandles.get(key);
     if (!handle) {
       handle = ScrollHandle.new();
       this.previewScrollHandles.set(key, handle);
     }
-    this.scrollHandleToBottom(handle, () => this.expandedPreviews.has(key), cx);
+    const targetIndex = splitScrollableLines(text || "").length;
+    this.scrollHandleToBottom(
+      handle,
+      targetIndex,
+      () => this.expandedPreviews.has(key) && this.ctrl?.state?.activeTab === "panels",
+      cx
+    );
+  }
+
+  renderScrollableOutputBox(
+    t,
+    { scrollId, text, scrollHandle, maxHeight = 240, minHeight = 56, lineHeight = 1.45, textColor }
+  ) {
+    const p = this.palette(t);
+    const blocks = splitScrollableLines(text);
+    const boxHeight = estimateScrollBoxHeight(text, { minHeight, maxHeight });
+    return v_flex()
+      .relative()
+      .w_full()
+      .h(boxHeight)
+      .flex_shrink_0()
+      .rounded(6)
+      .bg(p.isLight ? t.background || "#F8FAFC" : "#0D0F13")
+      .border_1()
+      .border_color(p.borderCard)
+      .overflow_hidden()
+      .child(
+        v_flex()
+          .id(scrollId)
+          .size_full()
+          .pt(8)
+          .pl(8)
+          .pr(14)
+          .pb(0)
+          .gap(0)
+          .overflow_y_scroll()
+          .when(Boolean(scrollHandle), (box) => box.track_scroll(scrollHandle))
+          .children(
+            blocks.map((line) =>
+              line.length === 0
+                ? div().w_full().h(9).flex_shrink_0()
+                : div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .whitespace_normal()
+                    .text_size(11)
+                    .line_height(lineHeight)
+                    .text_color(textColor)
+                    .child(line)
+            )
+          )
+          .child(div().w_full().h(8).flex_shrink_0())
+      )
+      .child(Scrollbar.vertical(scrollId).mode("always").absolute().inset_0());
   }
 
   releasePreviewScrollHandle(key) {
@@ -654,7 +749,8 @@ export default class CohereHCMod extends View {
             if (this.expandedPreviews.size > 0) {
               const refreshed = await this.ctrl.refreshOpenPreviews(this.expandedPreviews);
               for (const k of refreshed || []) {
-                this.ensurePreviewScrollToBottom(k, cx);
+                const previewText = this.ctrl.getViewModel().panelPreviews?.[k]?.text || "";
+                this.ensurePreviewScrollToBottom(k, previewText, cx);
               }
             }
           }
@@ -1230,10 +1326,14 @@ export default class CohereHCMod extends View {
                 .cursor_pointer()
                 .hover((s) => s.text_color(p.fg))
                 .on_click((_e, cx) => {
+                  const enteringInbox = tab.id === "inbox" && vm.activeTab !== "inbox";
                   if (tab.id === "hosts" && vm.activeTab !== "hosts") {
                     this.selectedHostId = null;
                   }
                   this.ctrl.setActiveTab(tab.id);
+                  if (enteringInbox) {
+                    this.scrollExpandedCallsForInbox(cx);
+                  }
                   if (tab.id === "panels" && vm.online) {
                     cx.spawn(async (cx) => {
                       await this.ctrl.refreshPanels("", false);
@@ -2042,7 +2142,8 @@ export default class CohereHCMod extends View {
                       this.expandedPreviews.add(key);
                       cx.spawn(async (cx) => {
                         await this.ctrl.readPanel(panel.host_id, panel.address, 60);
-                        this.ensurePreviewScrollToBottom(key, cx);
+                        const previewText = this.ctrl.getViewModel().panelPreviews?.[key]?.text || "";
+                        this.ensurePreviewScrollToBottom(key, previewText, cx);
                         cx.notify();
                       });
                     },
@@ -2238,28 +2339,15 @@ export default class CohereHCMod extends View {
               const text = preview?.text ? preview.text.slice(-1600) : tr(lang, "preview_empty");
               const previewScrollHandle = this.previewScrollHandles.get(key) || null;
               return col.child(
-                v_flex()
-                  .w_full()
-                  .max_h(180)
-                  .pt(8)
-                  .px(8)
-                  .pb(0)
-                  .gap(0)
-                  .rounded(6)
-                  .bg(p.isLight ? t.background || "#F8FAFC" : "#0D0F13")
-                  .border_1()
-                  .border_color(p.borderCard)
-                  .overflow_y_scrollbar()
-                  .when(Boolean(previewScrollHandle), (box) => box.track_scroll(previewScrollHandle))
-                  .child(
-                    div()
-                      .w_full()
-                      .text_size(11)
-                      .line_height(1.4)
-                      .text_color(p.isLight ? p.fg : "#D1D5DB")
-                      .child(text)
-                  )
-                  .child(div().w_full().h(8).flex_shrink_0())
+                this.renderScrollableOutputBox(t, {
+                  scrollId: `panel-preview-${key}`,
+                  text,
+                  scrollHandle: previewScrollHandle,
+                  maxHeight: 180,
+                  minHeight: 56,
+                  lineHeight: 1.4,
+                  textColor: p.isLight ? p.fg : "#D1D5DB",
+                })
               );
             })
             .when(
@@ -2655,12 +2743,8 @@ export default class CohereHCMod extends View {
               const stCol = this.statusColor(t, call.status);
               const isExpanded = this.expandedCallIds.has(call.id);
               const latestExpandedId = Array.from(this.expandedCallIds).pop() || "";
-              const conclusionText = extractReplyConclusion(call.reply_text || "");
-              const hasDistinctConclusion = Boolean(
-                call.reply_text && conclusionText && conclusionText.trim() !== call.reply_text.trim()
-              );
-              const showingFull = !hasDistinctConclusion || this.fullViewCallIds.has(call.id);
-              const displayedReply = showingFull ? call.reply_text : conclusionText;
+              const { conclusionText, hasDistinctConclusion, showingFull, displayedReply } =
+                this.resolveDisplayedCallReply(call);
               const replyTail = summarizeReplyTail(conclusionText || call.reply_text, 180);
               const replyScrollHandle = this.callReplyScrollHandles.get(call.id) || null;
               let insertInfo = null;
@@ -2908,6 +2992,7 @@ export default class CohereHCMod extends View {
                                         !showingFull,
                                         (_e, cx) => {
                                           this.fullViewCallIds.delete(call.id);
+                                          this.expandCallCard(call, cx);
                                           cx.notify();
                                         },
                                         p.emerald
@@ -2931,29 +3016,15 @@ export default class CohereHCMod extends View {
                               )
                           )
                           .child(
-                            v_flex()
-                              .id(`call-reply-full-${call.id}`)
-                              .w_full()
-                              .max_h(240)
-                              .pt(8)
-                              .px(8)
-                              .pb(0)
-                              .gap(0)
-                              .rounded(6)
-                              .bg(p.isLight ? t.background || "#F8FAFC" : "#0D0F13")
-                              .border_1()
-                              .border_color(p.borderCard)
-                              .overflow_y_scrollbar()
-                              .when(Boolean(replyScrollHandle), (box) => box.track_scroll(replyScrollHandle))
-                              .child(
-                                div()
-                                  .w_full()
-                                  .text_size(11)
-                                  .line_height(1.45)
-                                  .text_color(p.isLight ? p.fg : "#E5E7EB")
-                                  .child(displayedReply)
-                              )
-                              .child(div().w_full().h(8).flex_shrink_0())
+                            this.renderScrollableOutputBox(t, {
+                              scrollId: `call-reply-full-${call.id}`,
+                              text: displayedReply,
+                              scrollHandle: replyScrollHandle,
+                              maxHeight: 240,
+                              minHeight: 56,
+                              lineHeight: 1.45,
+                              textColor: p.isLight ? p.fg : "#E5E7EB",
+                            })
                           )
                       )
                     )
