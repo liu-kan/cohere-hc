@@ -1234,3 +1234,157 @@ export function filterPanelGroups(panelGroups = [], filterMode = "all", hostFilt
 
   return { groups: out, counts };
 }
+
+/**
+ * Extracts the meaningful tail of a multi-line call reply (dropping empty and pure
+ * box-drawing/table border lines) so collapsed 1-line previews show the final conclusion.
+ */
+export function summarizeReplyTail(replyText, maxChars = 180) {
+  if (!replyText) return "";
+  const borderRe = /^[\s┌┬┐├┼┤└┴┘─═|+\-]+$/u;
+  const lines = String(replyText)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !borderRe.test(line))
+    .map((line) => line.replace(/\s+/g, " "));
+  if (lines.length === 0) return "";
+  const collected = [];
+  let total = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    collected.push(line);
+    total += line.length + (collected.length > 1 ? 1 : 0);
+    if (total >= maxChars) break;
+  }
+  collected.reverse();
+  const joined = collected.join(" ");
+  const cps = Array.from(joined);
+  return cps.length > maxChars ? cps.slice(-maxChars).join("") : joined;
+}
+
+/**
+ * Strips leading shell/tool execution logs (Pi `Took 1.4s`, Codex `Ran N commands`,
+ * Claude `⎿` tool outputs) while keeping the complete final prose and summary tables.
+ */
+export function extractReplyConclusion(replyText) {
+  const norm = String(replyText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const full = norm.trim();
+  if (!full) return "";
+  const lines = norm.split("\n");
+  const piTookRe = /^Took \d+(?:\.\d+)?\s*(?:ms|s|m|h)$/;
+  const codexRanRe = /^[›>•\-]?\s*Ran \d+ commands?(?:\s*\(.*\))?$/;
+  const claudeToolRe = /^\s*⎿\s+/;
+
+  let lastBoundary = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (piTookRe.test(trimmed) || codexRanRe.test(trimmed)) {
+      lastBoundary = i;
+      continue;
+    }
+    if (claudeToolRe.test(lines[i])) {
+      let hasProseAfter = false;
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j].trim();
+        if (!next) continue;
+        if (!claudeToolRe.test(lines[j]) && !next.startsWith("$ ")) {
+          hasProseAfter = true;
+          break;
+        }
+      }
+      if (hasProseAfter) {
+        lastBoundary = i;
+      }
+    }
+  }
+  if (lastBoundary >= 0 && lastBoundary + 1 < lines.length) {
+    const tail = lines.slice(lastBoundary + 1).join("\n").trim();
+    if (tail) return tail;
+  }
+  return full;
+}
+
+/**
+ * Resolves `focused().terminal` (bare local address or `<machine>/<addr>`) to a
+ * Cohere HC source panel object with a human-readable `title`.
+ */
+export function resolveFocusedSourcePanel({
+  focusedTerminal,
+  panels = [],
+  hosts = [],
+  hostBindings = {},
+  localCoreId = "",
+  liveByTerm = null,
+  lang = "en",
+} = {}) {
+  const term = String(focusedTerminal || "").trim();
+  if (!term) return null;
+
+  const hasSlash = term.includes("/");
+  const prefix = hasSlash ? term.slice(0, term.indexOf("/")) : "";
+  const bare = hasSlash ? term.slice(term.lastIndexOf("/") + 1) : term;
+  const list = Array.isArray(panels) ? panels : [];
+
+  let matched = list.find((p) => {
+    const alias = hostBindings ? hostBindings[p.host_id] : undefined;
+    const qualified =
+      alias !== undefined
+        ? alias
+          ? `${alias}/${p.address}`
+          : p.address
+        : p.hc_machine_name
+          ? `${p.hc_machine_name}/${p.address}`
+          : null;
+    return qualified === term;
+  });
+
+  if (!matched && !hasSlash && localCoreId) {
+    matched = list.find((p) => p.host_id === localCoreId && p.address === term);
+  }
+  if (!matched && hasSlash && prefix) {
+    matched = list.find(
+      (p) =>
+        (p.host_name === prefix || p.hc_machine_name === prefix) &&
+        (p.address === term || p.address === bare)
+    );
+  }
+  if (!matched) {
+    matched = list.find((p) => p.address === term);
+  }
+  if (!matched) {
+    const bareMatches = list.filter((p) => p.address === bare);
+    if (bareMatches.length === 1) {
+      matched = bareMatches[0];
+    }
+  }
+
+  const liveMeta = liveByTerm instanceof Map ? liveByTerm.get(term) || null : null;
+  if (matched) {
+    const brand = classifyAgentBrand(matched, liveMeta, lang);
+    const title = formatPanelTitle(matched, brand, liveMeta);
+    return {
+      host_id: matched.host_id || "",
+      host_name: matched.host_name || matched.host_id || "local",
+      address: matched.address,
+      name: matched.name || "",
+      title,
+    };
+  }
+
+  const bindingEntry = Object.entries(hostBindings || {}).find(([, alias]) => alias === prefix);
+  const hostId =
+    !hasSlash && localCoreId
+      ? localCoreId
+      : bindingEntry?.[0] || hosts?.[0]?.id || "";
+  const hostObj = (hosts || []).find((h) => h.id === hostId);
+  const title = (liveMeta?.title || "").trim() || bare || term;
+  return {
+    host_id: hostId,
+    host_name: hostObj?.name || prefix || "local",
+    address: bare,
+    name: "",
+    title,
+  };
+}

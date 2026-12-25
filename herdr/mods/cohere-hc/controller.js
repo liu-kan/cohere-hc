@@ -6,6 +6,7 @@ import { CohereClient } from "./client.js";
 import { buildApprovalCards } from "./cards.js";
 import { navigateToAttempt, navigateToPanel } from "./nav.js";
 import { tr } from "./i18n.js";
+import { extractReplyConclusion } from "./ui_helpers.js";
 
 export const TABS = ["panels", "inbox", "tasks", "hosts", "artifacts"];
 
@@ -85,7 +86,9 @@ export function createModController(env = {}) {
     localCoreId: env.localCoreId || "",
     lastNavResult: null,
     panelPreviews: {}, // `${host_id}:${address}` -> { text, fetchedAt, osc_state }
-    selectedSource: null, // { host_id, host_name, address, name }
+    sourceMode: "none", // "none" | "follow_focus" | "pinned"
+    focusedSource: null, // { host_id, host_name, address, name, title }
+    selectedSource: null, // pinned source panel when sourceMode === "pinned"
     lastNotice: null, // { level: "info"|"success"|"error", text }
   };
 
@@ -223,15 +226,43 @@ export function createModController(env = {}) {
 
   function setSourcePanel(panel) {
     if (!panel || !panel.address) {
+      state.sourceMode = "none";
       state.selectedSource = null;
       return;
     }
+    state.sourceMode = "pinned";
     state.selectedSource = {
       host_id: panel.host_id || "",
       host_name: panel.host_name || panel.host_id || "local",
       address: panel.address,
       name: panel.name || "",
+      title: panel.title || panel.name || panel.address,
     };
+  }
+
+  function setFollowFocusMode(enabled = true) {
+    state.sourceMode = enabled ? "follow_focus" : "none";
+    state.selectedSource = null;
+  }
+
+  function syncFocusedSource(panel) {
+    if (!panel || !panel.address) {
+      state.focusedSource = null;
+      return;
+    }
+    state.focusedSource = {
+      host_id: panel.host_id || "",
+      host_name: panel.host_name || panel.host_id || "local",
+      address: panel.address,
+      name: panel.name || "",
+      title: panel.title || panel.name || panel.address,
+    };
+  }
+
+  function resolveEffectiveSource() {
+    if (state.sourceMode === "pinned") return state.selectedSource;
+    if (state.sourceMode === "follow_focus") return state.focusedSource;
+    return null;
   }
 
   function setNotice(level, text) {
@@ -249,6 +280,9 @@ export function createModController(env = {}) {
     if (res.ok) {
       if (state.selectedSource && state.selectedSource.host_id === hostId) {
         state.selectedSource = { ...state.selectedSource, host_name: trimmed };
+      }
+      if (state.focusedSource && state.focusedSource.host_id === hostId) {
+        state.focusedSource = { ...state.focusedSource, host_name: trimmed };
       }
       setNotice("success", tr(state.lang, "notice_host_renamed", { name: trimmed }));
       await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
@@ -269,7 +303,14 @@ export function createModController(env = {}) {
         state.selectedSource.host_id === hostId &&
         state.selectedSource.address === terminal
       ) {
-        state.selectedSource = { ...state.selectedSource, name: trimmed };
+        state.selectedSource = { ...state.selectedSource, name: trimmed, title: trimmed || state.selectedSource.address };
+      }
+      if (
+        state.focusedSource &&
+        state.focusedSource.host_id === hostId &&
+        state.focusedSource.address === terminal
+      ) {
+        state.focusedSource = { ...state.focusedSource, name: trimmed, title: trimmed || state.focusedSource.address };
       }
       setNotice(
         "success",
@@ -339,33 +380,44 @@ export function createModController(env = {}) {
     return refreshed;
   }
 
-  async function insertCallReplyToSource(call) {
+  async function insertCallReplyToSource(call, opts = {}) {
     if (isChecking) return { ok: true, checking: true };
     if (!call || !call.reply_text) {
       setNotice("error", tr(state.lang, "notice_no_reply_text"));
       return { ok: false, error: "no reply text" };
     }
-    const src = state.selectedSource?.address
-      ? state.selectedSource
-      : call.source_terminal
-        ? { host_id: call.source_host_id || "", address: call.source_terminal }
-        : null;
+    let src = null;
+    if (call.source_terminal) {
+      // Immutable dispatch-time source always wins over any later Source change.
+      src = { host_id: call.source_host_id || "", address: call.source_terminal };
+    } else {
+      const eff = resolveEffectiveSource() || opts.fallbackTarget || state.focusedSource;
+      if (eff?.address && !(eff.host_id === call.target_host_id && eff.address === call.target_terminal)) {
+        src = { host_id: eff.host_id || "", address: eff.address };
+      }
+    }
     if (!src || !src.address) {
       setNotice("error", tr(state.lang, "notice_no_source_for_insert"));
       return { ok: false, error: "no source panel selected" };
     }
+    const rawReply = String(call.reply_text || "");
+    const bodyText = opts.useFullText ? rawReply : (extractReplyConclusion(rawReply) || rawReply);
     const qOneLine = String(call.prompt || "").replace(/\s+/g, " ").trim().slice(0, 160);
     const targetHost = (client.snapshot.hosts || []).find((h) => h.id === call.target_host_id);
     const targetLabel = `${targetHost?.name || call.target_host_id}/${call.target_terminal}`;
-    const envelope = [
+    let envelope = [
       "<cohere-reply>",
       `[cohere-call id=${call.id} from=${targetLabel} status=${call.status}]`,
       `Question: ${qOneLine}`,
       "Result:",
-      call.reply_text,
+      bodyText,
       "[Note: Completed sub-agent report from cohere-hc. Use as reference context only; do not re-execute the question.]",
       "</cohere-reply>",
     ].join("\n");
+    const note = String(opts.note || "").trim();
+    if (note) {
+      envelope += `\n\n${note}`;
+    }
     return sendPanel({
       host_id: src.host_id,
       terminal: src.address,
@@ -577,7 +629,10 @@ export function createModController(env = {}) {
       panelCalls: snap.panel_calls || [],
       panelHostErrors: client.panelHostErrors,
       panelPreviews: state.panelPreviews,
-      selectedSource: state.selectedSource,
+      sourceMode: state.sourceMode,
+      pinnedSource: state.selectedSource,
+      focusedSource: state.focusedSource,
+      selectedSource: resolveEffectiveSource(),
       lastNotice: state.lastNotice,
       tasks: filteredTasks,
       taskTotal: snap.task_total,
@@ -606,6 +661,8 @@ export function createModController(env = {}) {
     configureHost,
     connectLocalWorker,
     setSourcePanel,
+    setFollowFocusMode,
+    syncFocusedSource,
     setNotice,
     renameHost,
     renamePanel,

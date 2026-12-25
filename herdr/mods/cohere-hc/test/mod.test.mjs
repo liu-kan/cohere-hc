@@ -40,6 +40,9 @@ import {
   formatClusterPill,
   summarizeHostActivity,
   filterPanelGroups,
+  summarizeReplyTail,
+  extractReplyConclusion,
+  resolveFocusedSourcePanel,
 } from "../ui_helpers.js";
 
 const SAMPLE_SNAPSHOT = {
@@ -1414,4 +1417,188 @@ test("deletePanelCall dispatches panel.call_delete and inboxTotalCount deduplica
   });
   assert.equal(ctrl.getViewModel().lastNotice?.level, "info");
   assert.match(ctrl.getViewModel().lastNotice?.text || "", /pcall_2/);
+});
+
+test("summarizeReplyTail preserves ending conclusion and main.js wires ScrollHandle outside render()", () => {
+  const sampleReply = [
+    "PY",
+    'run=$(python3 -c \'import json; print(json.load(open("results/quality/status.json"))["run"])\'); tail -18 "results/quality/runs/$run/run.log" | cut -c1-260 (timeout 12s)',
+    "",
+    "... (25 earlier lines, ctrl+o to expand)",
+    "[strata] still starting (283 s) - please wait ...",
+    "[strata] still starting (363 s) - please wait ...",
+    "Took 1.4s",
+    "",
+    "通过 strata-gpu-scheduler skill 确认，GPU 0 正在加载 Qwen4-35B-A3B GSQ-RCO-IQ3_XXS，准备接着跑 PubMedQA。",
+    "┌────────────────────┬──────────────────────────────────────┐",
+    "│ GPU                │ 当前状态                             │",
+    "├────────────────────┼──────────────────────────────────────┤",
+    "│ 0 · TITAN V        │ 正在加载模型，约 9.4 GiB 剩余显存    │",
+    "├────────────────────┼──────────────────────────────────────┤",
+    "│ 2、3 · GTX 1080 Ti │ 均空闲可分配，各约 10.9 GiB 可用显存 │",
+    "└────────────────────┴──────────────────────────────────────┘",
+    "",
+    "HLE 纯文本上一轮已跑完，得分 5.61%（121/2,158），采用本机精确匹配规则。评分表",
+  ].join("\n");
+
+  const tail = summarizeReplyTail(sampleReply, 180);
+  assert.match(tail, /HLE 纯文本上一轮已跑完，得分 5\.61%/);
+  assert.ok(!tail.includes("[strata] still starting"), `expected leading bash log dropped, got: ${tail}`);
+  assert.ok(!tail.includes("└────"), `expected pure border lines dropped, got: ${tail}`);
+  assert.equal(summarizeReplyTail("", 180), "");
+  assert.equal(summarizeReplyTail("   \n────\n│   │\n", 180), "│ │");
+
+  const modDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const mainSrc = fs.readFileSync(path.join(modDir, "main.js"), "utf8");
+  assert.match(mainSrc, /import\s*\{[^}]*\bScrollHandle\b[^}]*\}\s*from\s*"gpui-base"/);
+  assert.match(mainSrc, /call-reply-full-\$\{call\.id\}[\s\S]*?\.track_scroll\(replyScrollHandle\)/);
+  assert.match(mainSrc, /call-reply-preview-\$\{call\.id\}[\s\S]*?\.text_ellipsis_start\(\)/);
+  const renderIdx = mainSrc.indexOf("  render(cx) {");
+  assert.ok(renderIdx > 0, "expected render(cx) in main.js");
+  const renderBody = mainSrc.slice(renderIdx);
+  assert.ok(!renderBody.includes("ScrollHandle.new("), "ScrollHandle.new() must never be called inside render(cx)");
+});
+
+test("extractReplyConclusion, resolveFocusedSourcePanel, dynamic Source(Focus), and immutable dispatch source", async () => {
+  const piReply = [
+    "PY",
+    "$ echo checking",
+    "[strata] still starting (283 s) - please wait ...",
+    "Took 1.4s",
+    "",
+    "$ ps -p 3035305",
+    "3035305 strata",
+    "Took 0.3s",
+    "",
+    "通过 strata-gpu-scheduler 确认 GPU 2、3 空闲。",
+    "┌────┬───────┐",
+    "│ 2  │ free  │",
+    "└────┴───────┘",
+    "HLE 得分 5.61%。",
+  ].join("\n");
+
+  const conc = extractReplyConclusion(piReply);
+  assert.ok(!conc.includes("[strata] still starting") && !conc.includes("3035305"));
+  assert.ok(conc.includes("通过 strata-gpu-scheduler 确认 GPU 2、3 空闲。") && conc.includes("5.61%"));
+  assert.equal(
+    extractReplyConclusion("Checking...\n> Ran 4 commands\nAll green."),
+    "All green."
+  );
+  assert.equal(extractReplyConclusion("Direct concise reply"), "Direct concise reply");
+
+  // resolveFocusedSourcePanel handles bare local and qualified remote terminals.
+  const panels = [
+    { host_id: "core-mac", host_name: "mac", address: "t4", name: "mac-lead", state: "live" },
+    { host_id: "core-gpu", host_name: "gpu.pve", hc_machine_name: "10.140.109.159", address: "t23", title: "AST Review", state: "live" },
+  ];
+  const hosts = [
+    { id: "core-mac", name: "mac", online: true },
+    { id: "core-gpu", name: "gpu.pve", online: true },
+  ];
+  const localSrc = resolveFocusedSourcePanel({
+    focusedTerminal: "t4",
+    panels,
+    hosts,
+    hostBindings: { "core-mac": "", "core-gpu": "10.140.109.159" },
+    localCoreId: "core-mac",
+    lang: "en",
+  });
+  assert.equal(localSrc.host_id, "core-mac");
+  assert.equal(localSrc.address, "t4");
+  assert.equal(localSrc.title, "mac-lead");
+
+  const remoteSrc = resolveFocusedSourcePanel({
+    focusedTerminal: "10.140.109.159/t23",
+    panels,
+    hosts,
+    hostBindings: { "core-mac": "", "core-gpu": "10.140.109.159" },
+    localCoreId: "core-mac",
+    lang: "en",
+  });
+  assert.equal(remoteSrc.host_id, "core-gpu");
+  assert.equal(remoteSrc.address, "t23");
+  assert.equal(remoteSrc.title, "AST Review");
+
+  // Controller sourceMode: follow_focus tracks dynamically, pinned stays locked.
+  const sent = [];
+  const ctrl = createModController({
+    checking: () => false,
+    exec: async (_bin, args) => {
+      if (args[1] === "snapshot") return { code: 0, stdout: JSON.stringify(SAMPLE_SNAPSHOT), stderr: "" };
+      if (args[1] === "panels") return { code: 0, stdout: JSON.stringify(SAMPLE_PANELS), stderr: "" };
+      if (args[1] === "action") {
+        const ai = args.indexOf("--action");
+        const pi = args.indexOf("--payload");
+        sent.push({ action: args[ai + 1], payload: JSON.parse(args[pi + 1]) });
+        return { code: 0, stdout: JSON.stringify({ ok: true, result: { ok: true } }), stderr: "" };
+      }
+      throw new Error(`unexpected exec: ${args.join(" ")}`);
+    },
+  });
+  await ctrl.refresh();
+
+  ctrl.syncFocusedSource(localSrc);
+  ctrl.setFollowFocusMode(true);
+  assert.equal(ctrl.getViewModel().sourceMode, "follow_focus");
+  assert.equal(ctrl.getViewModel().selectedSource.title, "mac-lead");
+
+  // Focus moves to remote panel -> follow_focus updates automatically.
+  ctrl.syncFocusedSource(remoteSrc);
+  assert.equal(ctrl.getViewModel().selectedSource.title, "AST Review");
+
+  // Pinning Panel A locks selectedSource even when focus moves back to mac-lead.
+  ctrl.setSourcePanel({ host_id: "core-a", host_name: "desktop-a", address: "t1", name: "pinned-lead", title: "pinned-lead" });
+  assert.equal(ctrl.getViewModel().sourceMode, "pinned");
+  ctrl.syncFocusedSource(localSrc);
+  assert.equal(ctrl.getViewModel().selectedSource.address, "t1");
+
+  // insertCallReplyToSource MUST send back to call's immutable dispatch source (t99),
+  // NOT the current pinned/focused source (t1 / t4), with clean conclusion by default.
+  await ctrl.insertCallReplyToSource({
+    id: "pcall_bound",
+    source_host_id: "core-orig",
+    source_terminal: "t99",
+    target_host_id: "core-gpu",
+    target_terminal: "t34",
+    status: "replied",
+    prompt: "Check GPUs",
+    reply_text: piReply,
+  }, { note: "Proceed on GPU 2" });
+  const boundSend = sent.at(-1);
+  assert.equal(boundSend.action, "panel.send");
+  assert.equal(boundSend.payload.host_id, "core-orig");
+  assert.equal(boundSend.payload.terminal, "t99");
+  assert.equal(boundSend.payload.if, "idle");
+  assert.ok(!boundSend.payload.text.includes("[strata] still starting"));
+  assert.ok(boundSend.payload.text.includes("HLE 得分 5.61%"));
+  assert.ok(boundSend.payload.text.endsWith("\n\nProceed on GPU 2"));
+
+  // Full text option preserves raw tool logs.
+  await ctrl.insertCallReplyToSource({
+    id: "pcall_full",
+    source_host_id: "core-orig",
+    source_terminal: "t99",
+    target_host_id: "core-gpu",
+    target_terminal: "t34",
+    status: "replied",
+    prompt: "Check GPUs",
+    reply_text: piReply,
+  }, { useFullText: true });
+  assert.ok(sent.at(-1).payload.text.includes("[strata] still starting"));
+
+  // Un-sourced operator call falls back to active/focused source.
+  ctrl.setFollowFocusMode(true);
+  ctrl.syncFocusedSource(localSrc);
+  await ctrl.insertCallReplyToSource({
+    id: "pcall_op",
+    source_host_id: "",
+    source_terminal: "",
+    target_host_id: "core-gpu",
+    target_terminal: "t34",
+    status: "replied",
+    prompt: "Check GPUs",
+    reply_text: piReply,
+  });
+  assert.equal(sent.at(-1).payload.host_id, "core-mac");
+  assert.equal(sent.at(-1).payload.terminal, "t4");
 });

@@ -3,7 +3,7 @@
 // atmospheric two-zone host cards, and click-through host monitoring dashboards.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import {
   exec,
   hc,
@@ -67,6 +67,9 @@ import {
   formatClusterPill,
   summarizeHostActivity,
   filterPanelGroups,
+  summarizeReplyTail,
+  extractReplyConclusion,
+  resolveFocusedSourcePanel,
 } from "./ui_helpers.js";
 
 const AGENT_PRESETS = [
@@ -153,6 +156,7 @@ export default class CohereHCMod extends View {
     this.composerResultFileState = InputState.new({ placeholder: tr(lang, "comp_ph_result_file"), value: values?.composerResultFile || "" });
     this.renameHostState = InputState.new({ placeholder: tr(lang, "ph_rename_host"), value: values?.renameHost || "" });
     this.renamePanelState = InputState.new({ placeholder: tr(lang, "ph_rename_panel"), value: values?.renamePanel || "" });
+    this.callFollowUpState = InputState.new({ placeholder: tr(lang, "ph_call_followup"), value: values?.callFollowUp || "" });
   }
 
   releaseTextStates() {
@@ -164,6 +168,7 @@ export default class CohereHCMod extends View {
     this.composerResultFileState?.release();
     this.renameHostState?.release();
     this.renamePanelState?.release();
+    this.callFollowUpState?.release();
     this.spawnNameState = null;
     this.spawnCustomCmdState = null;
     this.spawnCwdState = null;
@@ -172,6 +177,7 @@ export default class CohereHCMod extends View {
     this.composerResultFileState = null;
     this.renameHostState = null;
     this.renamePanelState = null;
+    this.callFollowUpState = null;
   }
 
   rebuildTextStatesForLang(lang) {
@@ -185,6 +191,7 @@ export default class CohereHCMod extends View {
       composerResultFile: this.composerResultFileState?.value?.() || "",
       renameHost: this.renameHostState?.value?.() || "",
       renamePanel: this.renamePanelState?.value?.() || "",
+      callFollowUp: this.callFollowUpState?.value?.() || "",
     };
     this.releaseTextStates();
     this.createTextStates(lang, values);
@@ -339,7 +346,14 @@ export default class CohereHCMod extends View {
     // Expanded screen previews, expanded call ledger entries & collapsed session groups
     this.expandedPreviews = new Set();
     this.expandedCallIds = new Set();
+    this.fullViewCallIds = new Set();
     this.collapsedPanelGroups = new Set();
+    this.callReplyScrollHandles = new Map(); // callId -> ScrollHandle
+    this.lastScrolledReplySig = new Map(); // callId -> `${status}:${len}`
+    this.previewScrollHandles = new Map(); // panelKey -> ScrollHandle
+    this.lastObservedFocusedTerm = "";
+    this.knownCallStates = new Map();
+    this.seededCallStates = false;
 
     this.ctrl = createModController({
       checking,
@@ -388,6 +402,8 @@ export default class CohereHCMod extends View {
           this.focusHandle.focus();
         } else if (cmd === "refresh") {
           await this.ctrl.refresh();
+          this.checkCallCompletionToasts(cx);
+          this.syncExpandedReplyScrolls(cx);
           this.syncBadge();
           cx.notify();
         } else if (cmd === "tab_panels") {
@@ -423,6 +439,163 @@ export default class CohereHCMod extends View {
     }
     if (!this.isLanguageDialog) {
       this.releaseTextStates();
+      this.releaseScrollHandles();
+    }
+  }
+
+  releaseScrollHandles() {
+    if (this.callReplyScrollHandles) {
+      for (const h of this.callReplyScrollHandles.values()) {
+        try {
+          h.release();
+        } catch {}
+      }
+      this.callReplyScrollHandles.clear();
+    }
+    if (this.lastScrolledReplySig) {
+      this.lastScrolledReplySig.clear();
+    }
+    if (this.previewScrollHandles) {
+      for (const h of this.previewScrollHandles.values()) {
+        try {
+          h.release();
+        } catch {}
+      }
+      this.previewScrollHandles.clear();
+    }
+  }
+
+  scrollHandleToBottom(handle, isStillOpenFn, cx) {
+    if (!handle) return;
+    handle.scroll_to_item(1);
+    if (!checking() && cx?.timer?.after) {
+      cx.timer.after(20, (cx) => {
+        if (!isStillOpenFn()) return;
+        try {
+          const contentH = handle.content_size()?.height || 0;
+          const viewH = handle.viewport_size()?.height || 0;
+          const offY = handle.offset()?.y || 0;
+          if (contentH > viewH && offY + viewH < contentH - 1) {
+            handle.scroll_to_item(1);
+            cx.notify();
+          }
+        } catch {
+          // Ignore if handle was released
+        }
+      });
+    }
+  }
+
+  expandCallCard(call, cx) {
+    if (!call?.id) return;
+    this.expandedCallIds.add(call.id);
+    let handle = this.callReplyScrollHandles.get(call.id);
+    if (!handle) {
+      handle = ScrollHandle.new();
+      this.callReplyScrollHandles.set(call.id, handle);
+    }
+    const sig = `${call.status || ""}:${(call.reply_text || "").length}`;
+    this.lastScrolledReplySig.set(call.id, sig);
+    this.scrollHandleToBottom(handle, () => this.expandedCallIds.has(call.id), cx);
+  }
+
+  collapseCallCard(callId) {
+    this.expandedCallIds.delete(callId);
+    this.fullViewCallIds.delete(callId);
+    const handle = this.callReplyScrollHandles.get(callId);
+    if (handle) {
+      this.callReplyScrollHandles.delete(callId);
+      try {
+        handle.release();
+      } catch {}
+    }
+    this.lastScrolledReplySig.delete(callId);
+  }
+
+  syncLiveFocusedPanel(lang) {
+    if (checking()) return;
+    const liveTerm = focused()?.terminal || "";
+    if (liveTerm) {
+      this.lastObservedFocusedTerm = liveTerm;
+    }
+    const vm = this.ctrl.getViewModel();
+    const liveMaps = this.buildLiveMetaMaps();
+    const resolved = resolveFocusedSourcePanel({
+      focusedTerminal: this.lastObservedFocusedTerm,
+      panels: vm.panels,
+      hosts: vm.hosts,
+      hostBindings: this.ctrl.state.hostBindings,
+      localCoreId: this.ctrl.state.localCoreId,
+      liveByTerm: liveMaps.byTerm,
+      lang,
+    });
+    this.ctrl.syncFocusedSource(resolved);
+  }
+
+  checkCallCompletionToasts(cx) {
+    if (checking()) return;
+    const calls = this.ctrl?.getViewModel()?.panelCalls || [];
+    if (!this.seededCallStates) {
+      for (const call of calls) {
+        this.knownCallStates.set(call.id, call.status);
+      }
+      this.seededCallStates = true;
+      return;
+    }
+    const lang = this.currentLang();
+    for (const call of calls) {
+      const prev = this.knownCallStates.get(call.id);
+      this.knownCallStates.set(call.id, call.status);
+      if (call.status === "replied" && prev && prev !== "replied" && !call.auto_reply) {
+        this.expandCallCard(call, cx);
+        const body =
+          summarizeReplyTail(extractReplyConclusion(call.reply_text || ""), 100) ||
+          call.prompt ||
+          "";
+        notify({
+          title: tr(lang, "toast_call_replied_title", { target: call.target_terminal }),
+          body,
+          level: "success",
+          timeout: 6000,
+          action: { name: "cohere-hc.tab_inbox", args: {} },
+        });
+      }
+    }
+  }
+
+  syncExpandedReplyScrolls(cx) {
+    const calls = this.ctrl?.getViewModel()?.panelCalls || [];
+    const liveIds = new Set(calls.map((c) => c.id));
+    for (const id of Array.from(this.callReplyScrollHandles.keys())) {
+      if (!liveIds.has(id) || !this.expandedCallIds.has(id)) {
+        this.collapseCallCard(id);
+      }
+    }
+    for (const call of calls) {
+      if (!this.expandedCallIds.has(call.id) || !call.reply_text) continue;
+      const sig = `${call.status || ""}:${call.reply_text.length}`;
+      if (this.lastScrolledReplySig.get(call.id) !== sig) {
+        this.expandCallCard(call, cx);
+      }
+    }
+  }
+
+  ensurePreviewScrollToBottom(key, cx) {
+    let handle = this.previewScrollHandles.get(key);
+    if (!handle) {
+      handle = ScrollHandle.new();
+      this.previewScrollHandles.set(key, handle);
+    }
+    this.scrollHandleToBottom(handle, () => this.expandedPreviews.has(key), cx);
+  }
+
+  releasePreviewScrollHandle(key) {
+    const handle = this.previewScrollHandles.get(key);
+    if (handle) {
+      this.previewScrollHandles.delete(key);
+      try {
+        handle.release();
+      } catch {}
     }
   }
 
@@ -453,6 +626,7 @@ export default class CohereHCMod extends View {
         // Non-fatal: preview/send/call still work via coordinator.
       }
       await this.ctrl.refresh();
+      this.checkCallCompletionToasts(cx);
       this.syncBadge();
       cx.notify();
     });
@@ -473,10 +647,15 @@ export default class CohereHCMod extends View {
       cx.spawn(async (cx) => {
         try {
           await this.ctrl.tickEvents();
+          this.checkCallCompletionToasts(cx);
+          this.syncExpandedReplyScrolls(cx);
           if (this.ctrl.state.activeTab === "panels" && this.ctrl.client.online) {
             await this.ctrl.refreshPanels("", false);
             if (this.expandedPreviews.size > 0) {
-              await this.ctrl.refreshOpenPreviews(this.expandedPreviews);
+              const refreshed = await this.ctrl.refreshOpenPreviews(this.expandedPreviews);
+              for (const k of refreshed || []) {
+                this.ensurePreviewScrollToBottom(k, cx);
+              }
             }
           }
           this.syncBadge();
@@ -771,6 +950,14 @@ export default class CohereHCMod extends View {
       hostName: panel.host_name || panel.host_id,
       address: panel.address,
     };
+    if (mode === "call") {
+      const vm = this.ctrl?.getViewModel?.();
+      const src = vm?.selectedSource;
+      const isSelfTarget = Boolean(
+        src && src.host_id === panel.host_id && src.address === panel.address
+      );
+      this.composerAutoReply = Boolean(src?.address && !isSelfTarget);
+    }
     this.composerTextState.set_value("");
     this.composerResultFileState.set_value("");
     this.composerTextState.focus();
@@ -982,6 +1169,8 @@ export default class CohereHCMod extends View {
                 this.iconButton(t, "btn-refresh", "ic-refresh.svg", (_e, cx) => {
                   cx.spawn(async (cx) => {
                     await this.ctrl.refresh();
+                    this.checkCallCompletionToasts(cx);
+                    this.syncExpandedReplyScrolls(cx);
                     this.syncBadge();
                     cx.notify();
                   });
@@ -1053,6 +1242,8 @@ export default class CohereHCMod extends View {
                   } else if (tab.id === "inbox" && vm.online) {
                     cx.spawn(async (cx) => {
                       await this.ctrl.refresh();
+                      this.checkCallCompletionToasts(cx);
+                      this.syncExpandedReplyScrolls(cx);
                       this.syncBadge();
                       cx.notify();
                     });
@@ -1404,9 +1595,16 @@ export default class CohereHCMod extends View {
     const isCall = comp.mode === "call";
     const isHandoff = comp.mode === "handoff";
     const targetName = panel.name || panel.address;
-    const replySuffix = vm.selectedSource
-      ? tr(lang, "comp_call_reply_suffix", { addr: vm.selectedSource.address })
-      : "";
+    const rawSrc = vm.selectedSource;
+    const isSelfTarget = Boolean(
+      rawSrc && rawSrc.host_id === panel.host_id && rawSrc.address === panel.address
+    );
+    const effectiveSrc = isSelfTarget ? null : rawSrc;
+    const replySuffix = effectiveSrc
+      ? tr(lang, "comp_call_reply_suffix", { addr: effectiveSrc.title || effectiveSrc.name || effectiveSrc.address })
+      : isSelfTarget
+        ? tr(lang, "comp_call_self_hint")
+        : "";
     const title = isCall
       ? tr(lang, "comp_call_title", { target: targetName, replySuffix })
       : isHandoff
@@ -1521,7 +1719,7 @@ export default class CohereHCMod extends View {
                 }
                 const ifStatus = this.composerIfIdle ? "idle" : "";
                 const resFile = this.composerResultFileState.value().trim();
-                const src = vm.selectedSource;
+                const src = effectiveSrc;
                 this.composerTextState.blur();
                 cx.spawn(async (cx) => {
                   let res;
@@ -1598,6 +1796,7 @@ export default class CohereHCMod extends View {
       vm.selectedSource &&
       vm.selectedSource.host_id === panel.host_id &&
       vm.selectedSource.address === panel.address;
+    const isPinnedSrc = vm.sourceMode === "pinned" && isSrc;
     const isRenaming = this.renamingPanelKey === key && panel.state !== "finished";
     const preview = vm.panelPreviews[key];
     const showPreview = this.expandedPreviews.has(key);
@@ -1836,12 +2035,14 @@ export default class CohereHCMod extends View {
                     (_e, cx) => {
                       if (showPreview) {
                         this.expandedPreviews.delete(key);
+                        this.releasePreviewScrollHandle(key);
                         cx.notify();
                         return;
                       }
                       this.expandedPreviews.add(key);
                       cx.spawn(async (cx) => {
                         await this.ctrl.readPanel(panel.host_id, panel.address, 60);
+                        this.ensurePreviewScrollToBottom(key, cx);
                         cx.notify();
                       });
                     },
@@ -1885,14 +2086,14 @@ export default class CohereHCMod extends View {
                         .rounded(5)
                         .text_size(11)
                         .font_medium()
-                        .text_color(isSrc ? p.warm : p.muted)
+                        .text_color(isPinnedSrc ? p.warm : p.muted)
                         .cursor_pointer()
                         .hover((s) => s.bg(withAlpha(p.fg, "12")).text_color(p.fg))
                         .on_click((_e, cx) => {
-                          this.ctrl.setSourcePanel(isSrc ? null : panel);
+                          this.ctrl.setSourcePanel(isPinnedSrc ? null : { ...panel, title: displayTitle });
                           cx.notify();
                         })
-                        .child(isSrc ? tr(lang, "act_is_src") : tr(lang, "act_set_src"))
+                        .child(isPinnedSrc ? tr(lang, "act_is_src") : tr(lang, "act_set_src"))
                     )
                     .when(Boolean(vm.selectedSource && !isSrc), (bar) =>
                       bar.child(
@@ -2035,23 +2236,30 @@ export default class CohereHCMod extends View {
             )
             .when(showPreview, (col) => {
               const text = preview?.text ? preview.text.slice(-1600) : tr(lang, "preview_empty");
+              const previewScrollHandle = this.previewScrollHandles.get(key) || null;
               return col.child(
                 v_flex()
                   .w_full()
                   .max_h(180)
-                  .p(8)
+                  .pt(8)
+                  .px(8)
+                  .pb(0)
+                  .gap(0)
                   .rounded(6)
                   .bg(p.isLight ? t.background || "#F8FAFC" : "#0D0F13")
                   .border_1()
                   .border_color(p.borderCard)
                   .overflow_y_scrollbar()
+                  .when(Boolean(previewScrollHandle), (box) => box.track_scroll(previewScrollHandle))
                   .child(
                     div()
+                      .w_full()
                       .text_size(11)
                       .line_height(1.4)
                       .text_color(p.isLight ? p.fg : "#D1D5DB")
                       .child(text)
                   )
+                  .child(div().w_full().h(8).flex_shrink_0())
               );
             })
             .when(
@@ -2145,7 +2353,7 @@ export default class CohereHCMod extends View {
         .gap(6)
         .flex_wrap()
         .child(
-          vm.selectedSource
+          vm.sourceMode === "follow_focus"
             ? h_flex()
                 .id("src-active-chip")
                 .px(8)
@@ -2167,10 +2375,11 @@ export default class CohereHCMod extends View {
                     .text_color(p.warm)
                     .truncate()
                     .child(
-                      tr(lang, "src_active", {
-                        host: vm.selectedSource.host_name,
-                        name: vm.selectedSource.name || vm.selectedSource.address,
-                      })
+                      vm.focusedSource
+                        ? tr(lang, "src_focus_active", {
+                            title: vm.focusedSource.title || vm.focusedSource.name || vm.focusedSource.address,
+                          })
+                        : tr(lang, "src_focus_empty")
                     )
                 )
                 .child(
@@ -2178,46 +2387,73 @@ export default class CohereHCMod extends View {
                     .id("src-clear-btn")
                     .cursor_pointer()
                     .on_click((_e, cx) => {
-                      this.ctrl.setSourcePanel(null);
+                      this.ctrl.setFollowFocusMode(false);
                       cx.notify();
                     })
                     .child(svg("mods/cohere-hc/icons/ic-close.svg").w(10).h(10).text_color(p.warm))
                 )
-            : h_flex()
-                .id("btn-use-focused-src")
-                .px(8)
-                .py(2)
-                .gap(4)
-                .items_center()
-                .rounded(6)
-                .bg(withAlpha(p.surface, "cc"))
-                .border_1()
-                .border_color(p.borderCard)
-                .cursor_pointer()
-                .hover((s) => s.bg(p.hover).border_color(p.border))
-                .on_click((_e, cx) => {
-                  const term = f?.terminal;
-                  if (!term) {
-                    this.ctrl.setNotice("error", tr(lang, "notice_no_focused_term"));
+            : vm.sourceMode === "pinned" && vm.selectedSource
+              ? h_flex()
+                  .id("src-active-chip")
+                  .px(8)
+                  .py(2)
+                  .gap(5)
+                  .items_center()
+                  .rounded(6)
+                  .bg(withAlpha(p.warm, "1e"))
+                  .border_1()
+                  .border_color(withAlpha(p.warm, "55"))
+                  .max_w("100%")
+                  .child(svg("mods/cohere-hc/icons/ic-pin.svg").w(10).h(10).flex_shrink_0().text_color(p.warm))
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w_0()
+                      .text_size(11)
+                      .font_medium()
+                      .text_color(p.warm)
+                      .truncate()
+                      .child(
+                        tr(lang, "src_active", {
+                          host: vm.selectedSource.host_name,
+                          name: vm.selectedSource.title || vm.selectedSource.name || vm.selectedSource.address,
+                        })
+                      )
+                  )
+                  .child(
+                    div()
+                      .id("src-clear-btn")
+                      .cursor_pointer()
+                      .on_click((_e, cx) => {
+                        this.ctrl.setSourcePanel(null);
+                        cx.notify();
+                      })
+                      .child(svg("mods/cohere-hc/icons/ic-close.svg").w(10).h(10).text_color(p.warm))
+                  )
+              : h_flex()
+                  .id("btn-use-focused-src")
+                  .px(8)
+                  .py(2)
+                  .gap(4)
+                  .items_center()
+                  .rounded(6)
+                  .bg(withAlpha(p.surface, "cc"))
+                  .border_1()
+                  .border_color(p.borderCard)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(p.hover).border_color(p.border))
+                  .on_click((_e, cx) => {
+                    const liveTerm = f?.terminal || focused()?.terminal || "";
+                    if (liveTerm) {
+                      this.lastObservedFocusedTerm = liveTerm;
+                    }
+                    this.syncLiveFocusedPanel(lang);
+                    this.ctrl.setFollowFocusMode(true);
+                    this.ctrl.setNotice("info", tr(lang, "notice_src_follow_on"));
                     cx.notify();
-                    return;
-                  }
-                  const bare = term.includes("/") ? term.slice(term.lastIndexOf("/") + 1) : term;
-                  const matched = (vm.panels || []).find((pn) => pn.address === term || pn.address === bare);
-                  if (matched) {
-                    this.ctrl.setSourcePanel(matched);
-                    this.ctrl.setNotice(
-                      "info",
-                      tr(lang, "notice_src_set", { label: `${matched.host_name}/${matched.name || matched.address}` })
-                    );
-                  } else {
-                    this.ctrl.setSourcePanel({ host_id: vm.hosts[0]?.id || "", host_name: "local", address: bare });
-                    this.ctrl.setNotice("info", tr(lang, "notice_src_set", { label: term }));
-                  }
-                  cx.notify();
-                })
-                .child(svg("mods/cohere-hc/icons/ic-pin.svg").w(10).h(10).text_color(p.muted))
-                .child(div().text_size(11).text_color(p.muted).child(tr(lang, "src_pick_focused")))
+                  })
+                  .child(svg("mods/cohere-hc/icons/ic-pin.svg").w(10).h(10).text_color(p.muted))
+                  .child(div().text_size(11).text_color(p.muted).child(tr(lang, "src_pick_focused")))
         )
         .when(Boolean(this.panelHostFilter), (row) =>
           row.child(
@@ -2418,10 +2654,39 @@ export default class CohereHCMod extends View {
               const active = call.status === "waiting" || call.status === "blocked" || call.status === "pending_reply";
               const stCol = this.statusColor(t, call.status);
               const isExpanded = this.expandedCallIds.has(call.id);
-              const replyOneLine = call.reply_text
-                ? call.reply_text.replace(/\s+/g, " ").trim().slice(0, 140)
-                : "";
-              const hasInsertTarget = Boolean(vm.selectedSource?.address || call.source_terminal);
+              const latestExpandedId = Array.from(this.expandedCallIds).pop() || "";
+              const conclusionText = extractReplyConclusion(call.reply_text || "");
+              const hasDistinctConclusion = Boolean(
+                call.reply_text && conclusionText && conclusionText.trim() !== call.reply_text.trim()
+              );
+              const showingFull = !hasDistinctConclusion || this.fullViewCallIds.has(call.id);
+              const displayedReply = showingFull ? call.reply_text : conclusionText;
+              const replyTail = summarizeReplyTail(conclusionText || call.reply_text, 180);
+              const replyScrollHandle = this.callReplyScrollHandles.get(call.id) || null;
+              let insertInfo = null;
+              if (call.source_terminal) {
+                const boundPanel = (vm.panels || []).find(
+                  (pn) => (!call.source_host_id || pn.host_id === call.source_host_id) && pn.address === call.source_terminal
+                );
+                const rawLbl = boundPanel?.name || call.source_terminal;
+                insertInfo = {
+                  kind: "bound",
+                  target: { host_id: call.source_host_id || "", address: call.source_terminal },
+                  label: rawLbl.length > 18 ? `${rawLbl.slice(0, 18)}…` : rawLbl,
+                };
+              } else {
+                const fb = vm.selectedSource || vm.focusedSource;
+                if (fb?.address && !(fb.host_id === call.target_host_id && fb.address === call.target_terminal)) {
+                  const rawLbl = fb.title || fb.name || fb.address;
+                  insertInfo = {
+                    kind: "focus",
+                    target: fb,
+                    label: rawLbl.length > 18 ? `${rawLbl.slice(0, 18)}…` : rawLbl,
+                  };
+                }
+              }
+              const showFollowUpInput = Boolean(call.reply_text && insertInfo && call.id === latestExpandedId);
+              const noteVal = showFollowUpInput ? this.callFollowUpState.value().trim() : "";
               const crossHost = Boolean(
                 call.source_host_id && call.target_host_id && call.source_host_id !== call.target_host_id
               );
@@ -2449,9 +2714,9 @@ export default class CohereHCMod extends View {
                     .cursor_pointer()
                     .on_click((_e, cx) => {
                       if (this.expandedCallIds.has(call.id)) {
-                        this.expandedCallIds.delete(call.id);
+                        this.collapseCallCard(call.id);
                       } else {
-                        this.expandedCallIds.add(call.id);
+                        this.expandCallCard(call, cx);
                       }
                       cx.notify();
                     })
@@ -2496,7 +2761,7 @@ export default class CohereHCMod extends View {
                                   cx.stop_propagation();
                                   cx.spawn(async (cx) => {
                                     const res = await this.ctrl.deletePanelCall(call.id, false);
-                                    if (res?.ok) this.expandedCallIds.delete(call.id);
+                                    if (res?.ok) this.collapseCallCard(call.id);
                                     this.syncBadge();
                                     cx.notify();
                                   });
@@ -2538,7 +2803,7 @@ export default class CohereHCMod extends View {
                         .truncate()
                         .cursor_pointer()
                         .on_click((_e, cx) => {
-                          this.expandedCallIds.add(call.id);
+                          this.expandCallCard(call, cx);
                           cx.notify();
                         })
                         .child(call.prompt || "")
@@ -2552,19 +2817,38 @@ export default class CohereHCMod extends View {
                           .child(tr(lang, "call_blocked_prefix", { msg: call.blocked_message }))
                       )
                     )
-                    .when(Boolean(replyOneLine), (sub) =>
+                    .when(Boolean(replyTail), (sub) =>
                       sub.child(
-                        div()
+                        h_flex()
                           .id(`call-reply-preview-${call.id}`)
-                          .text_size(10)
-                          .text_color(p.emerald)
-                          .truncate()
+                          .w_full()
+                          .min_w_0()
+                          .items_center()
+                          .gap(4)
                           .cursor_pointer()
                           .on_click((_e, cx) => {
-                            this.expandedCallIds.add(call.id);
+                            this.expandCallCard(call, cx);
                             cx.notify();
                           })
-                          .child(tr(lang, "call_reply_prefix", { text: replyOneLine }))
+                          .child(
+                            div()
+                              .flex_shrink_0()
+                              .text_size(10)
+                              .font_medium()
+                              .text_color(p.emerald)
+                              .child(tr(lang, "call_reply_label"))
+                          )
+                          .child(
+                            div()
+                              .flex_1()
+                              .min_w_0()
+                              .overflow_hidden()
+                              .whitespace_nowrap()
+                              .text_ellipsis_start()
+                              .text_size(10)
+                              .text_color(p.emerald)
+                              .child(replyTail)
+                          )
                       )
                     )
                 )
@@ -2598,30 +2882,97 @@ export default class CohereHCMod extends View {
                           .w_full()
                           .gap(3)
                           .pt(2)
-                          .child(div().text_size(10).font_semibold().text_color(p.emerald).child(tr(lang, "call_reply_full_label")))
+                          .child(
+                            h_flex()
+                              .w_full()
+                              .items_center()
+                              .justify_between()
+                              .gap(6)
+                              .child(
+                                div()
+                                  .text_size(10)
+                                  .font_semibold()
+                                  .text_color(p.emerald)
+                                  .child(showingFull ? tr(lang, "call_reply_full_label") : tr(lang, "view_conclusion"))
+                              )
+                              .when(hasDistinctConclusion, (bar) =>
+                                bar.child(
+                                  h_flex()
+                                    .items_center()
+                                    .gap(4)
+                                    .child(
+                                      this.filterPill(
+                                        t,
+                                        `call-view-conc-${call.id}`,
+                                        tr(lang, "view_conclusion"),
+                                        !showingFull,
+                                        (_e, cx) => {
+                                          this.fullViewCallIds.delete(call.id);
+                                          cx.notify();
+                                        },
+                                        p.emerald
+                                      )
+                                    )
+                                    .child(
+                                      this.filterPill(
+                                        t,
+                                        `call-view-full-${call.id}`,
+                                        tr(lang, "view_full_output"),
+                                        showingFull,
+                                        (_e, cx) => {
+                                          this.fullViewCallIds.add(call.id);
+                                          this.expandCallCard(call, cx);
+                                          cx.notify();
+                                        },
+                                        p.warm
+                                      )
+                                    )
+                                )
+                              )
+                          )
                           .child(
                             v_flex()
                               .id(`call-reply-full-${call.id}`)
                               .w_full()
                               .max_h(240)
-                              .p(8)
+                              .pt(8)
+                              .px(8)
+                              .pb(0)
+                              .gap(0)
                               .rounded(6)
                               .bg(p.isLight ? t.background || "#F8FAFC" : "#0D0F13")
                               .border_1()
                               .border_color(p.borderCard)
                               .overflow_y_scrollbar()
+                              .when(Boolean(replyScrollHandle), (box) => box.track_scroll(replyScrollHandle))
                               .child(
                                 div()
+                                  .w_full()
                                   .text_size(11)
                                   .line_height(1.45)
                                   .text_color(p.isLight ? p.fg : "#E5E7EB")
-                                  .child(call.reply_text)
+                                  .child(displayedReply)
                               )
+                              .child(div().w_full().h(8).flex_shrink_0())
                           )
                       )
                     )
                     .when(Boolean(call.error_message), (sub) =>
                       sub.child(div().text_size(10).text_color(p.coral).child(call.error_message))
+                    )
+                    .when(showFollowUpInput, (sub) =>
+                      sub.child(
+                        Input.new(this.callFollowUpState)
+                          .w_full()
+                          .px(8)
+                          .py(4)
+                          .rounded(5)
+                          .bg(p.canvas)
+                          .border_1()
+                          .border_color(p.input)
+                          .text_size(11)
+                          .text_color(p.fg)
+                      )
                     )
                     .child(
                       h_flex()
@@ -2633,9 +2984,9 @@ export default class CohereHCMod extends View {
                             this.actionButton(
                               t,
                               `call-copy-${call.id}`,
-                              tr(lang, "btn_copy_reply"),
+                              showingFull ? tr(lang, "btn_copy_reply") : tr(lang, "btn_copy_conclusion"),
                               (_e, cx) => {
-                                cx.write_to_clipboard(call.reply_text);
+                                cx.write_to_clipboard(displayedReply);
                                 this.ctrl.setNotice("success", tr(lang, "notice_reply_copied"));
                                 cx.notify();
                               },
@@ -2643,15 +2994,29 @@ export default class CohereHCMod extends View {
                             )
                           )
                         )
-                        .when(Boolean(call.reply_text && hasInsertTarget), (bar) =>
+                        .when(Boolean(call.reply_text && insertInfo), (bar) =>
                           bar.child(
                             this.actionButton(
                               t,
                               `call-insert-${call.id}`,
-                              tr(lang, "btn_insert_source"),
+                              noteVal
+                                ? tr(lang, "btn_send_with_note", { target: insertInfo.label })
+                                : tr(
+                                    lang,
+                                    insertInfo.kind === "bound" ? "btn_insert_bound_src" : "btn_insert_focus_src",
+                                    { target: insertInfo.label }
+                                  ),
                               (_e, cx) => {
                                 cx.spawn(async (cx) => {
-                                  await this.ctrl.insertCallReplyToSource(call);
+                                  const res = await this.ctrl.insertCallReplyToSource(call, {
+                                    useFullText: showingFull,
+                                    note: noteVal,
+                                    fallbackTarget: insertInfo.target,
+                                  });
+                                  if (res?.ok && showFollowUpInput) {
+                                    this.callFollowUpState.set_value("");
+                                    this.callFollowUpState.blur();
+                                  }
                                   cx.notify();
                                 });
                               },
@@ -3942,6 +4307,7 @@ export default class CohereHCMod extends View {
 
     const lang = this.currentLang();
     this.ctrl.setLang(lang);
+    this.syncLiveFocusedPanel(lang);
 
     const p = this.palette(t);
     const vm = this.ctrl.getViewModel();

@@ -28,7 +28,55 @@ var (
 	ansiCSIRegexp  = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 	ansiOSCRegexp  = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	dividerLineReg = regexp.MustCompile(`^[\s]*[─━═\-]{16,}[\s]*$`)
+	piTookLineReg  = regexp.MustCompile(`^Took \d+(?:\.\d+)?\s*(?:ms|s|m|h)$`)
+	codexRanReg    = regexp.MustCompile(`^[›>•\-]?\s*Ran \d+ commands?(?:\s*\(.*\))?$`)
+	claudeToolReg  = regexp.MustCompile(`^\s*⎿\s+`)
 )
+
+// ExtractPanelCallConclusion strips leading shell/tool execution logs from a captured
+// agent reply (Pi `Took 1.4s`, Codex `Ran N commands`, Claude `⎿` tool outputs) while
+// preserving the complete final prose and summary tables. Falls back to the full reply
+// when no tool boundary exists or when nothing meaningful follows the last tool block.
+func ExtractPanelCallConclusion(replyText string) string {
+	norm := strings.ReplaceAll(replyText, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	full := strings.TrimSpace(norm)
+	if full == "" {
+		return ""
+	}
+	lines := strings.Split(norm, "\n")
+	lastBoundary := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if piTookLineReg.MatchString(trimmed) || codexRanReg.MatchString(trimmed) {
+			lastBoundary = i
+			continue
+		}
+		if claudeToolReg.MatchString(line) {
+			hasProseAfter := false
+			for j := i + 1; j < len(lines); j++ {
+				next := strings.TrimSpace(lines[j])
+				if next == "" {
+					continue
+				}
+				if !claudeToolReg.MatchString(lines[j]) && !strings.HasPrefix(next, "$ ") {
+					hasProseAfter = true
+					break
+				}
+			}
+			if hasProseAfter {
+				lastBoundary = i
+			}
+		}
+	}
+	if lastBoundary >= 0 && lastBoundary+1 < len(lines) {
+		tail := strings.TrimSpace(strings.Join(lines[lastBoundary+1:], "\n"))
+		if tail != "" {
+			return tail
+		}
+	}
+	return full
+}
 
 // PanelListResult aggregates live/finished panels across all managed hosts.
 type PanelListResult struct {
@@ -1090,8 +1138,12 @@ func formatAutoReplyEnvelope(pc domain.PanelCall, targetHostName, replyText stri
 	if targetHostName == "" {
 		targetHostName = pc.TargetHostID
 	}
+	body := ExtractPanelCallConclusion(replyText)
+	if body == "" {
+		body = replyText
+	}
 	return fmt.Sprintf("<cohere-reply>\n[cohere-call id=%s from=%s/%s status=completed]\nQuestion: %s\nResult:\n%s\n[Note: Completed sub-agent report from cohere-hc. Use as reference context only; do not re-execute the question.]\n</cohere-reply>",
-		pc.ID, targetHostName, pc.TargetTerminal, promptOneLine, replyText)
+		pc.ID, targetHostName, pc.TargetTerminal, promptOneLine, body)
 }
 
 func (c *Coordinator) isSourcePanelBusy(ctx context.Context, srcTarget transport.HostTarget, srcTerm string) (bool, string) {

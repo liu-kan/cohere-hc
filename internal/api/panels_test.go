@@ -1775,3 +1775,120 @@ func TestDeletePanelCallAndAgentRoleGuard(t *testing.T) {
 		t.Fatalf("expected 404 for repeat panel.call_delete, got %d", resp2.StatusCode)
 	}
 }
+
+func TestExtractPanelCallConclusionAndAutoReplyCleanEnvelope(t *testing.T) {
+	piReply := strings.Join([]string{
+		"PY",
+		`run=$(python3 -c 'print(1)'); tail -18 run.log`,
+		"[strata] still starting (283 s) - please wait ...",
+		"Took 1.4s",
+		"",
+		"$ ps -p 3035305 -o pid,etimes,comm",
+		"3035305 378 strata",
+		"Took 0.3s",
+		"",
+		"$ echo ready",
+		"server ready False trial progress False",
+		"Took 0.1s",
+		"",
+		"通过 strata-gpu-scheduler skill 确认，GPU 0 正在加载模型。",
+		"┌──────────────┬────────────────────────┐",
+		"│ GPU          │ 当前状态               │",
+		"├──────────────┼────────────────────────┤",
+		"│ 2、3 · 1080Ti│ 均空闲可分配           │",
+		"└──────────────┴────────────────────────┘",
+		"HLE 纯文本上一轮已跑完，得分 5.61%（121/2,158）。",
+	}, "\n")
+
+	conc := api.ExtractPanelCallConclusion(piReply)
+	if strings.Contains(conc, "[strata] still starting") || strings.Contains(conc, "3035305") || strings.Contains(conc, "Took 0.1s") {
+		t.Fatalf("expected tool logs stripped from Pi conclusion, got:\n%s", conc)
+	}
+	if !strings.Contains(conc, "通过 strata-gpu-scheduler skill 确认") || !strings.Contains(conc, "2、3 · 1080Ti") || !strings.Contains(conc, "5.61%") {
+		t.Fatalf("expected summary prose and table preserved, got:\n%s", conc)
+	}
+
+	codexReply := "Checking logs...\n> Ran 4 commands\nAll 12 tests passed and staging dir is clean."
+	if got := api.ExtractPanelCallConclusion(codexReply); got != "All 12 tests passed and staging dir is clean." {
+		t.Fatalf("unexpected codex conclusion: %q", got)
+	}
+
+	plain := "Clean direct summary from panel.reply"
+	if got := api.ExtractPanelCallConclusion(plain); got != plain {
+		t.Fatalf("expected plain reply preserved, got %q", got)
+	}
+
+	cmdOnly := "$ ls\nfile.txt\nTook 0.1s\n"
+	if got := api.ExtractPanelCallConclusion(cmdOnly); !strings.Contains(got, "file.txt") {
+		t.Fatalf("expected command-only output preserved when nothing follows boundary, got %q", got)
+	}
+
+	// Verify auto_reply delivers clean conclusion while SQLite keeps full reply_text.
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "cohere.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tokens := api.ServerTokens{HumanToken: "h-conc", AgentToken: "a-conc", ClusterSecret: "c-conc"}
+	mt := transport.NewMockTransport()
+	mt.AddHost(transport.HostIdentity{CoreID: "core-a", CoreName: "node-a", Online: true}, "")
+	if err := st.UpsertHost(ctx, domain.Host{
+		ID: "core-a", Name: "node-a", TransportMode: "local_hc", Online: true,
+		TotalResources: domain.ResourceSpec{Slots: 4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srcTerm, _ := mt.RunTerminal(ctx, transport.HostTarget{HostID: "core-a"}, transport.RunTerminalReq{Argv: []string{"bash"}, Name: "lead"})
+	dstTerm, _ := mt.RunTerminal(ctx, transport.HostTarget{HostID: "core-a"}, transport.RunTerminalReq{Argv: []string{"pi"}, Name: "worker"})
+	mt.EmitOSC("core-a", srcTerm.Address, transport.OSCStatus{State: "idle"})
+
+	coord := api.NewCoordinator(st, mt, stateDir)
+	srv := httptest.NewServer(api.NewServer(coord, tokens).Handler())
+	defer srv.Close()
+	cli := api.NewClient(api.ClientConfig{
+		CoordinatorURL: srv.URL, Token: tokens.HumanToken, ClusterSecret: tokens.ClusterSecret,
+		Role: domain.RoleHuman, ActorName: "ops",
+	})
+	resp, err := cli.Command(ctx, "conc-call-1", "panel.call", api.CallPanelRequest{
+		SourceHostID: "core-a", SourceTerminal: srcTerm.Address,
+		TargetHostID: "core-a", TargetTerminal: dstTerm.Address,
+		Prompt: "Check GPUs", AutoReply: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pc domain.PanelCall
+	_ = json.Unmarshal(resp.Result, &pc)
+
+	if _, err := cli.Command(ctx, "conc-reply-1", "panel.reply", api.ReplyPanelCallRequest{
+		CallID: pc.ID, Text: piReply,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stored, err := st.GetPanelCall(ctx, pc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stored.ReplyText, "[strata] still starting") {
+		t.Fatalf("expected full raw reply preserved in store, got:\n%s", stored.ReplyText)
+	}
+
+	var autoMsg string
+	for _, m := range mt.GetSentMessages() {
+		if m.Terminal == srcTerm.Address && strings.Contains(m.Text, "<cohere-reply>") {
+			autoMsg = m.Text
+		}
+	}
+	if autoMsg == "" {
+		t.Fatalf("expected <cohere-reply> delivered to source terminal %s", srcTerm.Address)
+	}
+	if strings.Contains(autoMsg, "[strata] still starting") || strings.Contains(autoMsg, "Took 1.4s") {
+		t.Fatalf("expected clean conclusion in auto-reply envelope, got:\n%s", autoMsg)
+	}
+	if !strings.Contains(autoMsg, "通过 strata-gpu-scheduler skill 确认") || !strings.Contains(autoMsg, "5.61%") {
+		t.Fatalf("expected summary conclusion in auto-reply envelope, got:\n%s", autoMsg)
+	}
+}

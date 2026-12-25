@@ -577,8 +577,8 @@ Use either the installer script or manual symlinks:
 
 #### 4. Typical 3-Step Workflow (Panel A Calls Panel B with Auto-Reply)
 1. Click **`Use Focused as Source`**, or expand Panel A and click **`Set Source`** (adds an orange pin badge on its icon).
-2. Expand target Panel B (same host or remote host) → click **`Call`** → enter the sub-task (`Auto-reply` defaults to off so your focused panel stays clean; enable it only when you want idle-gated `<cohere-reply>` wakeup) → click **`Dispatch Call`**.
-3. Track `waiting` / `blocked` / `pending_reply` / `replied` live in **`Cross-Panel Calls`** at the bottom. Click any call card to expand the **full clean reply** (no UTF-8 garbling or prior history), copy it, or click **`Insert to Source`** when ready.
+2. Expand target Panel B (same host or remote host) → click **`Call`** → enter the sub-task (`Auto-reply` defaults on when a non-self source is active and relays the clean conclusion; toggle it off for Inbox-only review) → click **`Dispatch Call`**.
+3. Track `waiting` / `blocked` / `pending_reply` / `replied` live in **`Inbox` → `Cross-Panel Calls`**. Click any call card to toggle **`Conclusion` | `Full Output`** (bottom-aligned), copy it, or click **`Send to Source`** / **`Insert to Focus`** (with optional 1-line follow-up note) when ready.
 
 ---
 
