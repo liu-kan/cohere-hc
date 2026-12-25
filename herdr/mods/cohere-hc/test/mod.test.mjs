@@ -1354,3 +1354,64 @@ test("refreshOpenPreviews tracks turn/osc_state changes and insertCallReplyToSou
   assert.match(sendCall.payload.text, /2 GPUs free \(GPU 2, GPU 3\)/);
   assert.match(sendCall.payload.text, /do not re-execute/i);
 });
+
+test("deletePanelCall dispatches panel.call_delete and inboxTotalCount deduplicates blocked calls", async () => {
+  const actions = [];
+  const snapshotWithReplies = {
+    ...SAMPLE_SNAPSHOT,
+    panel_calls: [
+      ...SAMPLE_SNAPSHOT.panel_calls, // 1 blocked call (already counted in cards as panel_call_blocked)
+      {
+        id: "pcall_2",
+        source_host_id: "core-a",
+        source_terminal: "t1",
+        target_host_id: "core-b",
+        target_terminal: "t34",
+        prompt: "Check free GPUs",
+        status: "replied",
+        reply_text: "2 GPUs free",
+      },
+    ],
+  };
+
+  const ctrl = createModController({
+    checking: () => false,
+    exec: async (_bin, args) => {
+      if (args[1] === "snapshot") {
+        return { code: 0, stdout: JSON.stringify(snapshotWithReplies), stderr: "" };
+      }
+      if (args[1] === "panels") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ ...SAMPLE_PANELS, panel_calls: snapshotWithReplies.panel_calls }),
+          stderr: "",
+        };
+      }
+      if (args[1] === "action") {
+        const ai = args.indexOf("--action");
+        const pi = args.indexOf("--payload");
+        actions.push({
+          action: args[ai + 1],
+          payload: JSON.parse(args[pi + 1]),
+        });
+        return { code: 0, stdout: JSON.stringify({ ok: true, result: { id: "pcall_2" } }), stderr: "" };
+      }
+      throw new Error(`unexpected exec: ${args.join(" ")}`);
+    },
+  });
+
+  const vm = await ctrl.refresh();
+  // Urgent inboxCount stays 6 (1 question + 1 blocked call + 4 pending approvals),
+  // while inboxTotalCount adds only the 1 non-blocked call (pcall_2) => 7.
+  assert.equal(vm.inboxCount, 6);
+  assert.equal(vm.inboxTotalCount, 7);
+
+  const delRes = await ctrl.deletePanelCall("pcall_2", false);
+  assert.equal(delRes.ok, true);
+  assert.deepEqual(actions[0], {
+    action: "panel.call_delete",
+    payload: { call_id: "pcall_2", kill_target: false },
+  });
+  assert.equal(ctrl.getViewModel().lastNotice?.level, "info");
+  assert.match(ctrl.getViewModel().lastNotice?.text || "", /pcall_2/);
+});

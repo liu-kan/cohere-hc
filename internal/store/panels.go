@@ -185,3 +185,40 @@ func (s *Store) UpdatePanelCallState(ctx context.Context, callID string, status 
 	}
 	return s.GetPanelCall(ctx, callID)
 }
+
+// DeletePanelCall removes a PanelCall row permanently and emits a panel_call.deleted event.
+func (s *Store) DeletePanelCall(ctx context.Context, callID string) (domain.PanelCall, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.PanelCall{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	pc, err := scanPanelCall(tx.QueryRowContext(ctx, panelCallSelectBase+` WHERE id = ?`, callID))
+	if err != nil {
+		return domain.PanelCall{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM panel_calls WHERE id = ?`, callID); err != nil {
+		return domain.PanelCall{}, err
+	}
+	if _, err := appendEventTx(ctx, tx, domain.Event{
+		Type: "panel_call.deleted",
+		PayloadJSON: mustJSON(map[string]any{
+			"call_id":         pc.ID,
+			"source_host_id":  pc.SourceHostID,
+			"source_terminal": pc.SourceTerminal,
+			"target_host_id":  pc.TargetHostID,
+			"target_terminal": pc.TargetTerminal,
+			"status":          pc.Status,
+		}),
+	}); err != nil {
+		return domain.PanelCall{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.PanelCall{}, err
+	}
+	return pc, nil
+}

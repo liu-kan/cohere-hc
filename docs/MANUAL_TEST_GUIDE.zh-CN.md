@@ -397,6 +397,23 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
    ```
    重新启动 B2（不加 `--bootstrap` 与 `--join`），确认 B2 恢复可写并保留原有全部项目、审批与任务历史。
 
+### 6.5 使用 `systemd --user` 托管协调端服务（`cohere-hc-coord.service`）
+1. 生成服务单元（若本机已有前台或 `screen` 运行的 `cohere-hc coord serve`，请先停止；现有 `raft/raft.db` 与 `cohere.db` 会自动复用）：
+   ```bash
+   ./scripts/install.sh --role coordinator --bootstrap --advertise-http http://100.64.0.1:7420
+   ```
+2. 重载 systemd、开启 lingering（确保 SSH 退出后继续运行、开机自启）并启动服务：
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now cohere-hc-coord.service
+   sudo loginctl enable-linger "$USER"
+   ```
+3. 检查日志与集群成员状态：
+   ```bash
+   journalctl --user -u cohere-hc-coord.service -n 50
+   cohere-hc coord cluster status
+   ```
+
 ---
 
 ## 7. Herdr 桌面端（macOS）手动安装与测试
@@ -422,11 +439,11 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
 ### 7.2 手动安装 Mod 与 Layout 到 `~/.config/herdr-app/`
 可选择脚本一键安装或纯手动软链（便于独立排障）：
 
-- **方式 A（使用脚本安装桌面角色）**：
+- **方式 A（使用脚本安装桌面角色：编译 `~/.local/bin/cohere-hc`、软链 Mod 与 Layout，并同步执行 `cohere-hc skill install --target all`）**：
   ```bash
   ./scripts/install.sh --role desktop
   ```
-- **方式 B（纯手动安装）**：
+- **方式 B（纯手动软链 + 同步安装 Skill）**：
   ```bash
   REPO_DIR="/path/to/cohere-hc"
   mkdir -p ~/.local/bin ~/.config/herdr-app/mods ~/.config/herdr-app/layouts ~/.config/cohere-hc
@@ -434,6 +451,9 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
   # 软链 Mod 目录与 Layout 文件（不触碰 ~/.config/herdr-app 下其他已有配置）
   ln -sfn "$REPO_DIR/herdr/mods/cohere-hc" ~/.config/herdr-app/mods/cohere-hc
   ln -sfn "$REPO_DIR/herdr/layouts/cohere-hc.json" ~/.config/herdr-app/layouts/cohere-hc.json
+
+  # 同步安装全部 Agent Skill、herdr-core 模板与 AGENTS.local.md
+  cohere-hc skill install --target all
 
   # 检查软链是否有效
   ls -la ~/.config/herdr-app/mods/cohere-hc ~/.config/herdr-app/layouts/cohere-hc.json
@@ -529,7 +549,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
 #### 1. 顶部栏与开关面板
 - **精简品牌栏**：左侧显示项目图标、角标健康点与实时集群状态摘要（如 `Leader hz1 · 3 节点` / `单机在线` / `无多数派 · 只读` / `离线`）；右侧为 **`+`**（新建跨节点 Agent 会话）、**`↻`**（手动刷新）及按布局动态切换的停靠/关闭控件：在独占 **`Cohere HC`** 布局中，固定左侧栏隐藏 **`靠边停靠`** / **`取消停靠`** 与 **`×`**（其浮层仅显示 **`×`**）；在其他布局（`main`、`herdr-t3`、`terminals` 等）中，左侧已停靠栏不显示 **`靠边停靠`** / **`取消停靠`**、仅显示 **`×`**（仅隐藏侧栏），浮层在左侧栏未停靠或已隐藏时显示 **`靠边停靠`**（个人布局直接写入侧栏块，只读内置布局自动创建/复用 `<layout>-cohere`），在左侧栏已可见时显示 **`取消停靠`**。在无系统标题栏（`titlebar: "none"`）的个人布局（如 **`herdr-t3`** 与 **`cohere-hc`**）中，Mod 会自动为侧栏块补写 `"window_drag": true`，按住顶部空白区或品牌标题即可拖动窗口（双击最大化/还原），所有按钮、标签页与滚动列表均不会误触拖动。
 - 隐藏侧边栏后，可在命令面板（`Cmd+Shift+P` / `app.palette`）搜索 **`Cohere HC: Open / Toggle Overlay`** 打开浮层，再点顶部 **`靠边停靠`** 即可恢复停靠栏（或选 **`Cohere HC: Switch to Cohere Layout`** 切换到独立布局）。
-- **4 个下划线主标签页**：**`会话`**（跨节点实时 Agent 会话编排）、**`主机`**（双区主机卡片与节点详情监控看板）、**`审批`**（审批与阻塞告警收件箱，联动 macOS Dock 角标）、**`任务`**（内置 `调度任务` | `验证产物` 两段切换）。**仅当当前活跃布局为 `Cohere HC`（`cohere-hc` 或其克隆布局）时**，标签栏最右侧会自动显示 **`⚙`** 设置图标直达 Herdr App 设置；在其他布局（如 `Herdr` / `main`、`Terminals` 等）或作为浮层/面板显示时自动隐藏。
+- **4 个下划线主标签页**：**`会话`**（跨节点实时 Agent 会话编排）、**`主机`**（双区主机卡片与节点详情监控看板）、**`审批`**（审批、联动 macOS Dock 角标的阻塞告警，以及支持点击展开完整回答和单条删除的**`跨面板调用记录`**）、**`任务`**（内置 `调度任务` | `验证产物` 两段切换）。**仅当当前活跃布局为 `Cohere HC`（`cohere-hc` 或其克隆布局）时**，标签栏最右侧会自动显示 **`⚙`** 设置图标直达 Herdr App 设置；在其他布局（如 `Herdr` / `main`、`Terminals` 等）或作为浮层/面板显示时自动隐藏。
 - **中英文界面切换**：默认自动跟随系统语言（macOS 读取首选 `AppleLanguages`，Linux/Windows 读取系统 locale）；如需手动覆盖，按 **`Cmd+Shift+P`** 打开命令面板，选择 **`Cohere HC: Language / 界面语言...`**，在弹窗中切换 `跟随系统` / `简体中文` / `English`（持久化保存在 `~/.config/herdr-app/shared.json`）。
 
 #### 2. `会话` 标签页：分组卡片列表与点选展开操作抽屉
@@ -573,7 +593,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
   - 在源面板 A 点击 **`设为源`**（或点击顶部 **`取当前聚焦为源`**），再在同节点或另一节点的目标面板 B 展开后点击 **`转交上下文`**，确认自动抽取 A 的末屏摘要并注入 B（带 `[cohere-handoff from=...]` 标记）。
 - [ ] **`会话` 标签页 · 跨节点调用与自动回传（`panel.call`）**：
   - 选定源面板 A 后，在目标面板 B 展开并点击 **`调用`**，输入子任务、保持 **`自动回传`** 选中并点击 **`派发调用`**。
-  - 观察底部 `跨面板调用记录` 进入 `waiting`；若 B 触发权限确认进入 `blocked`，确认 **`审批`** 标签页立即出现 **`面板调用阻塞`** 高亮卡片且可一键 **`跳转到目标面板`** 处理。
+  - 切换到 **`审批`** 标签页，观察 **`跨面板调用记录`** 进入 `waiting`（可点击展开查看完整回答，并可通过状态徽章左侧的删除按钮移除记录）；若 B 触发权限确认进入 `blocked`，确认 **`审批`** 标签页立即出现 **`面板调用阻塞`** 高亮卡片且可一键 **`跳转到目标面板`** 处理。
   - B 完成后（哪怕期间关闭 macOS `herdr-app` 或发生 Raft 切主），确认协调端 Leader 自动抓取 B 的输出（或指定结果文件）并自动注入回源面板 A（带 `[cohere-call id=... from=...]`），调用记录自动变为 `replied`。
 - [ ] **动态 `⚙` 设置按钮与中英文切换**：
   - 切换到 **`Cohere HC`** 布局时，确认标签栏最右侧显示 **`⚙`** 设置图标并可直达 Herdr App 设置；切回 **`Herdr`**（`main`）等其他布局或以浮层打开时自动隐藏。

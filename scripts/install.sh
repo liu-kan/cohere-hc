@@ -4,7 +4,7 @@ set -euo pipefail
 # Standalone cohere-hc role-based installer (V2 elastic single/cluster + witness).
 # Roles:
 #   --role local       Install binary + Herdr Mod/Layout + local single-node coordinator service
-#   --role desktop     Install binary + Herdr Mod/Layout only (add --with-worker for zero-sshd outbound worker)
+#   --role desktop     Install binary + Herdr Mod/Layout + sync agent skills (--target all; add --with-worker for zero-sshd outbound worker)
 #   --role worker      Install binary + outbound reverse_hc worker service (zero sshd; ideal for macOS/laptops)
 #   --role coordinator Install binary + coordinator user service (supports single or Raft cluster)
 #   --role witness     Install binary + lightweight Raft voting witness service (zero hc, no scheduling)
@@ -12,22 +12,24 @@ set -euo pipefail
 
 ROLE="local"
 PREFIX="${COHERE_HC_BIN_DIR:-$HOME/.local/bin}"
-HERDR_CFG="${HERDR_APP_CONFIG_DIR:-$HOME/.config/herdr-app}"
-LISTEN="${COHERE_HC_LISTEN:-127.0.0.1:7420}"
+HERDR_CFG="${HERDR_APP_HOME:-${HERDR_APP_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}}"
+LISTEN="${COHERE_HC_LISTEN:-}"
 STATE_DIR="${COHERE_HC_STATE_DIR:-$HOME/.local/state/cohere-hc}"
-MODE="single"
-TRANSPORT="auto"
+MODE=""
+TRANSPORT=""
 SSH_BIN="${COHERE_HC_SSH_BIN:-}"
 SSH_PORT="${COHERE_HC_SSH_PORT:-}"
 LT_TORR=""
 LT_TIMES=""
 LT_TIMEOUT=""
-NODE_ID="$(hostname -s 2>/dev/null || hostname || echo coord-1)"
-RAFT_ADDR="127.0.0.1:7421"
+NODE_ID=""
+RAFT_ADDR=""
 ADVERTISE_HTTP=""
 BOOTSTRAP=0
 JOIN_URL=""
-INSTALL_SKILLS=1
+WRITE_CLIENT_CONFIG=0
+INSTALL_SKILLS="auto"
+SKILL_TARGET="all"
 WITH_WORKER=0
 
 while [[ $# -gt 0 ]]; do
@@ -48,62 +50,112 @@ while [[ $# -gt 0 ]]; do
     --advertise-http) ADVERTISE_HTTP="$2"; shift 2 ;;
     --bootstrap) BOOTSTRAP=1; shift ;;
     --join) JOIN_URL="$2"; shift 2 ;;
+    --write-client-config) WRITE_CLIENT_CONFIG=1; shift ;;
     --install-skills) INSTALL_SKILLS=1; shift ;;
     --no-install-skills) INSTALL_SKILLS=0; shift ;;
+    --target|--skill-target) SKILL_TARGET="$2"; INSTALL_SKILLS=1; shift 2 ;;
     --with-worker) WITH_WORKER=1; shift ;;
     -h|--help)
       echo "Usage: $0 [--role local|desktop|worker|coordinator|witness] [--with-worker] [--mode single|cluster] [--transport auto|hc|ssh]"
       echo "          [--ssh-bin PATH] [--ssh-port PORT] [--listen ADDR] [--raft-addr ADDR] [--advertise-http URL] [--node-id ID] [--bootstrap | --join URL]"
-      echo "          [--install-skills|--no-install-skills] [--bin-dir DIR] [--state-dir DIR]"
+      echo "          [--write-client-config] [--install-skills|--no-install-skills] [--target TARGETS] [--bin-dir DIR] [--state-dir DIR]"
       exit 0
       ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
   esac
 done
 
+case "$ROLE" in
+  local|desktop|worker|coordinator|witness) ;;
+  *) echo "Unknown role: $ROLE (expected local|desktop|worker|coordinator|witness)" >&2; exit 2 ;;
+esac
+
+if [[ "$INSTALL_SKILLS" == "auto" ]]; then
+  if [[ "$ROLE" == "witness" ]]; then
+    INSTALL_SKILLS=0
+  else
+    INSTALL_SKILLS=1
+  fi
+fi
+
+TOTAL_STEPS=1
+if [[ "$ROLE" == "desktop" || "$ROLE" == "local" ]]; then
+  TOTAL_STEPS=$((TOTAL_STEPS + 1))
+fi
+if [[ "$INSTALL_SKILLS" -eq 1 ]]; then
+  TOTAL_STEPS=$((TOTAL_STEPS + 1))
+fi
+if [[ "$ROLE" == "coordinator" || "$ROLE" == "local" || "$ROLE" == "witness" ]]; then
+  TOTAL_STEPS=$((TOTAL_STEPS + 1))
+fi
+if [[ "$ROLE" == "worker" || "$WITH_WORKER" -eq 1 ]]; then
+  TOTAL_STEPS=$((TOTAL_STEPS + 1))
+fi
+STEP=0
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$PREFIX"
 
-echo "[1/3] Building static cohere-hc binary (CGO_ENABLED=0)..."
+STEP=$((STEP + 1))
+echo "[$STEP/$TOTAL_STEPS] Building static cohere-hc binary (CGO_ENABLED=0)..."
 (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -o "$PREFIX/cohere-hc" ./cmd/cohere-hc)
 chmod 0755 "$PREFIX/cohere-hc"
 echo "Installed binary -> $PREFIX/cohere-hc"
 
 if [[ "$ROLE" == "desktop" || "$ROLE" == "local" ]]; then
-  echo "[2/3] Linking Herdr Mod and Layout into $HERDR_CFG..."
+  STEP=$((STEP + 1))
+  echo "[$STEP/$TOTAL_STEPS] Linking Herdr Mod and Layout into $HERDR_CFG..."
   mkdir -p "$HERDR_CFG/mods" "$HERDR_CFG/layouts"
   ln -sfn "$REPO_ROOT/herdr/mods/cohere-hc" "$HERDR_CFG/mods/cohere-hc"
   ln -sfn "$REPO_ROOT/herdr/layouts/cohere-hc.json" "$HERDR_CFG/layouts/cohere-hc.json"
   echo "Linked Mod    -> $HERDR_CFG/mods/cohere-hc"
   echo "Linked Layout -> $HERDR_CFG/layouts/cohere-hc.json"
-  INSTALL_SKILLS=1
-fi
-
-if [[ "$ROLE" == "witness" ]]; then
-  INSTALL_SKILLS=0
 fi
 
 if [[ "$INSTALL_SKILLS" -eq 1 ]]; then
-  echo "[2b/3] Installing cohere-hc agent skill (Claude/Codex/Gemini/Antigravity/Pi/.agents), herdr-core templates, and herdr-app AGENTS.local.md..."
-  "$PREFIX/cohere-hc" skill install --target all >/dev/null || echo "warning: skill install skipped"
+  STEP=$((STEP + 1))
+  echo "[$STEP/$TOTAL_STEPS] Syncing cohere-hc agent skills (--target $SKILL_TARGET)..."
+  HERDR_APP_HOME="$HERDR_CFG" "$PREFIX/cohere-hc" skill install --target "$SKILL_TARGET" >/dev/null
+  if [[ "$SKILL_TARGET" == "all" ]]; then
+    echo "Synced skills -> Claude/Codex/Grok/Copilot/Gemini/Antigravity/Pi/OpenCode/Cursor/.agents, herdr-core templates, and $HERDR_CFG/AGENTS.local.md"
+  else
+    echo "Synced skills -> --target $SKILL_TARGET"
+  fi
 fi
 
 if [[ "$ROLE" == "coordinator" || "$ROLE" == "local" || "$ROLE" == "witness" ]]; then
-  echo "[3/3] Generating user service configuration..."
+  STEP=$((STEP + 1))
+  echo "[$STEP/$TOTAL_STEPS] Generating user service configuration..."
   UNIT_NAME="cohere-hc-coord"
   PLIST_LABEL="dev.cohere.hc.coord"
-  EXTRA_ARGS="--mode $MODE --transport $TRANSPORT --node-id $NODE_ID"
+  EXTRA_ARGS=""
 
   if [[ "$ROLE" == "local" ]]; then
-    EXTRA_ARGS="--local --mode single --transport auto --node-id $NODE_ID"
+    EXTRA_ARGS="$EXTRA_ARGS --local"
   elif [[ "$ROLE" == "witness" ]]; then
     UNIT_NAME="cohere-hc-witness"
     PLIST_LABEL="dev.cohere.hc.witness"
-    EXTRA_ARGS="--mode cluster --witness --transport ssh --node-id $NODE_ID --raft-addr $RAFT_ADDR"
-  elif [[ "$MODE" == "cluster" ]]; then
-    EXTRA_ARGS="$EXTRA_ARGS --raft-addr $RAFT_ADDR"
+    EXTRA_ARGS="$EXTRA_ARGS --witness"
   fi
 
+  if [[ -n "$LISTEN" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --listen $LISTEN"
+  fi
+  if [[ -n "$MODE" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --mode $MODE"
+  fi
+  if [[ -n "$TRANSPORT" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --transport $TRANSPORT"
+  fi
+  if [[ -n "$NODE_ID" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --node-id $NODE_ID"
+  fi
+  if [[ -n "$RAFT_ADDR" ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --raft-addr $RAFT_ADDR"
+  fi
+  if [[ "$WRITE_CLIENT_CONFIG" -eq 1 ]]; then
+    EXTRA_ARGS="$EXTRA_ARGS --write-client-config"
+  fi
   if [[ -n "$SSH_BIN" ]]; then
     EXTRA_ARGS="$EXTRA_ARGS --ssh-bin $SSH_BIN"
   fi
@@ -137,10 +189,12 @@ if [[ "$ROLE" == "coordinator" || "$ROLE" == "local" || "$ROLE" == "witness" ]];
 [Unit]
 Description=Cohere HC (${ROLE})
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$PREFIX/cohere-hc coord serve --listen $LISTEN --state-dir $STATE_DIR $EXTRA_ARGS
+Environment="PATH=$PREFIX:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=$PREFIX/cohere-hc coord serve --state-dir $STATE_DIR$EXTRA_ARGS
 Restart=on-failure
 RestartSec=3
 
@@ -169,7 +223,7 @@ EOF
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>exec "$PREFIX/cohere-hc" coord serve --listen "$LISTEN" --state-dir "$STATE_DIR" $EXTRA_ARGS</string>
+    <string>exec "$PREFIX/cohere-hc" coord serve --state-dir "$STATE_DIR"$EXTRA_ARGS</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -181,7 +235,8 @@ EOF
 fi
 
 if [[ "$ROLE" == "worker" || "$WITH_WORKER" -eq 1 ]]; then
-  echo "[3b/3] Generating outbound reverse_hc worker service configuration..."
+  STEP=$((STEP + 1))
+  echo "[$STEP/$TOTAL_STEPS] Generating outbound reverse_hc worker service configuration..."
   OS="$(uname -s)"
   if [[ "$OS" == "Linux" ]]; then
     UNIT_DIR="$HOME/.config/systemd/user"
@@ -190,9 +245,11 @@ if [[ "$ROLE" == "worker" || "$WITH_WORKER" -eq 1 ]]; then
 [Unit]
 Description=Cohere HC Outbound Worker Bridge (ephemeral reverse_hc)
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
+Environment="PATH=$PREFIX:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=$PREFIX/cohere-hc worker --ephemeral=true --schedule-mode overflow
 Restart=on-failure
 RestartSec=3

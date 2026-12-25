@@ -397,6 +397,23 @@ Raft defaults to a `1s` commit timeout, `1500ms` heartbeat and base election tim
    ```
    Restart B2 without `--bootstrap` or `--join`; confirm writes resume and all existing projects, approvals, and task history remain intact.
 
+### 6.5 Running Coordinators via `systemd --user` (`cohere-hc-coord.service`)
+1. Generate the unit (stop any foreground or `screen` `cohere-hc coord serve` process first; existing `raft/raft.db` and `cohere.db` state is reused automatically):
+   ```bash
+   ./scripts/install.sh --role coordinator --bootstrap --advertise-http http://100.64.0.1:7420
+   ```
+2. Reload systemd, enable lingering (so the coordinator survives SSH logout and starts on boot), and start the service:
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now cohere-hc-coord.service
+   sudo loginctl enable-linger "$USER"
+   ```
+3. Verify logs and cluster membership:
+   ```bash
+   journalctl --user -u cohere-hc-coord.service -n 50
+   cohere-hc coord cluster status
+   ```
+
 ---
 
 ## 7. Herdr Desktop (macOS) Manual Installation & Testing
@@ -422,11 +439,11 @@ Raft defaults to a `1s` commit timeout, `1500ms` heartbeat and base election tim
 ### 7.2 Install the Mod & Layout into `~/.config/herdr-app/`
 Use either the installer script or manual symlinks:
 
-- **Option A (installer script)**:
+- **Option A (installer script — builds `~/.local/bin/cohere-hc`, links Mod & Layout, and synchronously runs `cohere-hc skill install --target all`)**:
   ```bash
   ./scripts/install.sh --role desktop
   ```
-- **Option B (manual symlinks)**:
+- **Option B (manual symlinks + skill sync)**:
   ```bash
   REPO_DIR="/path/to/cohere-hc"
   mkdir -p ~/.local/bin ~/.config/herdr-app/mods ~/.config/herdr-app/layouts ~/.config/cohere-hc
@@ -434,6 +451,9 @@ Use either the installer script or manual symlinks:
   # Symlink Mod folder and Layout file (leaves all other ~/.config/herdr-app files untouched)
   ln -sfn "$REPO_DIR/herdr/mods/cohere-hc" ~/.config/herdr-app/mods/cohere-hc
   ln -sfn "$REPO_DIR/herdr/layouts/cohere-hc.json" ~/.config/herdr-app/layouts/cohere-hc.json
+
+  # Sync agent skills, herdr-core templates, and AGENTS.local.md
+  cohere-hc skill install --target all
 
   # Verify symlinks
   ls -la ~/.config/herdr-app/mods/cohere-hc ~/.config/herdr-app/layouts/cohere-hc.json
@@ -529,7 +549,7 @@ Use either the installer script or manual symlinks:
 #### 1. Header Bar & Toggling the Panel
 - **Compact brand header**: Left side shows the project icon, health dot, and live cluster summary (e.g., `Leader hz1 · 3 peers` / `Single Online` / `No Quorum · Read-Only` / `Offline`). Right side provides **`+`** (new cross-node agent session), **`↻`** (manual refresh), and layout-aware dock/close controls: on the dedicated **`Cohere HC`** layout, the fixed left sidebar hides **`Dock`** / **`Undock`** and **`×`** (and its floating overlay hides **`Dock`** / **`Undock`** while showing **`×`**); on all other layouts (`main`, `herdr-t3`, `terminals`, etc.), the docked left sidebar hides **`Dock`** / **`Undock`** and shows **`×`** (hides without opening an overlay), while the floating overlay shows **`Dock`** when the left sidebar is absent/hidden (inserting into personal layouts or creating/reusing `<layout>-cohere` for read-only built-in layouts) and **`Undock`** when the left sidebar is already visible. In borderless (`titlebar: "none"`) personal layouts such as **`herdr-t3`** and **`cohere-hc`**, the Mod automatically ensures `"window_drag": true` on its sidebar block so holding and dragging the blank top strip or brand area moves the window (and double-clicking maximizes/restores), while all buttons, tabs, and scrollable content stop propagation cleanly.
 - After hiding the sidebar, open the Command Palette (`Cmd+Shift+P` / `app.palette`), choose **`Cohere HC: Open / Toggle Overlay`**, and click **`Dock`** to bring back the docked sidebar (or choose **`Cohere HC: Switch to Cohere Layout`**).
-- **4 underlined primary tabs**: **`Sessions`** (live cross-node agent session orchestration), **`Hosts`** (two-zone host cards and detail telemetry dashboard), **`Inbox`** (approvals and blocked alerts, synced to the macOS Dock badge), and **`Tasks`** (`DAG Tasks` | `Artifacts` sub-tab switcher). The **`⚙`** settings icon at the right end of the tab bar appears **only when the active layout is `Cohere HC`** (`cohere-hc` or a clone of it), and hides automatically on all other layouts (`Herdr` / `main`, `Terminals`, etc.) and inside overlays/panes.
+- **4 underlined primary tabs**: **`Sessions`** (live cross-node agent session orchestration), **`Hosts`** (two-zone host cards and detail telemetry dashboard), **`Inbox`** (approvals, blocked alerts synced to the macOS Dock badge, and **`Cross-Panel Calls`** with expandable full replies and per-card delete buttons), and **`Tasks`** (`DAG Tasks` | `Artifacts` sub-tab switcher). The **`⚙`** settings icon at the right end of the tab bar appears **only when the active layout is `Cohere HC`** (`cohere-hc` or a clone of it), and hides automatically on all other layouts (`Herdr` / `main`, `Terminals`, etc.) and inside overlays/panes.
 - **Language switching**: Defaults to following the OS language (macOS primary `AppleLanguages`; Linux/Windows system locale). To override manually, press **`Cmd+Shift+P`**, select **`Cohere HC: Language...`**, and choose `Follow System`, `Simplified Chinese`, or `English` (persisted in `~/.config/herdr-app/shared.json`).
 
 #### 2. `Sessions` Tab: Grouped Session List & Expandable Action Drawer
@@ -573,7 +593,7 @@ With the `cohere-hc` layout loaded, verify each item interactively:
   - Click **`Set Source`** on Panel A (or **`Use Focused as Source`** at the top), expand Panel B (same or different host), and click **`Handoff`** to confirm A's recent screen excerpt is injected into B with a `[cohere-handoff from=...]` header.
 - [ ] **`Sessions` tab · Cross-node `panel.call` & auto-reply**:
   - With Panel A selected as source, expand Panel B, click **`Call`**, enter a sub-task, keep **`Auto-reply`** checked, and click **`Dispatch Call`**.
-  - Watch **`Cross-Panel Calls`** move to `waiting`. If B hits a permission prompt (`blocked`), confirm **`Inbox`** immediately shows a **`Panel Call Blocked`** card with a one-click **`Jump to Target Panel`** button.
+  - Switch to **`Inbox`** and watch **`Cross-Panel Calls`** move to `waiting` (expandable to view full replies and removable via the trash button beside the status pill). If B hits a permission prompt (`blocked`), confirm **`Inbox`** immediately shows a **`Panel Call Blocked`** card with a one-click **`Jump to Target Panel`** button.
   - Once B finishes (even if macOS `herdr-app` was closed or a Raft Leader failover occurred), confirm the Leader reads B's output (or result file), injects `[cohere-call id=... from=...]` back into Panel A, and marks the call `replied`.
 - [ ] **Dynamic `⚙` settings button & language switcher**:
   - When switched to the **`Cohere HC`** layout, confirm **`⚙`** appears at the right end of the tab bar and opens Herdr App Settings. Switch back to **`Herdr`** (`main`) or open as an overlay and confirm **`⚙`** disappears.

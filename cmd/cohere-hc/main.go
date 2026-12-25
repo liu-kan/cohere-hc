@@ -1565,7 +1565,7 @@ func resolveTargetHost(ctx context.Context, explicitHost string) string {
 
 func cmdPanel(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: cohere-hc panel ls|spawn|exec|rename|read|send|handoff|call|status|reply|wait|calls|cancel|interrupt|kill ...")
+		return errors.New("usage: cohere-hc panel ls|spawn|exec|rename|read|send|handoff|call|status|reply|wait|calls|cancel|delete-call|interrupt|kill ...")
 	}
 	cli, err := mustClient()
 	if err != nil {
@@ -1943,6 +1943,23 @@ func cmdPanel(args []string) error {
 			return err
 		}
 		resp, err := cli.Command(ctx, "", "panel.call_cancel", map[string]any{
+			"call_id": callID, "kill_target": *kill,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(resp)
+	case "delete-call", "call-delete":
+		if len(args) < 2 {
+			return errors.New("call_id required")
+		}
+		callID := args[1]
+		fs := flag.NewFlagSet("panel delete-call", flag.ContinueOnError)
+		kill := fs.Bool("kill", false, "Also interrupt and kill the target terminal")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		resp, err := cli.Command(ctx, "", "panel.call_delete", map[string]any{
 			"call_id": callID, "kill_target": *kill,
 		})
 		if err != nil {

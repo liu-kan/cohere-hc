@@ -184,6 +184,7 @@ export const MESSAGES = {
     btn_jump_target: "跳转目标",
     btn_copy_reply: "复制回答",
     btn_insert_source: "插入源面板",
+    btn_delete_call: "删除记录",
     call_reply_full_label: "完整回答",
     call_prompt_full_label: "任务指令",
     call_click_expand: "轻点展开完整回答",
@@ -235,7 +236,7 @@ export const MESSAGES = {
 
     // Inbox, Tasks & Artifacts
     inbox_empty_title: "收件箱已清空",
-    inbox_empty_desc: "当前没有待审批任务或阻塞提醒。",
+    inbox_empty_desc: "当前没有待审批任务、阻塞提醒或跨面板调用记录。",
     empty_no_artifacts: "暂无已验证产物。",
     artifact_meta: "{size} · sha256:{sha} · {state}",
     artifact_effective: "已生效",
@@ -269,6 +270,8 @@ export const MESSAGES = {
     notice_panel_call_failed: "派发调用失败",
     notice_call_canceled: "已取消调用 {id}",
     notice_call_cancel_failed: "取消调用失败",
+    notice_call_deleted: "已删除调用记录 {id}",
+    notice_call_delete_failed: "删除调用记录失败",
     notice_panel_interrupted: "已中断 {terminal}",
     notice_panel_interrupt_failed: "中断失败",
     notice_panel_killed: "已结束 {terminal}",
@@ -447,6 +450,7 @@ export const MESSAGES = {
     btn_jump_target: "Jump to Target",
     btn_copy_reply: "Copy Reply",
     btn_insert_source: "Insert to Source",
+    btn_delete_call: "Delete",
     call_reply_full_label: "Full Reply",
     call_prompt_full_label: "Prompt",
     call_click_expand: "Click to expand full reply",
@@ -498,7 +502,7 @@ export const MESSAGES = {
 
     // Inbox, Tasks & Artifacts
     inbox_empty_title: "Inbox is clear",
-    inbox_empty_desc: "No pending approvals or blocked alerts.",
+    inbox_empty_desc: "No pending approvals, blocked alerts, or cross-panel calls.",
     empty_no_artifacts: "No verified artifacts yet.",
     artifact_meta: "{size} · sha256:{sha} · {state}",
     artifact_effective: "effective",
@@ -532,6 +536,8 @@ export const MESSAGES = {
     notice_panel_call_failed: "Panel call failed",
     notice_call_canceled: "Canceled call {id}",
     notice_call_cancel_failed: "Cancel call failed",
+    notice_call_deleted: "Deleted call {id}",
+    notice_call_delete_failed: "Delete call failed",
     notice_panel_interrupted: "Interrupted {terminal}",
     notice_panel_interrupt_failed: "Interrupt failed",
     notice_panel_killed: "Terminated {terminal}",

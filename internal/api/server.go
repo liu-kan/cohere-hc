@@ -1699,6 +1699,28 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
 		return
 
+	case "panel.call_delete":
+		var p struct {
+			CallID     string `json:"call_id"`
+			KillTarget bool   `json:"kill_target"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.CallID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "call_id is required"})
+			return
+		}
+		deleted, err := s.Coord.DeletePanelCall(ctx, req.CommandID, auth.Actor, p.CallID, p.KillTarget)
+		if err != nil {
+			status := http.StatusConflict
+			if errors.Is(err, store.ErrNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		b, _ := json.Marshal(deleted)
+		writeJSON(w, http.StatusOK, CommandResponse{CommandID: req.CommandID, Action: req.Action, Result: b})
+		return
+
 	case "panel.interrupt":
 		var p struct {
 			HostID   string `json:"host_id"`

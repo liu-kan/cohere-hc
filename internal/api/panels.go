@@ -1052,6 +1052,36 @@ func (c *Coordinator) CancelPanelCall(ctx context.Context, commandID, actor, cal
 	return updated, nil
 }
 
+// DeletePanelCall deletes a PanelCall record from Raft/SQLite, optionally killing the target terminal,
+// and cleans up any auto-managed result file.
+func (c *Coordinator) DeletePanelCall(ctx context.Context, commandID, actor, callID string, killTarget bool) (domain.PanelCall, error) {
+	callID = strings.TrimSpace(callID)
+	pc, err := c.Store.GetPanelCall(ctx, callID)
+	if err != nil {
+		return domain.PanelCall{}, err
+	}
+	if pc.TargetHostID != "" {
+		if host, hErr := c.Store.GetHost(ctx, pc.TargetHostID); hErr == nil {
+			target := transport.TargetFromHost(host)
+			if killTarget && pc.TargetTerminal != "" {
+				_ = c.Transport.InterruptTerminal(ctx, target, pc.TargetTerminal)
+				_ = c.Transport.KillTerminal(ctx, target, pc.TargetTerminal)
+			}
+			c.cleanupAutoResultFile(ctx, pc, target)
+		}
+	}
+	ar := c.ApplyCmd(ctx, "panel_call.delete", commandID, actor, map[string]any{
+		"call_id": callID,
+	})
+	if ar.Err != nil {
+		return domain.PanelCall{}, ar.Err
+	}
+	var deleted domain.PanelCall
+	_ = json.Unmarshal(ar.Result, &deleted)
+	c.notifyCallUpdated()
+	return deleted, nil
+}
+
 func formatAutoReplyEnvelope(pc domain.PanelCall, targetHostName, replyText string) string {
 	promptOneLine := strings.Join(strings.Fields(sanitizeTerminalText(pc.Prompt)), " ")
 	if r := []rune(promptOneLine); len(r) > 160 {
@@ -1265,6 +1295,9 @@ func (c *Coordinator) completePanelCallWithText(ctx context.Context, commandID, 
 				_ = json.Unmarshal(ar.Result, &updated)
 				return updated
 			}
+			if fresh, fErr := c.Store.GetPanelCall(ctx, pc.ID); fErr != nil || fresh.Status == domain.PanelCallCanceled {
+				return fresh
+			}
 			formatted := formatAutoReplyEnvelope(pc, targetHost.Name, replyText)
 			if _, sendErr := c.Transport.SendTerminal(ctx, srcTarget, transport.SendTerminalReq{
 				Terminal: pc.SourceTerminal,
@@ -1318,6 +1351,9 @@ func (c *Coordinator) retryPendingPanelReply(ctx context.Context, pc domain.Pane
 	targetName := pc.TargetHostID
 	if th, tErr := c.Store.GetHost(ctx, pc.TargetHostID); tErr == nil && th.Name != "" {
 		targetName = th.Name
+	}
+	if fresh, fErr := c.Store.GetPanelCall(ctx, pc.ID); fErr != nil || fresh.Status == domain.PanelCallCanceled {
+		return false
 	}
 	formatted := formatAutoReplyEnvelope(pc, targetName, pc.ReplyText)
 	if _, sendErr := c.Transport.SendTerminal(ctx, srcTarget, transport.SendTerminalReq{
@@ -1518,6 +1554,17 @@ func (c *Coordinator) WaitPanelCalls(ctx context.Context, req WaitPanelCallsRequ
 		for _, orig := range calls {
 			v, err := c.GetPanelCallStatus(ctx, orig.ID, includeTail)
 			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					orig.Status = domain.PanelCallCanceled
+					orig.ErrorMessage = "panel call deleted"
+					views = append(views, PanelCallStatusView{
+						Call:              orig,
+						Ended:             true,
+						ShouldWait:        false,
+						RecommendedAction: "inspect_error",
+					})
+					anyFailed = true
+				}
 				continue
 			}
 			views = append(views, v)

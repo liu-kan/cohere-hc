@@ -528,6 +528,19 @@ func ApplyToStore(ctx context.Context, st *store.Store, cmd LogCommand, term uin
 		}
 		return okJSON(updated)
 
+	case "panel_call.delete":
+		var p struct {
+			CallID string `json:"call_id"`
+		}
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return ApplyResult{StatusCode: 400, Err: err}
+		}
+		deleted, err := st.DeletePanelCall(dctx, p.CallID)
+		if err != nil {
+			return ApplyResult{StatusCode: errToHTTP(err), Err: err}
+		}
+		return okJSON(deleted)
+
 	default:
 		return ApplyResult{StatusCode: 400, Err: fmt.Errorf("unknown raft log command %q", cmd.Type)}
 	}

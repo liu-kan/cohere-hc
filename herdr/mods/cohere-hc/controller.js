@@ -431,6 +431,19 @@ export function createModController(env = {}) {
     return res;
   }
 
+  async function deletePanelCall(callId, killTarget = false) {
+    if (isChecking) return { ok: true, checking: true };
+    const res = await client.sendAction("panel.call_delete", { call_id: callId, kill_target: killTarget });
+    if (res.ok) {
+      setNotice("info", tr(state.lang, "notice_call_deleted", { id: callId }));
+      await client.fetchSnapshot(state.spaceProjectFilter, 100, 0);
+      await client.fetchPanels("", false);
+    } else {
+      setNotice("error", res.error || tr(state.lang, "notice_call_delete_failed"));
+    }
+    return res;
+  }
+
   async function interruptPanel(hostId, terminal) {
     if (isChecking) return { ok: true, checking: true };
     const res = await client.sendAction("panel.interrupt", { host_id: hostId, terminal });
@@ -556,6 +569,7 @@ export function createModController(env = {}) {
       activeTab: state.activeTab,
       spaceProjectFilter: state.spaceProjectFilter,
       inboxCount: cards.length,
+      inboxTotalCount: cards.length + (snap.panel_calls || []).filter((c) => c.status !== "blocked").length,
       cards,
       panels: orderedPanels,
       panelGroups,
@@ -603,6 +617,7 @@ export function createModController(env = {}) {
     handoffPanel,
     callPanel,
     cancelPanelCall,
+    deletePanelCall,
     interruptPanel,
     killPanel,
     focusPanel,

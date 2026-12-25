@@ -1647,3 +1647,131 @@ func TestCrossTopologyReverseHCChildrenWaitAndPanelReply(t *testing.T) {
 		t.Fatalf("expected SECOND FIFO message second in <cohere-reply>, got %q", msgs[1].Text)
 	}
 }
+
+func TestDeletePanelCallAndAgentRoleGuard(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "cohere.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	tokens := api.ServerTokens{HumanToken: "h-del-tok", AgentToken: "a-del-tok", ClusterSecret: "c-del-sec"}
+	mt := transport.NewMockTransport()
+	mt.AddHost(transport.HostIdentity{CoreID: "core-a", CoreName: "node-a", Online: true}, "")
+	if err := st.UpsertHost(ctx, domain.Host{
+		ID:             "core-a",
+		Name:           "node-a",
+		TransportMode:  "local_hc",
+		Online:         true,
+		TotalResources: domain.ResourceSpec{Slots: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	term, err := mt.RunTerminal(ctx, transport.HostTarget{HostID: "core-a"}, transport.RunTerminalReq{
+		Argv: []string{"bash"}, Name: "target",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	coord := api.NewCoordinator(st, mt, stateDir)
+	srv := httptest.NewServer(api.NewServer(coord, tokens).Handler())
+	defer srv.Close()
+
+	humanCli := api.NewClient(api.ClientConfig{
+		CoordinatorURL: srv.URL,
+		Token:          tokens.HumanToken,
+		ClusterSecret:  tokens.ClusterSecret,
+		Role:           domain.RoleHuman,
+		ActorName:      "ops",
+	})
+	agentCli := api.NewClient(api.ClientConfig{
+		CoordinatorURL: srv.URL,
+		Token:          tokens.AgentToken,
+		Role:           domain.RoleAgent,
+		ActorName:      "agent-a",
+	})
+
+	createdResp, err := humanCli.Command(ctx, "del-create-1", "panel.call", api.CallPanelRequest{
+		TargetHostID:   "core-a",
+		TargetTerminal: term.Address,
+		Prompt:         "Temporary test call",
+		AutoReply:      false,
+	})
+	if err != nil {
+		t.Fatalf("panel.call failed: %v", err)
+	}
+	var pc domain.PanelCall
+	if err := json.Unmarshal(createdResp.Result, &pc); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify it appears in Snapshot.
+	snap1, err := humanCli.Snapshot(ctx, "", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap1.PanelCalls) != 1 || snap1.PanelCalls[0].ID != pc.ID {
+		t.Fatalf("expected created call %s in snapshot, got %+v", pc.ID, snap1.PanelCalls)
+	}
+
+	// Agent role MUST be rejected (403).
+	rawBody := `{"command_id":"agent-del-1","action":"panel.call_delete","payload":{"call_id":"` + pc.ID + `"}}`
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/commands", strings.NewReader(rawBody))
+	req.Header.Set("Authorization", "Bearer "+tokens.AgentToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for agent panel.call_delete, got %d", resp.StatusCode)
+	}
+	_ = agentCli
+
+	// Human role deletes successfully (200) and removes from Snapshot + appends panel_call.deleted event.
+	if _, err := humanCli.Command(ctx, "human-del-1", "panel.call_delete", map[string]any{
+		"call_id": pc.ID,
+	}); err != nil {
+		t.Fatalf("human panel.call_delete failed: %v", err)
+	}
+	snap2, err := humanCli.Snapshot(ctx, "", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap2.PanelCalls) != 0 {
+		t.Fatalf("expected 0 panel calls after delete, got %+v", snap2.PanelCalls)
+	}
+	events, err := st.ListEventsSince(ctx, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDeleted := false
+	for _, ev := range events {
+		if ev.Type == "panel_call.deleted" && strings.Contains(ev.PayloadJSON, pc.ID) {
+			foundDeleted = true
+			break
+		}
+	}
+	if !foundDeleted {
+		t.Fatalf("expected panel_call.deleted event for %s, got %+v", pc.ID, events)
+	}
+
+	// Repeat delete returns 404.
+	req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/commands", strings.NewReader(
+		`{"command_id":"human-del-2","action":"panel.call_delete","payload":{"call_id":"`+pc.ID+`"}}`,
+	))
+	req2.Header.Set("Authorization", "Bearer "+tokens.HumanToken)
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for repeat panel.call_delete, got %d", resp2.StatusCode)
+	}
+}

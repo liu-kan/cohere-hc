@@ -90,6 +90,66 @@ cohere-hc coord serve --witness --join http://100.64.0.1:7420
 
 > Add `--transport ssh` on B1/B2 if those coordinators have no local `hc` installed (or rely on the default `--transport auto`, which automatically uses system `ssh` when local `hc` is absent). Pass `--ssh-bin /path/to/ssh` (or `COHERE_HC_SSH_BIN`) if your `ssh` binary is in a custom path, and `--ssh-port <N>` (or `COHERE_HC_SSH_PORT`, or `"ssh_port"` in `<state-dir>/coord.json`) to announce a non-22 local SSH port—it is persisted in Raft `cluster_peers` across restarts and automatically inherited by `host add` and RTT probing.
 
+### Running as a Linux `systemd --user` Service (`cohere-hc-coord.service`)
+
+#### Option A: Generate automatically via `scripts/install.sh`
+
+`scripts/install.sh` builds the static binary into `~/.local/bin/cohere-hc`, syncs agent skills (unless `--no-install-skills` or `--role witness`), and writes `~/.config/systemd/user/cohere-hc-coord.service` (or `cohere-hc-witness.service` for witnesses) without overriding `coord serve`'s auto-detected hostname, cluster mode, or Tailscale bind IP:
+
+```bash
+# Single-node local coordinator
+./scripts/install.sh --role local
+
+# Cluster B1 (Initial Leader)
+./scripts/install.sh --role coordinator --bootstrap --advertise-http http://100.64.0.1:7420
+
+# Cluster B2 (Hot-Standby Voter)
+./scripts/install.sh --role coordinator --join http://100.64.0.1:7420 --ssh-port 2222
+
+# Cluster B3 (Witness — writes cohere-hc-witness.service)
+./scripts/install.sh --role witness --join http://100.64.0.1:7420
+```
+
+#### Option B: Create `~/.config/systemd/user/cohere-hc-coord.service` manually
+
+```ini
+[Unit]
+Description=Cohere HC (coordinator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=%h/.local/bin/cohere-hc coord serve --state-dir %h/.local/state/cohere-hc --bootstrap --advertise-http http://100.64.0.1:7420
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+*(For joining voter nodes, replace `--bootstrap --advertise-http ...` with `--join http://100.64.0.1:7420` and optional `--ssh-port <N>`.)*
+
+#### Enable, survive logout (`linger`), migrate, and manage
+
+1. If an older foreground or `screen`-hosted `cohere-hc coord serve` process is running, stop it first (`kill <old_pid>`). Existing `~/.local/state/cohere-hc` Raft and SQLite state is reused automatically (`--bootstrap` and `--join` are safely skipped once `raft/raft.db` exists).
+2. Enable and start the user service:
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now cohere-hc-coord.service
+   ```
+3. Allow the user service to start on boot and stay running after SSH logout:
+   ```bash
+   sudo loginctl enable-linger "$USER"
+   ```
+4. Inspect status, follow logs, or restart after upgrading the binary:
+   ```bash
+   systemctl --user status cohere-hc-coord.service
+   journalctl --user -u cohere-hc-coord.service -f
+   systemctl --user restart cohere-hc-coord.service
+   ```
+
 ### Automatic RTT-Aware Leader Selection
 
 In cluster mode, every coordinator node periodically evaluates latency every `lt_timeout` (default **`60s`**) using a strict 3-tier target priority:
@@ -169,7 +229,7 @@ In addition to DAG tasks, operators can click inside the `Panels` tab of the `co
 
 **Herdr Sidebar UI Quick Guide (`Cohere HC` Mod)**:
 - **Header**: `+` spawns a new cross-node agent session; `↻` refreshes cluster & panels; inside the floating overlay on non-`Cohere HC` layouts, **`Dock`** (when the left sidebar is absent/hidden; clones read-only built-in layouts like `main` to `main-cohere` automatically) and **`Undock`** (when the left sidebar is visible) toggle docking cleanly (docked sidebars hide these buttons); `×` hides the sidebar or closes the overlay (hidden on the fixed sidebar of the dedicated `Cohere HC` layout). Re-open anytime via Command Palette → **`Cohere HC: Open / Toggle Overlay`** or switch via **`Cohere HC: Switch to Cohere Layout`**.
-- **Primary Tabs**: **`Sessions`** (live cross-node agent session orchestration), **`Hosts`** (two-zone host cards with click-through telemetry & `Connect Local Agent` onboarding), **`Inbox`** (approvals + `blocked` intervention alerts, synced to the macOS Dock badge), **`Tasks`** (`DAG Tasks` | `Artifacts` switcher). The **`⚙`** settings button at the right end of the tab bar is shown **only** when the active layout is **`Cohere HC`** (`cohere-hc` or a clone of it), and automatically hidden in all other layouts and overlays/panes.
+- **Primary Tabs**: **`Sessions`** (live cross-node agent session orchestration), **`Hosts`** (two-zone host cards with click-through telemetry & `Connect Local Agent` onboarding), **`Inbox`** (approvals, `blocked` intervention alerts synced to the macOS Dock badge, and **`Cross-Panel Calls`** with click-to-expand full replies and per-card delete buttons), **`Tasks`** (`DAG Tasks` | `Artifacts` switcher). The **`⚙`** settings button at the right end of the tab bar is shown **only** when the active layout is **`Cohere HC`** (`cohere-hc` or a clone of it), and automatically hidden in all other layouts and overlays/panes.
 - **Language Switching**: Follows your OS language automatically by default. Override it anytime via **`Cmd+Shift+P`** → **`Cohere HC: Language...`** (`Follow System` / `Simplified Chinese` / `English`, persisted in `~/.config/herdr-app/shared.json`).
 - **Top Session Controls**: filter pills (**`All`**, **`Attention`**, **`Working`**, **`Done`**) and the source chip (**`Use Focused as Source`** → **`Source: host · name ×`**). Sessions are grouped by urgency (`Needs Attention` → `Done` → `Working` → `Idle` → `Shell` → `Finished`).
 - **Per-Row Expanded Actions** (click any row to expand; one row open at a time):
@@ -214,6 +274,7 @@ cohere-hc --skill
 # 2. Install SKILL.md locally across all 10 agent ecosystems
 #    (Claude / Codex / Grok / Copilot / Gemini CLI / Antigravity / Pi / OpenCode / Cursor / .agents),
 #    plus herdr-core templates and herdr-app AGENTS.local.md
+#    (note: `./scripts/install.sh --role desktop`, `local`, `worker`, and `coordinator` run this automatically)
 cohere-hc skill install --target all
 
 # 3. Push SKILL.md + templates + scoped agent.json (0600) to all online remote nodes in one shot

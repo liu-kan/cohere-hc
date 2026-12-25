@@ -90,6 +90,66 @@ cohere-hc coord serve --witness --join http://100.64.0.1:7420
 
 > 若 B1/B2 协调端未安装本机 `hc`，可显式加 `--transport ssh`（或依赖默认 `--transport auto`，本机无 `hc` 时会自动切换为系统 `ssh`）。若 `ssh` 程序位于非默认路径，可传入 `--ssh-bin /path/to/ssh`（或设环境变量 `COHERE_HC_SSH_BIN`）。传入 `--ssh-port <N>`（或环境变量 `COHERE_HC_SSH_PORT`，或在 `<state-dir>/coord.json` 中设置 `"ssh_port"`）可宣告本机非 22 的 SSH 端口——该端口会持久化在 Raft `cluster_peers` 中，后续重启无需重复传参，且 `host add` 与 RTT 探测会自动继承。
 
+### 配置 Linux `systemd --user` 后台服务（`cohere-hc-coord.service`）
+
+#### 方式 A：使用 `scripts/install.sh` 自动生成
+
+`scripts/install.sh` 会将静态二进制编译到 `~/.local/bin/cohere-hc`、同步 Agent Skill（除非传 `--no-install-skills` 或 `--role witness`），并生成 `~/.config/systemd/user/cohere-hc-coord.service`（`witness` 角色为 `cohere-hc-witness.service`），不会硬编码覆盖 `coord serve` 自动探测的主机名、集群模式或 Tailscale 绑定 IP：
+
+```bash
+# 单机本地协调端
+./scripts/install.sh --role local
+
+# 集群 B1（首节点 / 初始 Leader）
+./scripts/install.sh --role coordinator --bootstrap --advertise-http http://100.64.0.1:7420
+
+# 集群 B2（热备 Voter）
+./scripts/install.sh --role coordinator --join http://100.64.0.1:7420 --ssh-port 2222
+
+# 集群 B3（Witness 见证节点——生成 cohere-hc-witness.service）
+./scripts/install.sh --role witness --join http://100.64.0.1:7420
+```
+
+#### 方式 B：手工创建 `~/.config/systemd/user/cohere-hc-coord.service`
+
+```ini
+[Unit]
+Description=Cohere HC (coordinator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=%h/.local/bin/cohere-hc coord serve --state-dir %h/.local/state/cohere-hc --bootstrap --advertise-http http://100.64.0.1:7420
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+*（加入节点将 `--bootstrap --advertise-http ...` 替换为 `--join http://100.64.0.1:7420`，按需加 `--ssh-port <N>`。）*
+
+#### 启用、退出保活（`linger`）、从前台/`screen` 迁移与运维
+
+1. 若本机已有前台或 `screen` 托管的旧 `cohere-hc coord serve` 进程，先停止它（`kill <old_pid>`）。现有 `~/.local/state/cohere-hc` 中的 Raft 与 SQLite 状态会自动复用（检测到 `raft/raft.db` 已存在时，会自动跳过重复 `--bootstrap` / `--join`）。
+2. 加载并启动用户服务：
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now cohere-hc-coord.service
+   ```
+3. 开启用户 lingering，保证 SSH 登出后服务不退出、系统重启后自动拉起：
+   ```bash
+   sudo loginctl enable-linger "$USER"
+   ```
+4. 查看状态、实时日志与升级重启：
+   ```bash
+   systemctl --user status cohere-hc-coord.service
+   journalctl --user -u cohere-hc-coord.service -f
+   systemctl --user restart cohere-hc-coord.service
+   ```
+
 ### 基于 RTT 的全自动择优切主
 
 集群模式下，每个协调端节点默认每隔 `lt_timeout`（默认 **`60s`**）按严格的三层优先级评估一次延时：
@@ -169,7 +229,7 @@ cohere-hc coord cluster status
 
 **Herdr 侧边栏 `Cohere HC` 界面速览**：
 - **顶部操作栏**：`+` 新建跨节点 Agent 会话；`↻` 刷新集群与面板；在非 `Cohere HC` 布局的浮层内，提供 **`靠边停靠`**（左侧栏未停靠或已隐藏时显示；在 `main` 等内置只读布局下会自动克隆/复用 `main-cohere`）与 **`取消停靠`**（左侧栏已可见时显示）；停靠在边栏时均不显示停靠按钮；`×` 隐藏侧边栏或关闭浮层（独占 `Cohere HC` 布局的固定侧栏不显示 `×` 与停靠按钮）。随时可在命令面板搜索 **`Cohere HC: Open / Toggle Overlay`** 打开浮层，或选择 **`Cohere HC: Switch to Cohere Layout`** 切换到独立布局。
-- **主标签页**：**`会话`**（跨节点实时 Agent 会话编排）、**`主机`**（双区主机卡片、点击详情监控与 `一键接入本机 Agent` 引导）、**`审批`**（审批与阻塞告警收件箱，联动 macOS Dock 角标）、**`任务`**（内置 `调度任务` | `验证产物` 切换）。标签栏最右侧的 **`⚙`** 设置图标**仅当当前活跃布局为 `Cohere HC`**（`cohere-hc` 或其克隆布局）时显示，在其他布局与浮层/面板中自动隐藏。
+- **主标签页**：**`会话`**（跨节点实时 Agent 会话编排）、**`主机`**（双区主机卡片、点击详情监控与 `一键接入本机 Agent` 引导）、**`审批`**（审批、联动 macOS Dock 角标的阻塞告警，以及支持点击展开完整回答和单条删除的**`跨面板调用记录`**）、**`任务`**（内置 `调度任务` | `验证产物` 切换）。标签栏最右侧的 **`⚙`** 设置图标**仅当当前活跃布局为 `Cohere HC`**（`cohere-hc` 或其克隆布局）时显示，在其他布局与浮层/面板中自动隐藏。
 - **界面语言切换**：默认自动跟随系统语言；按 **`Cmd+Shift+P`** 打开命令面板，选择 **`Cohere HC: Language / 界面语言...`** 即可在 `跟随系统` / `简体中文` / `English` 间切换并持久化到 `~/.config/herdr-app/shared.json`。
 - **会话页顶部控件**：筛选胶囊（**`全部`**、**`待处理`**、**`运行中`**、**`已完成`**）与源面板标签（**`取当前聚焦为源`** → **`源: host · name ×`**）。会话按紧急度自动分组（`待处理` → `已完成` → `运行中` → `空闲` → `终端` → `已结束`）。
 - **点击会话行展开操作**（同一时刻仅展开一行）：
@@ -214,6 +274,7 @@ cohere-hc --skill
 # 2. 在本机安装 SKILL.md（覆盖全部 10 大 Agent 目录：
 #    Claude / Codex / Grok / Copilot / Gemini CLI / Antigravity / Pi / OpenCode / Cursor / .agents）、
 #    herdr-core 模板与 herdr-app AGENTS.local.md
+#    （注：`./scripts/install.sh --role desktop` 及 `local`、`worker`、`coordinator` 会自动执行此步骤）
 cohere-hc skill install --target all
 
 # 3. 一键推送 SKILL.md + 模板 + 受限 agent.json（0600）到所有在线远端节点
