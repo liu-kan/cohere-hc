@@ -133,7 +133,7 @@ WantedBy=default.target
 
 #### Enable, survive logout (`linger`), migrate, and manage
 
-1. If an older foreground or `screen`-hosted `cohere-hc coord serve` process is running, stop it first (`kill <old_pid>`). Existing `~/.local/state/cohere-hc` Raft and SQLite state is reused automatically (`--bootstrap` and `--join` are safely skipped once `raft/raft.db` exists).
+1. If an older foreground process or rolling-release `screen` wrapper (e.g., `SCREEN -dmS cohere-hc-... roll.py` running `~/.local/state/cohere-hc/releases/.../cohere-hc coord serve`) is active, stop that `screen` wrapper and child `cohere-hc` process first (`kill <old_pid>`) so ports `7420`/`7421` and BoltDB/SQLite locks are released. Existing `~/.local/state/cohere-hc` Raft and SQLite state (`cohere.db` and `raft/raft.db`) is reused automatically (`--bootstrap` and `--join` are safely skipped once `raft/raft.db` exists).
 2. Enable and start the user service:
    ```bash
    systemctl --user daemon-reload
@@ -229,13 +229,13 @@ In addition to DAG tasks, operators can click inside the `Panels` tab of the `co
 
 **Herdr Sidebar UI Quick Guide (`Cohere HC` Mod)**:
 - **Header**: `+` spawns a new cross-node agent session; `↻` refreshes cluster & panels; inside the floating overlay on non-`Cohere HC` layouts, **`Dock`** (when the left sidebar is absent/hidden; clones read-only built-in layouts like `main` to `main-cohere` automatically) and **`Undock`** (when the left sidebar is visible) toggle docking cleanly (docked sidebars hide these buttons); `×` hides the sidebar or closes the overlay (hidden on the fixed sidebar of the dedicated `Cohere HC` layout). Re-open anytime via Command Palette → **`Cohere HC: Open / Toggle Overlay`** or switch via **`Cohere HC: Switch to Cohere Layout`**.
-- **Primary Tabs**: **`Sessions`** (live cross-node agent session orchestration), **`Hosts`** (two-zone host cards with click-through telemetry & `Connect Local Agent` onboarding), **`Inbox`** (approvals, `blocked` intervention alerts synced to the macOS Dock badge, and **`Cross-Panel Calls`** with click-to-expand full replies and per-card delete buttons), **`Tasks`** (`DAG Tasks` | `Artifacts` switcher). The **`⚙`** settings button at the right end of the tab bar is shown **only** when the active layout is **`Cohere HC`** (`cohere-hc` or a clone of it), and automatically hidden in all other layouts and overlays/panes.
+- **Primary Tabs**: **`Sessions`** (live cross-node agent session orchestration), **`Hosts`** (two-zone host cards with click-through telemetry & `Connect Local Agent` onboarding), **`Inbox`** (approvals, `blocked` intervention alerts synced to the macOS Dock badge, and **`Cross-Panel Calls`** — manual/non-`auto_reply` completions trigger a clickable toast jumping straight to `Inbox` and expanding the card, with **`Conclusion` | `Full Output`** toggle pills where both views feature an always-visible vertical scrollbar, mouse-wheel/trackpad scrolling, and initialize scrolled to the bottom on expand/toggle/`Inbox` entry, an optional 1-line follow-up instruction input, 1-click idle-gated **`Send to Source (<name>)` / `Insert to Focus (<name>)`** delivery, and a human-only trash delete button; `403` for `agent`), **`Tasks`** (`DAG Tasks` | `Artifacts` switcher). The **`⚙`** settings button at the right end of the tab bar is shown **only** when the active layout is **`Cohere HC`** (`cohere-hc` or a clone of it), and automatically hidden in all other layouts and overlays/panes.
 - **Language Switching**: Follows your OS language automatically by default. Override it anytime via **`Cmd+Shift+P`** → **`Cohere HC: Language...`** (`Follow System` / `Simplified Chinese` / `English`, persisted in `~/.config/herdr-app/shared.json`).
 - **Top Session Controls**: filter pills (**`All`**, **`Attention`**, **`Working`**, **`Done`**) and the source chip (**`Use Focused as Source`** → **`Source(Focus): "<title>" ×`**, tracking focus dynamically; or **`Source: host · name ×`** when locked via **`Set Source`**). Every dispatched `panel.call` snapshots its source at dispatch time so replies always return to the originating panel even if focus later changes. Sessions are grouped by urgency (`Needs Attention` → `Done` → `Working` → `Idle` → `Shell` → `Finished`).
 - **Per-Row Expanded Actions** (click any row to expand; one row open at a time):
   - **`Call`** (primary button): dispatch a sub-task to the panel (`Auto-reply` defaults on whenever a non-self source is active; clean conclusions are extracted automatically to avoid polluting caller context) with optional **`Send if idle`**, then click **`Dispatch Call`**—the Raft Leader watches OSC 7501 status (`blocked` alerts in `Inbox`, completion auto-relays the clean conclusion or a result file back to the dispatch-time source panel even if `herdr-app` closes, focus shifts, or the Leader fails over).
   - **`Focus`** (plus quick **`↗`** icon on each row): focus an open pane (`pane.focus`) or peek a background terminal (`terminal.peek`).
-  - **`Preview`**: read the latest 60 lines from any local or remote panel inline via the coordinator.
+  - **`Preview`**: read the latest 60 lines from any local or remote panel inline via the coordinator (vertical scrollbar always visible; auto-scrolls to the latest bottom output).
   - **`Send`**: send text to the panel (with optional **`Send if idle`**).
   - Secondary row: **`Set Source`** / **`★ Source`**, **`Handoff`** (shown on non-source panels once a source panel is selected; excerpts the source panel's latest 60 lines + optional note), **`Rename`** (live panels), **`Interrupt`** (`hc interrupt`), **`Kill`** (`hc kill`).
 - **Typical 3-step workflow**: click **`Use Focused as Source`** (or **`Set Source`** on Panel A) → expand Panel B and click **`Call`** → enter the sub-task with **`Auto-reply`** checked and click **`Dispatch Call`**.
@@ -300,17 +300,36 @@ cohere-hc coord write-agent-config --actor agent-gpu --dest ~/.config/cohere-hc/
   cohere-hc panel exec --host gpu.pve --raw -- pytest -q tests/smoke.py
   ```
 
-#### Which Nodes Need `tokens.json` vs `client.json`?
+### Self-Contained Sub-Agent Orchestration Protocol & `herdr-core` Decoupling
 
-`cohere-hc coord serve` itself **never reads `client.json`** (it only reads `~/.local/state/cohere-hc/tokens.json`). Only machines that actively run CLI / Herdr Mod / autonomous agent subcommands need `client.json` (or `COHERE_HC_CLIENT_CONFIG`):
+1. **Universal topology & NAT/segment traversal**: All cross-panel calls (`panel.call` / `status` / `wait` / `reply`) route through the `cohere-hc` coordinator cluster rather than requiring direct peer-to-peer SSH or `hc machine` pairing between execution hosts. This works identically across NAT-ed macOS laptops (`reverse_hc` `cohere-hc worker`) and isolated compute segments where nodes B and C cannot SSH into each other.
+2. **Pull-first CLI/Skill safety vs idle-gated `<cohere-reply>` delivery**:
+   - Autonomous Agent CLI calls default to `--auto-reply=false` (pull-first) so sub-agent replies never inject into the caller's stdin mid-turn; callers inspect `cohere-hc panel status <call_id>` (`should_wait` / `recommended_action`) and wait without `sleep` polling via `cohere-hc panel wait <call_id>` or `cohere-hc panel wait --children any|all --timeout 60s` (bounded check-in timeout exits `0` with `should_wait: true`).
+   - UI `Auto-reply` and `Inbox` 1-click delivery inject a `<cohere-reply> ... </cohere-reply>` reference envelope gated on `--if idle` (queuing as `pending_reply` while the source panel is busy or asleep).
+3. **Dual-channel result capture (Explicit `panel reply` + OSC 7501 `done` delta fallback & clean conclusion extraction)**:
+   - Sub-agents with `cohere-hc` + `SKILL.md` receive `$COHERE_CALL_ID` and can push clean results via `cohere-hc panel reply --text/--file` (or `--blocked`).
+   - Even without `cohere-hc` or `SKILL.md` on the target node, the coordinator records a pre-dispatch baseline, detects OSC 7501 `done` / exit, extracts only the UTF-8 rune-safe terminal delta, and strips leading tool/shell logs (Pi `Took X.Xs`, Codex `Ran N commands`, Claude `⎿` traces) to separate **`Conclusion`** from **`Full Output`**.
+4. **Loose coupling with `herdr-core` (`hc`)**:
+   - `cohere-hc` relies only on `hc`'s single-node terminal lifecycle & I/O CLI primitives (`server status`, `ls`, `run`, `screen`, `send`, `interrupt`, `kill`, `events` / OSC 7501), not on `hc`'s internal multi-agent tree. If `herdr-core` evolves its internal multi-agent mechanism while keeping basic terminal CLI compatibility, `cohere-hc` remains fully compatible.
 
-| Role | `tokens.json` | `~/.config/cohere-hc/client.json` | Recommended `role` & `actor_name` |
-| --- | --- | --- | --- |
-| Desktop (`herdr-app` / operator CLI) | Not needed | **Required** | `role: "human"`, `actor_name: "mac-operator"` (or your name), with `human_token` + `cluster_secret` |
-| Autonomous-agent `herdr-core` node (agents call `cohere-hc panel ...`) | Not needed | **Required** (or `agent.json` via `COHERE_HC_CLIENT_CONFIG`) | `role: "agent"`, `actor_name: "agent-<host-name>"` (e.g. `agent-gpu`, `agent-hz1`), with `agent_token` only (**omit `cluster_secret`**) |
-| Coordinator node (Leader / Voter) | **Required** (shared across cluster) | Optional (only if running admin CLI locally on that server) | `role: "human"`, `actor_name: "coord-<node-id>"` (via `--write-client-config`) |
-| Pure Witness node (NAS / small VPS) | **Required** (shared across cluster) | **Not needed** | — |
-| Passive `herdr-core` worker node (SSH-driven only) | **Not needed** | **Not needed** | — |
+#### Which Nodes Need `cohere-hc`, `SKILL.md`, `tokens.json`, and `client.json`?
+
+`cohere-hc` is a single binary serving both coordinator server and client roles. `cohere-hc coord serve` itself **never reads `client.json`** (it only reads `~/.local/state/cohere-hc/tokens.json`), while any node that initiates scheduling (UI or autonomous agent Skill) needs `cohere-hc` installed as a **CLI client** even if it does not run `coord serve`:
+
+| Node Role | `cohere-hc` Binary & Background Service | `hc` (`herdr-core`) | Agent `SKILL.md` | `tokens.json` | `client.json` / `agent.json` & `actor_name` |
+| --- | --- | --- | --- | --- | --- |
+| Desktop control machine (`herdr-app` / operator CLI) | **Required** (client mode for Mod/CLI; optional `cohere-hc worker` for local agents; no `coord serve`) | Required for local sessions | **Installed** (`./scripts/install.sh --role desktop` syncs `--target all`) | Not needed | `client.json` **Required** (`role: "human"`, `human_token` + `cluster_secret`, `actor_name: "mac-operator"`) |
+| Autonomous-agent `herdr-core` node (agents initiate scheduling via Skill) | **Required** (CLI client mode only — no `coord serve` service needed) | **Required** | **Required** | Not needed | `agent.json` or `client.json` **Required** (`role: "agent"`, `agent_token` only, `actor_name: "agent-<host-name>"`; omit `cluster_secret`; CLI auto-falls back to `agent.json` when `client.json` is absent) |
+| Passive SSH-scheduled `herdr-core` node (only receives tasks/calls, never schedules others) | **Not required** (required only for zero-`sshd` `reverse_hc` `cohere-hc worker`; optional if sub-agents want `cohere-hc panel reply`) | **Required** | **Optional** (recommended if `cohere-hc` is installed; otherwise OSC `done` + delta fallback works automatically) | Not needed | Not needed (or `agent.json` if `cohere-hc panel reply` is used) |
+| Coordinator node (Leader / Hot-Standby Voter) | **Required** (runs `cohere-hc coord serve` via `systemd --user`) | Optional (`--transport ssh` / `auto` supports zero-`hc`) | Synced by default if also running local agents | **Required** (shared across cluster) | `agent.json` auto-maintained; `client.json` optional (for local admin CLI via `--write-client-config`, `actor_name: "coord-<node-id>"`) |
+| Pure Witness node (`--role witness`) | **Required** (runs `cohere-hc coord serve --witness`) | **Not needed** | **Not needed** | **Required** (shared across cluster) | **Not needed** |
+
+**Minimal client-only setup for autonomous-agent nodes (no `coord serve` service needed)**:
+1. Build or copy the single static binary `~/.local/bin/cohere-hc` (`CGO_ENABLED=0 go build -o ~/.local/bin/cohere-hc ./cmd/cohere-hc`, zero C dependencies).
+2. From a coordinator holding `tokens.json`, push all 10 `SKILL.md` targets, `herdr-core` templates, and mode-`0600` `~/.config/cohere-hc/agent.json` in one command:
+   ```bash
+   cohere-hc skill install --host <node-or-all> --target all
+   ```
 
 > **Why `agent-<host-name>`?** `actor_name` is sent via `X-Cohere-Actor` and recorded as `cohere.created_by` on spawned panels (`t5 · by agent-gpu`), in `panel_calls.created_by`, and in SQLite audit events. Matching each node's custom host name makes cross-node provenance immediately readable without affecting routing (`core.id`) or auth (`token`).
 

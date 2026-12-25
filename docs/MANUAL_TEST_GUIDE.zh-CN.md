@@ -10,8 +10,9 @@
 
 ### 0.1 前置依赖
 - **Go 1.23+**（用于构建 `CGO_ENABLED=0` 静态单二进制与运行 `-race` 测试）
-- **`hc` (`herdr-core`) 0.1.22+**（协调端与所有执行节点）
-- **Python 3**（用于远端挂载核验与分块传输，无需在执行节点安装 `cohere-hc`）
+- **`hc` (`herdr-core`) 0.1.22+**（执行节点与 Agent 节点必须；`--transport ssh` / `auto` 协调端可选，Witness 节点不需要）
+- **`cohere-hc` 二进制**：纯被动 SSH 执行节点**无需**安装 `cohere-hc`；桌面 UI 机、`reverse_hc` worker 节点以及需要主动发起调度的自主 Agent 节点则需以客户端/worker 模式安装 `cohere-hc`（无需跑 `coord serve`）
+- **Python 3**（用于远端挂载核验与分块传输）
 - **Node.js 18+**（运行 Herdr Mod 单元测试）
 - **桌面端 `herdr-app`**（仅第 7 节桌面 UI 联调需要，要求 macOS 或 glibc ≥ 2.35 的 Linux）
 
@@ -398,7 +399,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
    重新启动 B2（不加 `--bootstrap` 与 `--join`），确认 B2 恢复可写并保留原有全部项目、审批与任务历史。
 
 ### 6.5 使用 `systemd --user` 托管协调端服务（`cohere-hc-coord.service`）
-1. 生成服务单元（若本机已有前台或 `screen` 运行的 `cohere-hc coord serve`，请先停止；现有 `raft/raft.db` 与 `cohere.db` 会自动复用）：
+1. 生成服务单元（若本机已有前台或滚动发布 `screen` 包装进程如 `SCREEN -dmS cohere-hc-... roll.py` 启动的 `cohere-hc coord serve`，请先停止该包装进程及子进程以释放 `7420`/`7421` 端口与数据库锁；现有 `raft/raft.db` 与 `cohere.db` 会自动复用）：
    ```bash
    ./scripts/install.sh --role coordinator --bootstrap --advertise-http http://100.64.0.1:7420
    ```
@@ -479,16 +480,18 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
    EOF
    chmod 0600 ~/.config/cohere-hc/client.json
    ```
-   - **各角色服务器是否需要 `client.json` 与 `actor_name` 命名建议**：
-     - **`cohere-hc coord serve` 服务端本身不读 `client.json`**（只读 `state-dir` 下的 `tokens.json`）。只有需要主动发起 `cohere-hc <子命令>` 或运行 Herdr Mod 的机器才需要 `client.json`（或通过 `COHERE_HC_CLIENT_CONFIG` 指定配置文件路径）：
+   - **各节点角色组件清单（`cohere-hc` / `SKILL.md` / `tokens.json` / `client.json` / `agent.json`）与 `actor_name` 命名建议**：
+     - `cohere-hc` 是服务端与客户端合一的单文件二进制。**`cohere-hc coord serve` 服务端本身不读 `client.json`**（只读 `state-dir` 下的 `tokens.json`）。任何需要主动发起调度的节点（桌面 UI 或自主 Agent Skill），即便不跑 `coord serve`，也需安装 `cohere-hc` 作为 **CLI 客户端**：
 
-     | 服务器 / 节点角色 | `tokens.json` | `client.json` | 推荐 `role` 与 `actor_name` |
-     | :--- | :--- | :--- | :--- |
-     | **桌面操作端（macOS `herdr-app`）** | 不需要 | **必须** | `role: "human"`，`actor_name: "mac-operator"`（或操作者姓名），填 `human_token` + `cluster_secret` |
-     | **跑自主 Agent 的 `herdr-core` 节点**（里面的 Agent 需要自己执行 `cohere-hc panel ...` 调度子 Agent） | 不需要 | **需要**（或 `agent.json` + `COHERE_HC_CLIENT_CONFIG`） | `role: "agent"`，推荐 **`actor_name: "agent-<节点名>"`**（如 `agent-gpu`、`agent-hz1`，与 `主机` 面板自定义名一致），只填 `agent_token`（**不要填 `cluster_secret`**） |
-     | **协调端节点（Leader / Hot-Standby Voter）** | **必须**（集群一致） | **可选**（仅当需要在该机本机敲管理 CLI 时生成） | `role: "human"`，`actor_name: "coord-<node-id>"`（可用 `--write-client-config` 自动写出） |
-     | **纯 Witness 见证节点（NAS / 小 VPS）** | **必须**（集群一致） | **不需要** | — |
-     | **纯被动计算节点**（只跑 `herdr-core` 被协调端经 SSH 调度，不主动调 `cohere-hc` CLI） | **不需要** | **不需要** | — |
+     | 服务器 / 节点角色 | `cohere-hc` 二进制与服务 | `hc`（`herdr-core`） | Agent `SKILL.md` | `tokens.json` | `client.json` / `agent.json` 与 `actor_name` |
+     | :--- | :--- | :--- | :--- | :--- | :--- |
+     | **桌面操作端（macOS `herdr-app`）** | **必须**（Mod/CLI 客户端；可选 `cohere-hc worker`；无需 `coord serve`） | 本机会话需要 | **已安装**（`--role desktop` 同步 `--target all`） | 不需要 | `client.json` **必须**（`role: "human"`，`actor_name: "mac-operator"`，`human_token` + `cluster_secret`） |
+     | **跑自主 Agent 的 `herdr-core` 节点**（里面的 Agent 需要自己执行 `cohere-hc panel ...` 调度子 Agent） | **必须**（仅作 CLI 客户端，无需 `coord serve`） | **必须** | **必须** | 不需要 | `agent.json` 或 `client.json` **必须**（`role: "agent"`，推荐 **`actor_name: "agent-<节点名>"`**，仅填 `agent_token`，**不要填 `cluster_secret`**；无 `client.json` 时自动回退读取 `agent.json`） |
+     | **纯被动 SSH 调度节点**（只接任务/调用，不主动调 `cohere-hc` CLI） | **非必须**（仅免 `sshd` 的 `reverse_hc` worker 必装；若子 Agent 需 `panel reply` 可选装） | **必须** | **可选**（装了 `cohere-hc` 时推荐；否则 OSC `done` + 增量提取自动兜底） | 不需要 | 不需要（若子 Agent 用 `cohere-hc panel reply` 可配 `agent.json`） |
+     | **协调端节点（Leader / Hot-Standby Voter）** | **必须**（`cohere-hc coord serve`） | 可选（`--transport ssh` / `auto`） | 若本机也跑 Agent 则默认同步 | **必须**（集群一致） | 自动维护 `agent.json`；`client.json` 可选（`--write-client-config`，`actor_name: "coord-<node-id>"`） |
+     | **纯 Witness 见证节点（NAS / 小 VPS）** | **必须**（`cohere-hc coord serve --witness`） | **不需要** | **不需要** | **必须**（集群一致） | **不需要** |
+
+     - **一键下发提示**：在持有 `tokens.json` 的协调端执行 `cohere-hc skill install --host <节点名或all> --target all` 会同时推送全部 10 个 Agent 的 `SKILL.md`、`herdr-core` 模板和 `0600` 权限的 `~/.config/cohere-hc/agent.json`；若该节点上的 Agent 需要运行 `cohere-hc` CLI，请确保该节点的 `PATH` 中已安装 `cohere-hc` 二进制（如 `~/.local/bin/cohere-hc`）。
 
      - **为什么推荐 `agent-<节点名>`？** `actor_name` 不参与鉴权或路由（鉴权看 `token`，路由看永久 `core.id`），它随请求头 `X-Cohere-Actor` 写入子面板标签 `cohere.created_by`（Mod 卡片显示 `t12 · by agent-gpu`）、`跨面板调用记录`（`t3 -> t8 (agent-hz1)`）及审计日志。按 `agent-<节点名>` 命名可以一眼分清是哪台机器上的自主 Agent 发起的操作，不会多台机器全撞成默认的 `herdr-agent`。
      - **跑自主 Agent 的 `herdr-core` 节点 `client.json` 配置示例**（权限 `0600`，`token` 填协调端 `tokens.json` 里的 `agent_token`，即 `chc_a_...` 开头，**不要写 `cluster_secret`**）：
@@ -555,13 +558,13 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
 #### 2. `会话` 标签页：分组卡片列表与点选展开操作抽屉
 - **顶部筛选胶囊 & 源面板标签**：
   - 筛选胶囊：`全部`、`待处理`、`运行中`、`已完成`（若从主机详情点击 `会话 N` 跳转，还会显示可关闭的 `节点: <名> ×` 过滤标签）。
-  - 源面板胶囊：未选定时显示 **`取当前聚焦为源`**，选定后变为暖色 **`源: host · name ×`**，且对应会话的 Agent 图标左上角会出现橙色图钉角标。
+  - 源面板胶囊（三态模型）：未选定时显示 **`取当前聚焦为源`**；点击后进入动态 **`源(聚焦): "<当前标题>" ×`** 并随焦点实时切换；在列表手动点击 **`设为源`** 则锁定为暖色 **`源: host · name ×`**（对应会话的 Agent 图标左上角出现橙色图钉角标）。每次派发 `panel.call` 都会在派发瞬间固化源面板，后续焦点切换不影响回传目标。
 - **分组圆角列表**：自动按紧急程度分组（`待处理` → `已完成` → `运行中` → `空闲` → `终端` → `已结束`），点击分组标题可折叠/展开。每行仅展示：
   - 左侧 `34×34` Agent 品牌彩色圆角图标（自动识别 Antigravity / Claude / Codex / Grok Build / Copilot CLI / Gemini / Pi / OpenCode / Cursor / Aider / Amp / Cohere，以及任意报告 OSC 7501 或在 `programs.json` 中配置的自定义 Agent）；
   - 中间两行信息：`● 主机名 · 会话标题` 与 `状态 · 编号 · ~/实时目录`（目录左侧自动省略，优先显示最深层目录）；
   - 右侧可选 **`↗`** 快捷跳转/聚焦按钮（本地或已配对 `hc machine` 主机可直接一键跳转）与动态状态图标（`运行中` 旋转环 / `已完成` 绿勾 / `待处理` 红色感叹号）。
 - **点击任意会话行**：高亮选中并就地展开操作抽屉（**同一时刻仅展开一行**，保持列表清爽）：
-  - **主操作 4 格**：**`调用`**（暖色主按钮，支持勾选 `自动回传` 与 `仅 idle 发送`）、**`聚焦`**、**`预览`**（远程抓屏 60 行）、**`发消息`**；
+  - **主操作 4 格**：**`调用`**（暖色主按钮，支持勾选 `自动回传` 与 `仅 idle 发送`）、**`聚焦`**、**`预览`**（远程抓屏 60 行，常显垂直滚动条、支持滚轮/触控板滚动并自动滚动到底部）、**`发消息`**；
   - **次级底栏**：`设为源` / `★ 当前源`、`转交上下文`（选定源面板后出现在其他行）、`改名`（仅运行中面板）、`中断`、`结束`。
 
 #### 3. `主机` 标签页：双区主机卡片与节点详情监控看板
@@ -578,7 +581,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
 #### 4. 典型 3 步联动示例（面板 A 调面板 B 干活并自动回收结果）
 1. 点击顶部 **`取当前聚焦为源`**，或在源会话 A 展开后点 **`设为源`**（图标左上角出现橙色图钉）；
 2. 点击同节点或远端节点目标会话 B 展开 → 点 **`调用`** → 填写子任务（存在非自身源面板时默认开启 **`自动回传`** 并仅投递剥离工具日志后的净结论；如需先审后发可关闭）→ 点 **`派发调用`**；
-3. 在 **`审批` → `跨面板调用记录`** 中实时追踪 `waiting` / `blocked` / `pending_reply` / `replied` 状态；点击任意调用卡片可切换 **`净结论` | `完整输出`**（下对齐显示），一键 **`复制结论`** 或 **`发回原源`** / **`插入焦点`**（支持附带一行下一步指令）。
+3. 在 **`审批` → `跨面板调用记录`** 中实时追踪 `waiting` / `blocked` / `pending_reply` / `replied` 状态（手动/非 `auto_reply` 调用完成时会弹出可点击通知直达 `审批` 并展开卡片）；点击任意调用卡片可切换 **`净结论` | `完整输出`**（两种视图均配备常显垂直滚动条、支持滚轮/触控板滚动，且在展开、切换视图与切入 `审批` 页时自动初始化滚至底部），一键 **`复制结论`**、通过仅限人工角色的删除按钮移除记录，或填写可选一行追问备注并点击 **`发回原源 (<name>)`** / **`插入焦点 (<name>)`**（仅 idle 投递）。
 
 ---
 
@@ -593,7 +596,7 @@ Raft 的默认提交间隔为 `1s`，心跳超时和普通节点的选举超时�
   - 在源面板 A 点击 **`设为源`**（或点击顶部 **`取当前聚焦为源`**），再在同节点或另一节点的目标面板 B 展开后点击 **`转交上下文`**，确认自动抽取 A 的末屏摘要并注入 B（带 `[cohere-handoff from=...]` 标记）。
 - [ ] **`会话` 标签页 · 跨节点调用与自动回传（`panel.call`）**：
   - 选定源面板 A 后，在目标面板 B 展开并点击 **`调用`**，输入子任务、保持 **`自动回传`** 选中并点击 **`派发调用`**。
-  - 切换到 **`审批`** 标签页，观察 **`跨面板调用记录`** 进入 `waiting`（可点击展开查看完整回答，并可通过状态徽章左侧的删除按钮移除记录）；若 B 触发权限确认进入 `blocked`，确认 **`审批`** 标签页立即出现 **`面板调用阻塞`** 高亮卡片且可一键 **`跳转到目标面板`** 处理。
+  - 切换到 **`审批`** 标签页，观察 **`跨面板调用记录`** 进入 `waiting`（确认手动/非 `auto_reply` 调用完成会弹出通知并可点击直达展开卡片；切换 **`净结论` | `完整输出`** 并确认两者均显示常显垂直滚动条、可通过滚轮/触控板顺畅滚动且在展开/切换/切入 `审批` 页时自动滚至底部；确认可选一行追问备注 + 仅 idle **`发回原源` / `插入焦点`** 按钮及状态徽章左侧仅限人工角色的删除按钮可用）。若 B 触发权限确认进入 `blocked`，确认 **`审批`** 标签页立即出现 **`面板调用阻塞`** 高亮卡片且可一键 **`跳转到目标面板`** 处理。
   - B 完成后（哪怕期间关闭 macOS `herdr-app` 或发生 Raft 切主），确认协调端 Leader 自动抓取 B 的输出（或指定结果文件）并自动注入回源面板 A（带 `[cohere-call id=... from=...]`），调用记录自动变为 `replied`。
 - [ ] **动态 `⚙` 设置按钮与中英文切换**：
   - 切换到 **`Cohere HC`** 布局时，确认标签栏最右侧显示 **`⚙`** 设置图标并可直达 Herdr App 设置；切回 **`Herdr`**（`main`）等其他布局或以浮层打开时自动隐藏。
