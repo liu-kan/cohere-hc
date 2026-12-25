@@ -19,6 +19,13 @@ import {
   isLightTheme,
   isCohereHCLayout,
   shouldShowAppSettingsButton,
+  resolveEffectiveLayoutName,
+  findCohereSidebarInfo,
+  resolveDockControlMode,
+  shouldShowClosePanelButton,
+  insertCohereSidebarBlock,
+  dockCohereSidebar,
+  undockCohereSidebar,
   parseCommandArgv,
   patchCohereBlockWindowDrag,
   needsCohereBlockWindowDrag,
@@ -1040,4 +1047,231 @@ test("main.js keeps root free of track_focus hitbox and avoids setTimeout/setInt
     assert.equal(/\bsetTimeout\s*\(/.test(content), false, `${entry} must not use setTimeout`);
     assert.equal(/\bsetInterval\s*\(/.test(content), false, `${entry} must not use setInterval`);
   }
+});
+
+test("resolveDockControlMode, shouldShowClosePanelButton, and Dock/Undock orchestrations match the 5-row layout matrix", async () => {
+  const cohereLayout = {
+    title: "Cohere HC",
+    type: "row",
+    children: [
+      { id: "cohere-hc", type: "block", window_drag: true, content: { mod: "cohere-hc" } },
+      { id: "work", type: "block", content: { tab: "active" } },
+    ],
+  };
+  const mainShippedLayout = {
+    title: "Herdr",
+    type: "row",
+    titlebar: "none",
+    traffic_lights: [16, 12],
+    children: [
+      { id: "sidebar", type: "column", children: [{ id: "spaces", type: "block", content: { mod: "sheet-side" } }] },
+      { id: "work", type: "block", content: { tab: "active" } },
+    ],
+  };
+  const mainCohereVisible = {
+    title: "Herdr",
+    type: "row",
+    children: [
+      { id: "cohere-hc", type: "block", window_drag: true, content: { mod: "cohere-hc" } },
+      { id: "sidebar", type: "column", children: [{ id: "spaces", type: "block", content: { mod: "sheet-side" } }] },
+      { id: "work", type: "block", content: { tab: "active" } },
+    ],
+  };
+  const mainCohereHidden = {
+    title: "Herdr",
+    type: "row",
+    children: [
+      { id: "cohere-hc", type: "block", window_drag: true, hidden: true, content: { mod: "cohere-hc" } },
+      { id: "work", type: "block", content: { tab: "active" } },
+    ],
+  };
+  const mainCohereAncestorHidden = {
+    title: "Herdr",
+    type: "row",
+    children: [
+      { id: "side-wrap", type: "column", hidden: true, children: [{ id: "cohere-hc", type: "block", content: { mod: "cohere-hc" } }] },
+      { id: "work", type: "block", content: { tab: "active" } },
+    ],
+  };
+
+  // Row 1: Cohere HC layout, docked left sidebar
+  assert.equal(shouldShowAppSettingsButton("cohere-hc", cohereLayout, {}), true);
+  assert.equal(resolveDockControlMode("cohere-hc", cohereLayout, {}), null);
+  assert.equal(shouldShowClosePanelButton("cohere-hc", cohereLayout, {}), false);
+
+  // Row 2: Cohere HC layout, floating Overlay (Fig. 2)
+  assert.equal(shouldShowAppSettingsButton("cohere-hc", cohereLayout, { overlay: "ov-1" }), false);
+  assert.equal(resolveDockControlMode("cohere-hc", cohereLayout, { overlay: "ov-1" }), null);
+  assert.equal(shouldShowClosePanelButton("cohere-hc", cohereLayout, { overlay: "ov-1" }), true);
+
+  // Row 3: Other layouts (main-cohere / herdr-t3), docked left sidebar itself
+  assert.equal(shouldShowAppSettingsButton("main-cohere", mainCohereVisible, {}), false);
+  assert.equal(resolveDockControlMode("main-cohere", mainCohereVisible, {}), "undock");
+  assert.equal(shouldShowClosePanelButton("main-cohere", mainCohereVisible, {}), true);
+  assert.equal(resolveDockControlMode("herdr-t3", mainCohereVisible, {}), "undock");
+
+  // Row 4: Other layouts, Overlay when sidebar absent or hidden (Fig. 1)
+  assert.equal(resolveDockControlMode("main", mainShippedLayout, { overlay: "ov-1" }), "dock");
+  assert.equal(resolveDockControlMode("", mainShippedLayout, { overlay: "ov-1" }), "dock");
+  assert.equal(resolveEffectiveLayoutName("", mainShippedLayout), "main");
+  assert.equal(resolveEffectiveLayoutName("", cohereLayout), "cohere-hc");
+  assert.equal(resolveDockControlMode("main-cohere", mainCohereHidden, { overlay: "ov-1" }), "dock");
+  assert.equal(resolveDockControlMode("main-cohere", mainCohereAncestorHidden, { overlay: "ov-1" }), "dock");
+  assert.equal(shouldShowClosePanelButton("main", mainShippedLayout, { overlay: "ov-1" }), true);
+
+  // Row 5: Other layouts, Overlay when left sidebar is already visible
+  assert.equal(resolveDockControlMode("main-cohere", mainCohereVisible, { overlay: "ov-1" }), "undock");
+  assert.equal(shouldShowAppSettingsButton("main-cohere", mainCohereVisible, { overlay: "ov-1" }), false);
+  assert.equal(shouldShowClosePanelButton("main-cohere", mainCohereVisible, { overlay: "ov-1" }), true);
+
+  // Split pane inside a tab
+  assert.equal(resolveDockControlMode("main-cohere", mainCohereVisible, { pane: "p1" }), null);
+  assert.equal(shouldShowClosePanelButton("cohere-hc", cohereLayout, { pane: "p1" }), true);
+
+  // findCohereSidebarInfo tracks ancestorHidden
+  assert.equal(findCohereSidebarInfo(mainCohereAncestorHidden).hidden, true);
+  assert.equal(findCohereSidebarInfo(mainCohereAncestorHidden).selfHidden, false);
+  assert.equal(findCohereSidebarInfo(mainCohereHidden).selfHidden, true);
+
+  // insertCohereSidebarBlock: row root, column root (preserving root-only keys), and unhide existing
+  const insertedRow = insertCohereSidebarBlock(mainShippedLayout);
+  assert.equal(insertedRow.children[0].id, "cohere-hc");
+  assert.equal(insertedRow.children[0].window_drag, true);
+  assert.equal(insertedRow.children[0].size.px, 380);
+  assert.equal(insertedRow.children.length, 3);
+
+  const terminalsColumnRoot = {
+    id: "root",
+    title: "Terminals",
+    titlebar: "none",
+    options: { compact: { kind: "switch", label: "Compact", default: false } },
+    type: "column",
+    children: [{ id: "tabs", type: "block", size: { px: 32 }, content: { mod: "tabs" } }],
+  };
+  const insertedCol = insertCohereSidebarBlock(terminalsColumnRoot);
+  assert.equal(insertedCol.type, "row");
+  assert.equal(insertedCol.title, "Terminals");
+  assert.equal(insertedCol.titlebar, "none");
+  assert.deepEqual(insertedCol.options, terminalsColumnRoot.options);
+  assert.equal(insertedCol.children[0].id, "cohere-hc");
+  assert.equal(insertedCol.children[1].type, "column");
+  assert.equal(insertedCol.children[1].title, undefined);
+
+  const revealed = insertCohereSidebarBlock(mainCohereAncestorHidden);
+  assert.equal(revealed.children[0].hidden, false);
+  assert.equal(revealed.children[0].children[0].hidden, false);
+  assert.equal(revealed.children[0].children[0].window_drag, true);
+
+  // dockCohereSidebar Branch A: existing hidden block -> layout.show + closeOverlay
+  const cmdsA = [];
+  const closedA = [];
+  const dockA = await dockCohereSidebar({
+    activeLayoutName: "main-cohere",
+    liveLayout: mainCohereHidden,
+    overlayId: "ov-a",
+    runCommand: (cmd, args) => cmdsA.push({ cmd, args }),
+    closeOverlay: (id) => closedA.push(id),
+  });
+  assert.equal(dockA.ok, true);
+  assert.equal(dockA.method, "layout_show");
+  assert.deepEqual(cmdsA, [{ cmd: "layout.show", args: { id: "cohere-hc" } }]);
+  assert.deepEqual(closedA, ["ov-a"]);
+
+  // dockCohereSidebar Branch B: personal layout without block -> writeTextFile + closeOverlay
+  const filesB = new Map([["/h/.config/herdr-app/layouts/herdr-t3.json", JSON.stringify(mainShippedLayout, null, 2)]]);
+  const closedB = [];
+  const dockB = await dockCohereSidebar({
+    activeLayoutName: "herdr-t3",
+    liveLayout: mainShippedLayout,
+    overlayId: "ov-b",
+    appHomeDir: "/h/.config/herdr-app",
+    readTextFile: async (p) => filesB.get(p) ?? null,
+    writeTextFile: async (p, text, expected) => {
+      assert.equal(filesB.get(p), expected);
+      filesB.set(p, text);
+    },
+    closeOverlay: (id) => closedB.push(id),
+  });
+  assert.equal(dockB.ok, true);
+  assert.equal(dockB.method, "file_insert");
+  assert.equal(JSON.parse(filesB.get("/h/.config/herdr-app/layouts/herdr-t3.json")).children[0].content.mod, "cohere-hc");
+  assert.deepEqual(closedB, ["ov-b"]);
+
+  // dockCohereSidebar Branch C: shipped main layout -> copies settings options, writes main-cohere.json, sets pending flag, switches & closes overlay
+  const filesC = new Map([
+    [
+      "/h/.config/herdr-app/settings.json",
+      JSON.stringify({ layouts: { main: { pane_gaps: "8", sidebar_button: "rail" } } }, null, 2),
+    ],
+  ]);
+  const cmdsC = [];
+  const closedC = [];
+  const pendingC = [];
+  const dockC = await dockCohereSidebar({
+    activeLayoutName: "main",
+    liveLayout: mainShippedLayout,
+    overlayId: "ov-c",
+    appHomeDir: "/h/.config/herdr-app",
+    readTextFile: async (p) => filesC.get(p) ?? null,
+    writeTextFile: async (p, text, expected) => {
+      assert.equal(filesC.get(p) ?? null, expected);
+      filesC.set(p, text);
+    },
+    runCommand: (cmd, args) => cmdsC.push({ cmd, args }),
+    closeOverlay: (id) => closedC.push(id),
+    setPendingShowDock: (target) => pendingC.push(target),
+  });
+  assert.equal(dockC.ok, true);
+  assert.equal(dockC.method, "clone_and_switch");
+  assert.equal(dockC.layoutName, "main-cohere");
+  const mainCohereJson = JSON.parse(filesC.get("/h/.config/herdr-app/layouts/main-cohere.json"));
+  assert.equal(mainCohereJson.children[0].content.mod, "cohere-hc");
+  assert.equal(mainCohereJson.children[0].window_drag, true);
+  const updatedSettings = JSON.parse(filesC.get("/h/.config/herdr-app/settings.json"));
+  assert.deepEqual(updatedSettings.layouts["main-cohere"], { pane_gaps: "8", sidebar_button: "rail" });
+  assert.deepEqual(pendingC, ["main-cohere"]);
+  assert.deepEqual(cmdsC, [{ cmd: "layout.switch", args: { name: "main-cohere" } }]);
+  assert.deepEqual(closedC, ["ov-c"]);
+
+  // undockCohereSidebar: from docked sidebar without open overlay -> layout.hide + mod.open
+  const undockCmds1 = [];
+  const u1 = await undockCohereSidebar({
+    activeLayoutName: "main-cohere",
+    liveLayout: mainCohereVisible,
+    isOverlay: false,
+    hasOpenOverlay: false,
+    runCommand: (cmd, args) => undockCmds1.push({ cmd, args }),
+  });
+  assert.equal(u1.ok, true);
+  assert.equal(u1.openedOverlay, true);
+  assert.deepEqual(undockCmds1, [
+    { cmd: "layout.hide", args: { id: "cohere-hc" } },
+    { cmd: "mod.open", args: { name: "cohere-hc" } },
+  ]);
+
+  // undockCohereSidebar: from docked sidebar with overlay already open -> layout.hide only
+  const undockCmds2 = [];
+  const u2 = await undockCohereSidebar({
+    activeLayoutName: "main-cohere",
+    liveLayout: mainCohereVisible,
+    isOverlay: false,
+    hasOpenOverlay: true,
+    runCommand: (cmd, args) => undockCmds2.push({ cmd, args }),
+  });
+  assert.equal(u2.ok, true);
+  assert.equal(u2.openedOverlay, false);
+  assert.deepEqual(undockCmds2, [{ cmd: "layout.hide", args: { id: "cohere-hc" } }]);
+
+  // undockCohereSidebar: from overlay -> layout.hide only (never layout.switch!)
+  const undockCmds3 = [];
+  const u3 = await undockCohereSidebar({
+    activeLayoutName: "main-cohere",
+    liveLayout: mainCohereVisible,
+    isOverlay: true,
+    hasOpenOverlay: true,
+    runCommand: (cmd, args) => undockCmds3.push({ cmd, args }),
+  });
+  assert.equal(u3.ok, true);
+  assert.equal(u3.method, "overlay_hide");
+  assert.deepEqual(undockCmds3, [{ cmd: "layout.hide", args: { id: "cohere-hc" } }]);
 });

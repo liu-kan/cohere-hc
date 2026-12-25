@@ -82,9 +82,11 @@ export const MESSAGES = {
     cluster_leader_peers: "Leader {leader} · {count} 节点",
     cluster_leader_only: "Leader {leader}",
     cluster_single_online: "单机在线",
-    restore_dock: "恢复侧栏",
+    dock_sidebar: "靠边停靠",
+    undock_sidebar: "取消停靠",
+    restore_dock: "靠边停靠",
     dock_hidden_title: "Cohere HC 面板已隐藏",
-    dock_hidden_body: "点此恢复，或用命令面板打开 Cohere HC: Open / Toggle Overlay 再点「恢复侧栏」（id: {id}）",
+    dock_hidden_body: "点此恢复，或用命令面板打开 Cohere HC: Open / Toggle Overlay 再点「靠边停靠」（id: {id}）",
 
     // Status & Transport
     status_finished: "已结束",
@@ -335,9 +337,11 @@ export const MESSAGES = {
     cluster_leader_peers: "Leader {leader} · {count} peers",
     cluster_leader_only: "Leader {leader}",
     cluster_single_online: "Single Online",
-    restore_dock: "Restore Dock",
+    dock_sidebar: "Dock",
+    undock_sidebar: "Undock",
+    restore_dock: "Dock",
     dock_hidden_title: "Cohere HC panel hidden",
-    dock_hidden_body: "Click to restore, or run Cohere HC: Open / Toggle Overlay from the palette and click Restore Dock (id: {id})",
+    dock_hidden_body: "Click to restore, or run Cohere HC: Open / Toggle Overlay from the palette and click Dock (id: {id})",
 
     // Status & Transport
     status_finished: "Finished",

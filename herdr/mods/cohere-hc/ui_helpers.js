@@ -191,7 +191,519 @@ export function shouldShowAppSettingsButton(activeLayoutName, layoutTree = null,
   return isCohereHCLayout(activeLayoutName, layoutTree);
 }
 
+export const SHARED_PENDING_SHOW_DOCK_KEY = "cohere-hc.pending_show_dock";
+
 const SHIPPED_HERDR_LAYOUTS = new Set(["main", "terminals", "win98"]);
+
+/**
+ * Resolves the effective layout name when `shared("layout")` may be empty.
+ */
+export function resolveEffectiveLayoutName(activeLayoutName, layoutTree = null) {
+  const name = String(activeLayoutName || "").trim();
+  if (name) return name;
+  return isCohereHCLayout("", layoutTree) ? "cohere-hc" : "main";
+}
+
+/**
+ * Finds the first non-floating `cohere-hc` block in a layout tree and reports whether it is
+ * effectively hidden (either directly or via a hidden ancestor container).
+ */
+export function findCohereSidebarInfo(layoutTree) {
+  const walk = (node, ancestorHidden) => {
+    if (!node || typeof node !== "object") return null;
+    const selfHidden = Boolean(node.hidden);
+    const hidden = ancestorHidden || selfHidden;
+    if (node.content && typeof node.content === "object" && node.content.mod === "cohere-hc") {
+      return {
+        node,
+        id: typeof node.id === "string" && node.id.trim() ? node.id.trim() : null,
+        hidden,
+        selfHidden,
+      };
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        const hit = walk(child, hidden);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  return walk(layoutTree, false);
+}
+
+/**
+ * Determines which dock control button should be shown in the `Cohere HC` header:
+ * - Split pane (`props.pane`): `null`
+ * - `Cohere HC` layout (docked sidebar or overlay): `null`
+ * - Other layouts, docked left sidebar itself: `"undock"`
+ * - Other layouts, overlay when left sidebar is absent or hidden: `"dock"`
+ * - Other layouts, overlay when left sidebar is already visible: `"undock"`
+ */
+export function resolveDockControlMode(activeLayoutName, layoutTree = null, modProps = null) {
+  if (modProps?.pane) return null;
+  const effectiveName = resolveEffectiveLayoutName(activeLayoutName, layoutTree);
+  if (isCohereHCLayout(effectiveName, layoutTree)) return null;
+  const isOverlay = Boolean(modProps?.overlay);
+  if (!isOverlay) return "undock";
+  const sidebar = findCohereSidebarInfo(layoutTree);
+  if (!sidebar || sidebar.hidden) return "dock";
+  return "undock";
+}
+
+/**
+ * Shows the header `×` close/hide button for overlays, panes, and non-`Cohere HC` sidebars.
+ * Hides it on the primary fixed sidebar of the dedicated `Cohere HC` layout.
+ */
+export function shouldShowClosePanelButton(activeLayoutName, layoutTree = null, modProps = null) {
+  if (modProps?.overlay || modProps?.pane) return true;
+  const effectiveName = resolveEffectiveLayoutName(activeLayoutName, layoutTree);
+  return !isCohereHCLayout(effectiveName, layoutTree);
+}
+
+function collectLayoutNodeIds(node, ids = new Set()) {
+  if (!node || typeof node !== "object") return ids;
+  if (typeof node.id === "string" && node.id) ids.add(node.id);
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      collectLayoutNodeIds(child, ids);
+    }
+  }
+  return ids;
+}
+
+function pickUniqueNodeId(baseId, usedIds) {
+  if (!usedIds.has(baseId)) return baseId;
+  let i = 2;
+  while (usedIds.has(`${baseId}-${i}`)) i++;
+  return `${baseId}-${i}`;
+}
+
+const ROOT_ONLY_LAYOUT_KEYS = new Set([
+  "title",
+  "titlebar",
+  "traffic_lights",
+  "window_blur",
+  "preview",
+  "terminal_menu",
+  "link_handlers",
+  "toast",
+  "options",
+  "cloned_from",
+  "floating",
+  "theme",
+  "colors",
+  "font",
+  "font_size",
+  "ui_font",
+  "font_weight",
+  "font_weight_bold",
+  "terminal_padding",
+  "terminal_opacity",
+  "terminal_line_height",
+  "terminal_cell_width",
+  "terminal_scroll_speed",
+  "movable",
+]);
+
+/**
+ * Deep-clones a layout tree and ensures a visible left-docked `cohere-hc` sidebar block with
+ * `"window_drag": true`. If a `cohere-hc` block already exists, ensures it has an `id`, sets
+ * `window_drag: true`, and clears `hidden` on the block and any hidden ancestor containers.
+ * Otherwise prepends a 380px `cohere-hc` block on the left of a `row` root, or wraps non-`row`
+ * root content inside a `row` while preserving all root-only properties on the outer root.
+ */
+export function insertCohereSidebarBlock(layoutTree) {
+  if (!layoutTree || typeof layoutTree !== "object") return null;
+  const cloned = JSON.parse(JSON.stringify(layoutTree));
+  const usedIds = collectLayoutNodeIds(cloned);
+
+  const revealPath = (node) => {
+    if (!node || typeof node !== "object") return false;
+    if (node.content && typeof node.content === "object" && node.content.mod === "cohere-hc") {
+      if (typeof node.id !== "string" || !node.id.trim()) {
+        node.id = pickUniqueNodeId("cohere-hc", usedIds);
+      }
+      node.window_drag = true;
+      node.hidden = false;
+      return true;
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (revealPath(child)) {
+          if (node.hidden) node.hidden = false;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  if (revealPath(cloned)) {
+    return cloned;
+  }
+
+  const sidebarBlock = {
+    id: pickUniqueNodeId("cohere-hc", usedIds),
+    type: "block",
+    window_drag: true,
+    size: { px: 380 },
+    min: 260,
+    max: 680,
+    content: { mod: "cohere-hc" },
+  };
+
+  if (cloned.type === "row" && Array.isArray(cloned.children)) {
+    cloned.children = [sidebarBlock, ...cloned.children];
+    return cloned;
+  }
+
+  const outerRoot = {};
+  const innerContent = {};
+  for (const [k, v] of Object.entries(cloned)) {
+    if (ROOT_ONLY_LAYOUT_KEYS.has(k)) {
+      outerRoot[k] = v;
+    } else if (k !== "id") {
+      innerContent[k] = v;
+    }
+  }
+  const outerId = typeof cloned.id === "string" && cloned.id ? cloned.id : "root";
+  usedIds.add(outerId);
+  usedIds.add(sidebarBlock.id);
+  innerContent.id = pickUniqueNodeId("layout-body", usedIds);
+
+  outerRoot.id = outerId;
+  outerRoot.type = "row";
+  if (!outerRoot.divider) {
+    outerRoot.divider = { width: 1, color: "border" };
+  }
+  outerRoot.children = [sidebarBlock, innerContent];
+  return outerRoot;
+}
+
+function setCohereBlockHidden(layoutTree, hidden) {
+  if (!layoutTree || typeof layoutTree !== "object") return null;
+  const cloned = JSON.parse(JSON.stringify(layoutTree));
+  const usedIds = collectLayoutNodeIds(cloned);
+  let changed = false;
+
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (node.content && typeof node.content === "object" && node.content.mod === "cohere-hc") {
+      if (typeof node.id !== "string" || !node.id.trim()) {
+        node.id = pickUniqueNodeId("cohere-hc", usedIds);
+        changed = true;
+      }
+      if (Boolean(node.hidden) !== Boolean(hidden)) {
+        node.hidden = Boolean(hidden);
+        changed = true;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+      }
+    }
+  };
+  walk(cloned);
+  return changed ? cloned : null;
+}
+
+async function copyLayoutSettingsChoices({ appHomeDir, fromName, toName, readTextFile, writeTextFile }) {
+  if (!appHomeDir || !fromName || !toName || typeof readTextFile !== "function" || typeof writeTextFile !== "function") {
+    return;
+  }
+  const settingsPath = `${appHomeDir}/settings.json`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let before = null;
+    try {
+      before = await readTextFile(settingsPath);
+    } catch {
+      return;
+    }
+    if (before === null) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(before);
+    } catch {
+      return;
+    }
+    const srcChoices = parsed?.layouts?.[fromName];
+    if (!srcChoices || typeof srcChoices !== "object" || parsed?.layouts?.[toName]) {
+      return;
+    }
+    parsed.layouts = { ...(parsed.layouts || {}), [toName]: srcChoices };
+    try {
+      await writeTextFile(settingsPath, `${JSON.stringify(parsed, null, 2)}\n`, before);
+      return;
+    } catch {
+      // retry on optimistic lock conflict
+    }
+  }
+}
+
+/**
+ * Docks `Cohere HC` as a left sidebar from an Overlay on non-`Cohere HC` layouts.
+ * - Branch A: existing hidden `cohere-hc` block -> `layout.show` (or file/`layout.set` if missing id).
+ * - Branch B: personal layout without block -> inserts left sidebar directly into `${appHome}/layouts/<name>.json`.
+ * - Branch C: read-only shipped layout (`main`, `terminals`, `win98`) -> creates/updates `<name>-cohere.json`,
+ *   copies layout option choices from `settings.json`, marks `pending_show_dock`, and switches to `<name>-cohere`.
+ */
+export async function dockCohereSidebar({
+  activeLayoutName,
+  liveLayout = null,
+  overlayId = "",
+  appHomeDir = "",
+  readTextFile = null,
+  writeTextFile = null,
+  runCommand = null,
+  closeOverlay = null,
+  setPendingShowDock = null,
+} = {}) {
+  const effectiveName = resolveEffectiveLayoutName(activeLayoutName, liveLayout);
+  if (isCohereHCLayout(effectiveName, liveLayout)) {
+    return { ok: false, method: "skipped_cohere_layout" };
+  }
+  const homeDir = String(appHomeDir || "").replace(/\/+$/, "");
+  const finishOverlay = () => {
+    if (overlayId && typeof closeOverlay === "function") {
+      closeOverlay(overlayId);
+    }
+  };
+
+  // Branch A: current layout already contains a cohere-hc block.
+  const sidebar = findCohereSidebarInfo(liveLayout);
+  if (sidebar) {
+    if (!sidebar.hidden) {
+      finishOverlay();
+      return { ok: true, method: "already_visible", layoutName: effectiveName };
+    }
+    if (sidebar.id && typeof runCommand === "function") {
+      runCommand("layout.show", { id: sidebar.id });
+      finishOverlay();
+      return { ok: true, method: "layout_show", layoutName: effectiveName, id: sidebar.id };
+    }
+    const revealed = insertCohereSidebarBlock(liveLayout);
+    if (revealed && !SHIPPED_HERDR_LAYOUTS.has(effectiveName) && homeDir && typeof readTextFile === "function" && typeof writeTextFile === "function") {
+      const filePath = `${homeDir}/layouts/${effectiveName}.json`;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let before = null;
+        try {
+          before = await readTextFile(filePath);
+        } catch {
+          before = null;
+        }
+        if (before === null) break;
+        let saved;
+        try {
+          saved = JSON.parse(before);
+        } catch {
+          break;
+        }
+        const nextTree = insertCohereSidebarBlock(saved);
+        if (!nextTree) break;
+        try {
+          await writeTextFile(filePath, `${JSON.stringify(nextTree, null, 2)}\n`, before);
+          finishOverlay();
+          return { ok: true, method: "file_reveal", layoutName: effectiveName, filePath };
+        } catch {
+          // retry on optimistic lock conflict
+        }
+      }
+    }
+    if (revealed && typeof runCommand === "function") {
+      runCommand("layout.set", { layout: revealed });
+      finishOverlay();
+      return { ok: true, method: "layout_set_reveal", layoutName: effectiveName };
+    }
+    return { ok: false, method: "reveal_failed", layoutName: effectiveName };
+  }
+
+  // Branch B: personal writable layout without a cohere-hc block.
+  if (!SHIPPED_HERDR_LAYOUTS.has(effectiveName)) {
+    const filePath = homeDir ? `${homeDir}/layouts/${effectiveName}.json` : "";
+    if (filePath && typeof readTextFile === "function" && typeof writeTextFile === "function") {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        let before = null;
+        try {
+          before = await readTextFile(filePath);
+        } catch {
+          before = null;
+        }
+        if (before === null) break;
+        let saved;
+        try {
+          saved = JSON.parse(before);
+        } catch {
+          break;
+        }
+        const nextTree = insertCohereSidebarBlock(saved);
+        if (!nextTree) break;
+        try {
+          await writeTextFile(filePath, `${JSON.stringify(nextTree, null, 2)}\n`, before);
+          finishOverlay();
+          return { ok: true, method: "file_insert", layoutName: effectiveName, filePath };
+        } catch {
+          // retry on optimistic lock conflict
+        }
+      }
+    }
+    const fallbackTree = insertCohereSidebarBlock(liveLayout);
+    if (fallbackTree && typeof runCommand === "function") {
+      runCommand("layout.set", { layout: fallbackTree });
+      finishOverlay();
+      return { ok: true, method: "layout_set_insert", layoutName: effectiveName };
+    }
+    return { ok: false, method: "insert_failed", layoutName: effectiveName };
+  }
+
+  // Branch C: read-only shipped layout -> create/reuse `<name>-cohere.json` and switch.
+  const targetName = `${effectiveName}-cohere`;
+  const targetFile = homeDir ? `${homeDir}/layouts/${targetName}.json` : "";
+  if (!targetFile || typeof readTextFile !== "function" || typeof writeTextFile !== "function") {
+    return { ok: false, method: "shipped_missing_fs", layoutName: targetName };
+  }
+
+  await copyLayoutSettingsChoices({
+    appHomeDir: homeDir,
+    fromName: effectiveName,
+    toName: targetName,
+    readTextFile,
+    writeTextFile,
+  });
+
+  let wrote = false;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let before = null;
+    try {
+      before = await readTextFile(targetFile);
+    } catch {
+      before = null;
+    }
+    let nextTree;
+    if (before !== null) {
+      let saved;
+      try {
+        saved = JSON.parse(before);
+      } catch {
+        return { ok: false, method: "target_parse_error", layoutName: targetName, filePath: targetFile };
+      }
+      nextTree = insertCohereSidebarBlock(saved);
+      const after = `${JSON.stringify(nextTree, null, 2)}\n`;
+      if (JSON.stringify(saved) === JSON.stringify(nextTree)) {
+        wrote = true;
+        break;
+      }
+      try {
+        await writeTextFile(targetFile, after, before);
+        wrote = true;
+        break;
+      } catch {
+        // retry on optimistic lock conflict
+      }
+    } else {
+      nextTree = insertCohereSidebarBlock(liveLayout);
+      if (!nextTree) {
+        return { ok: false, method: "no_live_layout", layoutName: targetName };
+      }
+      const after = `${JSON.stringify(nextTree, null, 2)}\n`;
+      try {
+        await writeTextFile(targetFile, after, null);
+        wrote = true;
+        break;
+      } catch {
+        // file created concurrently; retry to merge
+      }
+    }
+  }
+  if (!wrote) {
+    return { ok: false, method: "target_write_failed", layoutName: targetName, filePath: targetFile };
+  }
+
+  if (typeof setPendingShowDock === "function") {
+    setPendingShowDock(targetName);
+  }
+  if (typeof runCommand === "function") {
+    runCommand("layout.switch", { name: targetName });
+  }
+  finishOverlay();
+  return { ok: true, method: "clone_and_switch", layoutName: targetName, filePath: targetFile };
+}
+
+/**
+ * Undocks `Cohere HC` on non-`Cohere HC` layouts by hiding the left sidebar block.
+ * - From docked sidebar (`!isOverlay`): hides the sidebar and opens the floating Overlay if not already open.
+ * - From floating Overlay (`isOverlay`): hides the sidebar and keeps the Overlay open (never calls `layout.switch`).
+ */
+export async function undockCohereSidebar({
+  activeLayoutName,
+  liveLayout = null,
+  isOverlay = false,
+  hasOpenOverlay = false,
+  appHomeDir = "",
+  readTextFile = null,
+  writeTextFile = null,
+  runCommand = null,
+} = {}) {
+  const effectiveName = resolveEffectiveLayoutName(activeLayoutName, liveLayout);
+  if (isCohereHCLayout(effectiveName, liveLayout)) {
+    return { ok: false, method: "skipped_cohere_layout" };
+  }
+
+  const sidebar = findCohereSidebarInfo(liveLayout);
+  let hid = false;
+  if (sidebar?.id && typeof runCommand === "function") {
+    runCommand("layout.hide", { id: sidebar.id });
+    hid = true;
+  } else if (sidebar) {
+    const homeDir = String(appHomeDir || "").replace(/\/+$/, "");
+    const filePath = homeDir ? `${homeDir}/layouts/${effectiveName}.json` : "";
+    if (!SHIPPED_HERDR_LAYOUTS.has(effectiveName) && filePath && typeof readTextFile === "function" && typeof writeTextFile === "function") {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let before = null;
+        try {
+          before = await readTextFile(filePath);
+        } catch {
+          before = null;
+        }
+        if (before === null) break;
+        let saved;
+        try {
+          saved = JSON.parse(before);
+        } catch {
+          break;
+        }
+        const hiddenTree = setCohereBlockHidden(saved, true);
+        if (!hiddenTree) {
+          hid = true;
+          break;
+        }
+        try {
+          await writeTextFile(filePath, `${JSON.stringify(hiddenTree, null, 2)}\n`, before);
+          hid = true;
+          break;
+        } catch {
+          // retry on optimistic lock conflict
+        }
+      }
+    }
+    if (!hid) {
+      const hiddenLive = setCohereBlockHidden(liveLayout, true);
+      if (hiddenLive && typeof runCommand === "function") {
+        runCommand("layout.set", { layout: hiddenLive });
+        hid = true;
+      }
+    }
+  }
+
+  let openedOverlay = false;
+  if (!isOverlay && !hasOpenOverlay && typeof runCommand === "function") {
+    runCommand("mod.open", { name: "cohere-hc" });
+    openedOverlay = true;
+  }
+
+  return { ok: hid || openedOverlay, method: isOverlay ? "overlay_hide" : "sidebar_popout", openedOverlay };
+}
 
 export function hasCohereModBlock(layoutTree) {
   if (!layoutTree || typeof layoutTree !== "object") return false;

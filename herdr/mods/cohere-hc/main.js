@@ -47,6 +47,13 @@ import {
   isLightHexColor,
   isLightTheme,
   shouldShowAppSettingsButton,
+  SHARED_PENDING_SHOW_DOCK_KEY,
+  resolveEffectiveLayoutName,
+  findCohereSidebarInfo,
+  resolveDockControlMode,
+  shouldShowClosePanelButton,
+  dockCohereSidebar,
+  undockCohereSidebar,
   parseCommandArgv,
   needsCohereBlockWindowDrag,
   syncPersonalLayoutWindowDragFile,
@@ -97,6 +104,8 @@ const SCHED_OPTIONS = [
   { id: "normal", shortKey: "sched_normal_short", labelKey: "sched_normal_label" },
   { id: "manual_only", shortKey: "sched_manual_short", labelKey: "sched_manual_label" },
 ];
+
+const ACTIVE_OVERLAY_IDS = new Set();
 
 function findModBlock(node, modName) {
   if (!node || typeof node !== "object") return null;
@@ -291,6 +300,7 @@ export default class CohereHCMod extends View {
     this.lastBadge = null;
     this.detectedSysLang = normalizeLocaleToLang(shared(SHARED_SYS_LANG_KEY)) || normalizeLocaleToLang(detectRuntimeIntlLocale()) || "en";
     this.isLanguageDialog = _props?.view === "language_picker";
+    this.overlayId = _props?.overlay && !this.isLanguageDialog ? String(_props.overlay) : "";
 
     if (this.isLanguageDialog) {
       if (!checking() && !shared(SHARED_SYS_LANG_KEY)) {
@@ -347,9 +357,24 @@ export default class CohereHCMod extends View {
 
     if (checking()) return;
 
+    if (this.overlayId) {
+      ACTIVE_OVERLAY_IDS.add(this.overlayId);
+    }
+
     this.detectSystemLanguageAsync(cx);
     this.loadKnownAgentsAsync(cx);
     if (!_props?.overlay && !_props?.pane) {
+      const pendingLayout = String(shared(SHARED_PENDING_SHOW_DOCK_KEY) || "").trim();
+      const curLayout = resolveEffectiveLayoutName(shared("layout"), layout());
+      if (pendingLayout && pendingLayout === curLayout) {
+        setShared(SHARED_PENDING_SHOW_DOCK_KEY, null);
+        cx.timer.after(40, () => {
+          const info = findCohereSidebarInfo(layout());
+          if (info?.id && info.hidden) {
+            run("layout.show", { id: info.id });
+          }
+        });
+      }
       this.ensurePersonalLayoutWindowDrag(cx);
     }
     this.syncLocalHostBindings(cx);
@@ -388,6 +413,9 @@ export default class CohereHCMod extends View {
   }
 
   async close() {
+    if (this.overlayId) {
+      ACTIVE_OVERLAY_IDS.delete(this.overlayId);
+    }
     if (this.pollTask) {
       this.pollTask.cancel();
       this.pollTask = null;
@@ -744,6 +772,54 @@ export default class CohereHCMod extends View {
     this.composerTextState.focus();
   }
 
+  handleDockSidebar(cx) {
+    if (checking()) return;
+    const pr = props();
+    const overlayId = pr?.overlay ? String(pr.overlay) : "";
+    cx.spawn(async (cx) => {
+      try {
+        await dockCohereSidebar({
+          activeLayoutName: String(shared("layout") || ""),
+          liveLayout: layout(),
+          overlayId,
+          appHomeDir: appHome(),
+          readTextFile: (p) => readTextFile(p),
+          writeTextFile: (p, next, prev) => writeTextFile(p, next, prev),
+          runCommand: (cmd, args) => run(cmd, args),
+          closeOverlay: (id) => closeOverlay(id),
+          setPendingShowDock: (target) => setShared(SHARED_PENDING_SHOW_DOCK_KEY, target),
+        });
+      } catch (err) {
+        this.ctrl?.setNotice("error", String(err?.message || err));
+      }
+      cx.notify();
+    });
+  }
+
+  handleUndockSidebar(cx) {
+    if (checking()) return;
+    const pr = props();
+    const isOverlay = Boolean(pr?.overlay);
+    const hasOpenOverlay = ACTIVE_OVERLAY_IDS.size > 0;
+    cx.spawn(async (cx) => {
+      try {
+        await undockCohereSidebar({
+          activeLayoutName: String(shared("layout") || ""),
+          liveLayout: layout(),
+          isOverlay,
+          hasOpenOverlay,
+          appHomeDir: appHome(),
+          readTextFile: (p) => readTextFile(p),
+          writeTextFile: (p, next, prev) => writeTextFile(p, next, prev),
+          runCommand: (cmd, args) => run(cmd, args),
+        });
+      } catch (err) {
+        this.ctrl?.setNotice("error", String(err?.message || err));
+      }
+      cx.notify();
+    });
+  }
+
   closePanel() {
     const pr = props();
     if (pr?.overlay) {
@@ -778,7 +854,8 @@ export default class CohereHCMod extends View {
     const liveLayout = checking() ? null : layout();
     const activeLayoutName = checking() ? "" : String(shared("layout") || "");
     const showSettingsBtn = shouldShowAppSettingsButton(activeLayoutName, liveLayout, pr);
-    const dockedBlock = isOverlay ? findModBlock(liveLayout, "cohere-hc") : null;
+    const dockMode = checking() ? null : resolveDockControlMode(activeLayoutName, liveLayout, pr);
+    const showCloseBtn = checking() ? true : shouldShowClosePanelButton(activeLayoutName, liveLayout, pr);
     const needsMacTrafficLightPad =
       !isOverlay &&
       win?.platform === "macos" &&
@@ -862,16 +939,24 @@ export default class CohereHCMod extends View {
               .gap(5)
               .flex_shrink_0()
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-              .when(Boolean(dockedBlock?.id), (row) =>
+              .when(dockMode === "dock", (row) =>
                 row.child(
                   this.actionButton(
                     t,
-                    "btn-restore-dock",
-                    tr(lang, "restore_dock"),
-                    () => {
-                      run("layout.show", { id: dockedBlock.id });
-                      if (pr?.overlay) closeOverlay(pr.overlay);
-                    },
+                    "btn-dock-sidebar",
+                    tr(lang, "dock_sidebar"),
+                    (_e, cx) => this.handleDockSidebar(cx),
+                    { compact: true }
+                  )
+                )
+              )
+              .when(dockMode === "undock", (row) =>
+                row.child(
+                  this.actionButton(
+                    t,
+                    "btn-undock-sidebar",
+                    tr(lang, "undock_sidebar"),
+                    (_e, cx) => this.handleUndockSidebar(cx),
                     { compact: true }
                   )
                 )
@@ -898,10 +983,12 @@ export default class CohereHCMod extends View {
                   });
                 })
               )
-              .child(
-                this.iconButton(t, "btn-close-mod", "ic-close.svg", () => {
-                  this.closePanel();
-                })
+              .when(showCloseBtn, (row) =>
+                row.child(
+                  this.iconButton(t, "btn-close-mod", "ic-close.svg", () => {
+                    this.closePanel();
+                  })
+                )
               )
           )
       )
